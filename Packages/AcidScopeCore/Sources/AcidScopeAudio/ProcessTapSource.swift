@@ -27,6 +27,7 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
         var activeDisplayName: String = "System Audio"
         var activeIdentifier: String?
         var activeType: AudioSourceType = .systemTap
+        var targetObjectIDs: [AudioObjectID] = []
     }
 
     private let ringBuffer: LockFreeAudioRingBuffer
@@ -183,7 +184,8 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
             description: desc,
             type: .systemTap,
             identifier: nil,
-            displayName: "System Audio"
+            displayName: "System Audio",
+            targetObjectIDs: []
         )
     }
 
@@ -203,7 +205,8 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
             description: desc,
             type: .appTap,
             identifier: bundleIdOrPid,
-            displayName: target.displayName
+            displayName: target.displayName,
+            targetObjectIDs: [target.objectID]
         )
     }
 
@@ -218,6 +221,7 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
             state.aggregateUID = nil
             state.ioProcID = nil
             state.tapID = kAudioObjectUnknown
+            state.targetObjectIDs = []
             state.isRunning = false
             return (aggID, proc, tap)
         }
@@ -239,7 +243,8 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
         description: CATapDescription,
         type: AudioSourceType,
         identifier: String?,
-        displayName: String
+        displayName: String,
+        targetObjectIDs: [AudioObjectID]
     ) throws {
         var tapID: AudioObjectID = kAudioObjectUnknown
         let tapStatus = AudioHardwareCreateProcessTap(description, &tapID)
@@ -311,6 +316,7 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
             state.activeType = type
             state.activeIdentifier = identifier
             state.activeDisplayName = displayName
+            state.targetObjectIDs = targetObjectIDs
         }
 
         startWatchdogTimer()
@@ -323,9 +329,21 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
         let timer = DispatchSource.makeTimerSource(queue: listenerQueue)
         timer.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500))
         timer.setEventHandler { [weak self] in
-            guard let self, self.isRunning else { return }
+            guard let self else { return }
+            let snapshot = self.stateBox.withLock { state -> (Bool, AudioSourceType, [AudioObjectID]) in
+                (state.isRunning, state.activeType, state.targetObjectIDs)
+            }
+            guard snapshot.0 else { return }
             let previous = self.watchdog.currentStatus
-            let outputActive = Self.isAnyOtherProcessOutputting()
+            let outputActive: Bool
+            switch snapshot.1 {
+            case .systemTap:
+                outputActive = Self.isAnyOtherProcessOutputting()
+            case .appTap:
+                outputActive = snapshot.2.contains(where: Self.isProcessRunningOutput)
+            default:
+                outputActive = false
+            }
             let updated = self.watchdog.evaluate(systemOutputActive: outputActive)
             if updated != previous {
                 self.onPermissionStatusChanged?(updated)
