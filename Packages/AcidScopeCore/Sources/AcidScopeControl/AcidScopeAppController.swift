@@ -38,6 +38,8 @@ public final class AcidScopeAppController {
     public var folders: [String] = []
     public var currentPreset: PresetInfo?
     public var audioDevices: [AudioInputDevice] = []
+    public var runningAudioApps: [RunningAudioApp] = []
+    public var audioPermissionStatus: AudioPermissionStatus = .unknown
     public var activeAudioSource: ActiveAudioSource = ActiveAudioSource(type: .inputDevice, displayName: "Stopped")
     public var audioSettings = AudioSettings()
     public var audioLevels = AudioLevels(rmsL: 0, rmsR: 0, peakL: 0, peakR: 0, bass: 0, mid: 0, treble: 0, isSilent: true)
@@ -262,12 +264,54 @@ public final class AcidScopeAppController {
 
     public func refreshAudioDevices() {
         audioDevices = audioEngine.availableInputDevices()
+        runningAudioApps = audioEngine.availableRunningApps()
+    }
+
+    public func refreshAudioSources() {
+        refreshAudioDevices()
+    }
+
+    public func selectSystemAudioTap() {
+        do {
+            let source = try audioEngine.selectSystemTap()
+            activeAudioSource = source
+            audioPermissionStatus = audioEngine.permissionStatus
+            if let sr = source.sampleRate {
+                renderCoordinator?.setAudioSampleRate(sr)
+            }
+            lastError = nil
+            triggerHUDToast()
+        } catch {
+            lastError = "Failed to start System Audio Tap: \(error)"
+        }
+    }
+
+    public func selectAppAudioTap(bundleIdOrPid: String, displayName: String? = nil) {
+        do {
+            let source = try audioEngine.selectAppTap(bundleIdOrPid: bundleIdOrPid, displayName: displayName)
+            activeAudioSource = source
+            audioPermissionStatus = audioEngine.permissionStatus
+            if let sr = source.sampleRate {
+                renderCoordinator?.setAudioSampleRate(sr)
+            }
+            lastError = nil
+            triggerHUDToast()
+        } catch {
+            lastError = "Failed to tap app audio (\(displayName ?? bundleIdOrPid)): \(error)"
+        }
+    }
+
+    public func openAudioCapturePrivacySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     public func selectInputDevice(uid: String?, channelOffset: Int = 0) {
         do {
             let source = try audioEngine.selectInputDevice(uid: uid, channelOffset: channelOffset)
             activeAudioSource = source
+            audioPermissionStatus = .granted
             if let sr = source.sampleRate {
                 renderCoordinator?.setAudioSampleRate(sr)
             }
@@ -449,6 +493,18 @@ public final class AcidScopeAppController {
         audioEngine.onInputDevicesChanged = { [weak self] devices in
             Task { @MainActor [weak self] in
                 self?.audioDevices = devices
+            }
+        }
+
+        audioEngine.onRunningAppsChanged = { [weak self] apps in
+            Task { @MainActor [weak self] in
+                self?.runningAudioApps = apps
+            }
+        }
+
+        audioEngine.onPermissionStatusChanged = { [weak self] status in
+            Task { @MainActor [weak self] in
+                self?.audioPermissionStatus = status
             }
         }
 

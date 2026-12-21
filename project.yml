@@ -33,8 +33,20 @@ targets:
         buildPhase: resources
     info:
       path: Apps/AcidScopeMac/Resources/Info.plist
+      properties:
+        NSAudioCaptureUsageDescription: "AcidScope captures macOS system and per-application audio to drive real-time MilkDrop audio visualizations."
+        NSMicrophoneUsageDescription: "AcidScope captures audio from microphones and audio input interfaces to drive real-time MilkDrop audio visualizations."
+        NSLocalNetworkUsageDescription: "AcidScope uses the local network for NDI audio/video discovery and streaming and for LAN remote control API discovery."
+        NSBonjourServices:
+          - _acidscope._tcp
+          - _ndi._tcp
     entitlements:
       path: Apps/AcidScopeMac/Resources/AcidScopeMac.entitlements
+      properties:
+        com.apple.security.app-sandbox: false
+        com.apple.security.device.audio-input: true
+        com.apple.security.application-groups:
+          - "$(TeamIdentifierPrefix)com.acidscope.shared"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.acidscope.mac
@@ -89,6 +101,11 @@ targets:
       path: Apps/AcidScopeMacWidget/Resources/Info.plist
     entitlements:
       path: Apps/AcidScopeMacWidget/Resources/AcidScopeMacWidget.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.network.client: true
+        com.apple.security.application-groups:
+          - "$(TeamIdentifierPrefix)com.acidscope.shared"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.acidscope.mac.widget

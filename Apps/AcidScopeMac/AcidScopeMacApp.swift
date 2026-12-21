@@ -55,7 +55,11 @@ struct AcidScopeMacApp: App {
             }
             Divider()
             Menu("Audio Source") {
+                Button("All System Audio") {
+                    appDelegate.controller.selectSystemAudioTap()
+                }
                 if !appDelegate.controller.audioDevices.isEmpty {
+                    Divider()
                     ForEach(appDelegate.controller.audioDevices) { device in
                         Button(device.name) {
                             appDelegate.controller.selectInputDevice(uid: device.uid)

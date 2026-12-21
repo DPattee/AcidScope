@@ -305,7 +305,7 @@ To support headless NDI rendering AND simultaneous local display at 60–120 fps
 - All audio sources normalize output to **Interleaved Float32 Stereo (`2 channels`)** at the source sample rate (preferring `48,000 Hz` or `44,100 Hz`; `libprojectM` v4 performs internal FFT/beat analysis cleanly on 44.1/48 kHz PCM frames).
 - **Lock-Free SPSC Ring Buffer (`LockFreeAudioRingBuffer`):**
   - Capacity: `16,384` stereo frames (~340 ms at 48 kHz), power-of-two size for bitmask wraparound.
-  - Uses Swift `Atomics` (`ManagedAtomic<UInt64>` read/write cursors with `.acquiring` / `.releasing` ordering).
+  - Uses Swift 6's built-in `Synchronization` module (`Atomic<UInt64>` read/write cursors with `.acquiring` / `.releasing` ordering) with zero external SwiftPM dependencies.
   - Overflow policy: drop oldest unread frames (visualizer always favors lowest latency over buffered backlog).
 
 #### 5.2.2 Source 1: Core Audio Process Tap (`ProcessTapSource`, macOS 14.2+)
@@ -481,7 +481,7 @@ All JSON payloads use `camelCase`, ISO-8601 timestamps, and standard HTTP status
      - *Audio* (3-section picker: System & Running Apps, Input Devices, Live NDI Sources + Gain/AGC sliders)
      - *Outputs* (Local Display picker + Fullscreen/Borderless toggle + NDI Output card showing live receiver count & bandwidth estimate)
      - *Remote Control* (API server status, Bonjour name, QR Code + 6-digit PIN pairing sheet, connected client management)
-  2. **Visualizer Window:** Independent borderless/fullscreen-capable window hosting `MTKView` + Retro HUD. Full keyboard controls: `Space` (lock preset), `Right/Left` (next/prev), `R` (random), `F` (fullscreen), `H` (cycle HUD), `L` (favorite), `M` (mute), `N` (toggle NDI send), `Esc` (exit fullscreen).
+  2. **Visualizer Window:** Independent borderless/fullscreen-capable window hosting `MTKView` + Retro HUD. Full keyboard controls: `Space` (lock preset), `Right/Left` (next/prev), `R` (random), `F` (fullscreen), `H` (cycle HUD), `L` (favorite), `M` (mute), `P` (pause/resume), `N` (toggle NDI send, Phase 3), `Esc` (exit fullscreen).
   3. **Menu Bar Extra (`MenuBarExtra`):** Persistent lightweight menu-bar icon displaying live status (idle / local / NDI active + receiver count), current preset name, quick transport controls, audio source switcher, and "Show Visualizer / Show Controls". Enables true **headless NDI-only operation** when all windows are closed.
 
 ---
@@ -567,7 +567,7 @@ acidscope snapshot -o preview.jpg               # Saves current visual frame thu
 | **Starter `.milk` Presets** | Curated subset (e.g., `projectm-presets` / MIT-licensed packs) | MIT / Permissive | Audit license headers before bundling; users can point AcidScope at any local MilkDrop preset archive. |
 | **Hummingbird 2** | SwiftPM `2.x` | Apache-2.0 | Embedded HTTP/1.1 + WebSocket server. |
 | **Swift Argument Parser** | SwiftPM `1.5+` | Apache-2.0 | Powers `acidscope` CLI. |
-| **Swift Atomics** | SwiftPM `1.2+` | Apache-2.0 | Lock-free SPSC ring buffer atomics. |
+| **Swift Synchronization** | Built-in Swift 6 stdlib (`Synchronization`) | Apache-2.0 | Lock-free `Atomic` / `Mutex` primitives for the SPSC ring buffer and thread-safe state (replaces external `swift-atomics`). |
 | **XcodeGen** | Homebrew (`xcodegen`) | MIT | Generates `.xcodeproj` from `project.yml`. |
 
 ### 6.2 Developer Machine Prerequisites (macOS 15 Apple Silicon)
@@ -744,7 +744,7 @@ Each phase is scoped to be **independently buildable, testable, and verifiable**
 | Metric | Target Budget | Measurement Method |
 | :--- | :--- | :--- |
 | **Render Frame Rate** | Sustained **60 fps** at `1920x1080` (simultaneous Local + NDI) | In-app metrics + Metal GPU frame counter |
-| **Total GPU Frame Time** | **< 10 ms** (projectM GL render + Metal display + UYVY compute) | `MTLCommandBuffer.gpuEndTime - gpuStartTime` + GL timer query |
+| **Total GPU Frame Time** | **< 10 ms** (projectM GL render + Metal display + UYVY compute) | `MTLCommandBuffer.gpuEndTime - gpuStartTime` + GL timer query *(Phase 1–2 `RenderCoordinator` reports wall-clock `renderNextSlot()` time including `glClientWaitSync`)* |
 | **CPU Utilization** | **< 25%** of 1 performance core at 1080p60 (no CPU pixel copies) | Instruments Time Profiler |
 | **Audio Callback Jitter** | **0 allocations, 0 locks** on IOProc / NDI audio thread | Instruments System Trace + code audit |
 | **NDI Video Glass-to-Glass** | **< 100 ms** on wired Gigabit LAN (`UYVY`) | Timestamp HUD captured in NDI Video Monitor |
@@ -778,7 +778,8 @@ When invoking **Neon Orchestrator** to implement AcidScope:
 - **iOS Platform Component Check:** `AcidScopeProtocol` passes strict Swift 6 typechecking against `iPhoneOS26.2.sdk` (`-target arm64-apple-ios17.0`). Full `xcodebuild` for `AcidScopeiOS` requires installing the iOS 26.2 platform component in *Xcode → Settings → Components* (not preinstalled on this machine).
 - **Build Environment Note:** Inside sandboxed shells where `/var/db/xcode_select_link` is unreadable, scripts auto-export `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`. Running `ProjectMSmokeTests` requires `IOSurface` / GPU access outside Seatbelt sandboxing.
 
-### Phase 1 Implementation Notes
-- **Swift 6 Built-In Atomics:** `LockFreeAudioRingBuffer`, `AudioRouter`, `IOSurfacePool`, `RenderCoordinator`, and `DisplaySleepManager` use Swift 6's standard `Synchronization` module (`Atomic`, `Mutex`) on macOS 15+, requiring zero external SwiftPM packages.
+### Phase 1 & Phase 2 Implementation Notes
+- **Swift 6 Built-In Atomics:** `LockFreeAudioRingBuffer`, `AudioRouter`, `IOSurfacePool`, `RenderCoordinator`, `DisplaySleepManager`, and `SilenceWatchdog` use Swift 6's standard `Synchronization` module (`Atomic`, `Mutex`) on macOS 15+, requiring zero external SwiftPM packages.
 - **Triple-Buffered `IOSurface` Pool:** `CProjectMBridge` manages 3 `IOSurfaceRef`/FBO slots (`acidscope_pm_render_next_slot`) with a `generation` counter so `IOSurfacePool` rebuilds zero-copy `MTLTexture`s seamlessly on resize while preserving Phase 0 API compatibility.
-- **App Launch:** Build and run `AcidScopeMac` from `AcidScope.xcodeproj` (regenerated via `./Scripts/generate-project.sh`) or via `xcodebuild ... CODE_SIGN_IDENTITY="-" DEVELOPMENT_TEAM="" build && open .../AcidScopeMac.app`.
+- **Core Audio Process Tap Async HAL Cleanup:** `AudioHardwareDestroyAggregateDevice` returns `noErr` immediately while `coreaudiod` removes the destroyed private aggregate device from `kAudioHardwarePropertyDevices` asynchronously (~5–50 ms). `ProcessTapTests` polls up to 500 ms post-`stopAll()` to confirm zero leaked `com.acidscope.tap.aggregate.*` devices across repeated runtime switch cycles.
+- **App Launch:** Build and run `AcidScopeMac` from `AcidScope.xcodeproj` (regenerated via `./Scripts/generate-project.sh`) or via `xcodebuild ... CODE_SIGN_IDENTITY="-" DEVELOPMENT_TEAM="" build && open .../AcidScopeMac.app`. Note: live audio playback verification with Apple Music/Safari and TCC System Audio permission prompts should be exercised interactively on the running app.
