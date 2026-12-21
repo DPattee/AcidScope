@@ -1,0 +1,126 @@
+name: AcidScope
+options:
+  bundleIdPrefix: com.acidscope
+  createIntermediateGroups: true
+  deploymentTarget:
+    macOS: "15.0"
+    iOS: "17.0"
+  defaultConfig: Debug
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+
+packages:
+  AcidScopeProtocol:
+    path: Packages/AcidScopeProtocol
+  AcidScopeCore:
+    path: Packages/AcidScopeCore
+
+targets:
+  AcidScopeMac:
+    type: application
+    platform: macOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: Apps/AcidScopeMac
+        excludes:
+          - Resources/Info.plist
+          - Resources/AcidScopeMac.entitlements
+      - path: ThirdParty/Presets
+        type: folder
+        buildPhase: resources
+    info:
+      path: Apps/AcidScopeMac/Resources/Info.plist
+    entitlements:
+      path: Apps/AcidScopeMac/Resources/AcidScopeMac.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.acidscope.mac
+        CODE_SIGN_STYLE: Automatic
+        ENABLE_HARDENED_RUNTIME: YES
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/../Frameworks"
+    dependencies:
+      - package: AcidScopeProtocol
+        product: AcidScopeProtocol
+      - package: AcidScopeCore
+        product: AcidScopeRender
+      - target: AcidScopeMacWidget
+        embed: true
+    postBuildScripts:
+      - name: Stage NDI Runtime
+        script: |
+          set -euo pipefail
+          NDI_SRC="${SRCROOT}/ThirdParty/NDI/libndi.dylib"
+          if [ -f "$NDI_SRC" ]; then
+            DEST_DIR="${TARGET_BUILD_DIR}/${FRAMEWORKS_FOLDER_PATH}"
+            mkdir -p "$DEST_DIR"
+            cp -f "$NDI_SRC" "$DEST_DIR/libndi.dylib"
+            chmod u+w "$DEST_DIR/libndi.dylib"
+            if [ "${CODE_SIGNING_ALLOWED:-YES}" = "YES" ] && [ -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]; then
+              /usr/bin/codesign --force --sign "${EXPANDED_CODE_SIGN_IDENTITY}" --timestamp=none "$DEST_DIR/libndi.dylib"
+            else
+              /usr/bin/codesign --force --sign - "$DEST_DIR/libndi.dylib"
+            fi
+          else
+            echo "warning: ThirdParty/NDI/libndi.dylib not found; run Scripts/stage-ndi-sdk.sh"
+          fi
+        basedOnDependencyAnalysis: false
+
+  AcidScopeMacWidget:
+    type: app-extension
+    platform: macOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: Apps/AcidScopeMacWidget
+        excludes:
+          - Resources/Info.plist
+          - Resources/AcidScopeMacWidget.entitlements
+    info:
+      path: Apps/AcidScopeMacWidget/Resources/Info.plist
+    entitlements:
+      path: Apps/AcidScopeMacWidget/Resources/AcidScopeMacWidget.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.acidscope.mac.widget
+        CODE_SIGN_STYLE: Automatic
+        SKIP_INSTALL: YES
+    dependencies:
+      - package: AcidScopeProtocol
+        product: AcidScopeProtocol
+
+  AcidScopeiOS:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Apps/AcidScopeiOS
+        excludes:
+          - Resources/Info.plist
+    info:
+      path: Apps/AcidScopeiOS/Resources/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.acidscope.ios
+        CODE_SIGN_STYLE: Automatic
+        TARGETED_DEVICE_FAMILY: "1,2"
+    dependencies:
+      - package: AcidScopeProtocol
+        product: AcidScopeProtocol
+
+schemes:
+  AcidScopeMac:
+    build:
+      targets:
+        AcidScopeMac: all
+  AcidScopeMacWidget:
+    build:
+      targets:
+        AcidScopeMacWidget: all
+  AcidScopeiOS:
+    build:
+      targets:
+        AcidScopeiOS: all

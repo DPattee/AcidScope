@@ -1,0 +1,5 @@
+module CLibProjectM [system] {
+    header "include/projectM-4/projectM.h"
+    link "projectM"
+    export *
+}

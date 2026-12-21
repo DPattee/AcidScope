@@ -1,0 +1,9 @@
+// Module map for optional official NDI SDK v6 headers.
+// When official headers are staged into ThirdParty/NDI/include/ via Scripts/stage-ndi-sdk.sh,
+// this exposes Processing.NDI.Lib.h. CNDIBridge compiles cleanly with or without official
+// headers by using runtime dlopen/dlsym against libndi.dylib.
+module CNDISDK [system] {
+    header "include/Processing.NDI.Lib.h"
+    link "ndi"
+    export *
+}

@@ -1,0 +1,6 @@
+AcidScope uses the NDI® runtime library.
+
+NDI® is a registered trademark of Vizrt NDI AB.
+https://ndi.video/
+
+See the NDI SDK license terms installed with the NDI SDK for Apple or NDI Tools for redistribution requirements.
