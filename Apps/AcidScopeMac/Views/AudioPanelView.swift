@@ -12,6 +12,37 @@ struct AudioPanelView: View {
 
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                // Non-blocking System Audio permission / silent-stream remediation banner
+                if (controller.activeAudioSource.type == .systemTap || controller.activeAudioSource.type == .appTap)
+                    && controller.audioPermissionStatus == .deniedOrSilent {
+                    HStack(spacing: 10) {
+                        Image(systemName: "speaker.slash.fill")
+                            .foregroundStyle(AcidScopeTheme.amber)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("System Audio Tap is Silent")
+                                .font(.system(size: 12, weight: .bold))
+                            Text("macOS may be blocking System Audio Recording for AcidScope. Allow access in Privacy & Security → Screen & System Audio Recording.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Open Settings") {
+                            controller.openAudioCapturePrivacySettings()
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.borderedProminent)
+                        .tint(AcidScopeTheme.amber)
+                        .foregroundStyle(.black)
+                    }
+                    .padding(10)
+                    .background(AcidScopeTheme.amber.opacity(0.14))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(AcidScopeTheme.amber.opacity(0.5), lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+
                 // Input Conditioning
                 GroupBox("Audio Conditioning") {
                     VStack(alignment: .leading, spacing: 10) {
@@ -73,7 +104,108 @@ struct AudioPanelView: View {
                     .padding(6)
                 }
 
-                // Core Audio Input Devices
+                // Section 1: System Audio Process Tap
+                GroupBox {
+                    let isSystemActive = controller.activeAudioSource.type == .systemTap
+                    Button {
+                        controller.selectSystemAudioTap()
+                    } label: {
+                        HStack {
+                            Image(systemName: isSystemActive ? "checkmark.circle.fill" : "speaker.wave.3.fill")
+                                .foregroundStyle(isSystemActive ? accent : .secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("All System Audio (Process Tap)")
+                                    .font(.system(size: 12, weight: isSystemActive ? .semibold : .regular))
+                                Text("Captures macOS output directly — excludes AcidScope, no virtual audio driver required.")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if isSystemActive {
+                                Text(statusBadge(for: controller.audioPermissionStatus))
+                                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(accent.opacity(0.18))
+                                    .foregroundStyle(accent)
+                                    .clipShape(RoundedRectangle(cornerRadius: 3))
+                            }
+                        }
+                        .padding(.vertical, 4)
+                        .padding(.horizontal, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5)
+                                .fill(isSystemActive ? accent.opacity(0.14) : Color.clear)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .padding(4)
+                } label: {
+                    Label("System Audio", systemImage: "macwindow.badge.plus")
+                }
+
+                // Section 2: Running Apps (Per-App Process Tap)
+                GroupBox {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Capture a single application's audio mixdown")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Refresh") {
+                                controller.refreshAudioSources()
+                            }
+                            .controlSize(.small)
+                        }
+                        .padding(.bottom, 2)
+
+                        if controller.runningAudioApps.isEmpty {
+                            Text("No active audio applications detected.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .padding(.vertical, 4)
+                        } else {
+                            ForEach(controller.runningAudioApps) { app in
+                                let key = app.bundleId ?? String(app.pid)
+                                let isActive = controller.activeAudioSource.type == .appTap
+                                    && controller.activeAudioSource.identifier == key
+                                Button {
+                                    controller.selectAppAudioTap(bundleIdOrPid: key, displayName: app.name)
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        appIcon(for: app.pid)
+                                            .resizable()
+                                            .frame(width: 18, height: 18)
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(app.name)
+                                                .font(.system(size: 12, weight: isActive ? .semibold : .regular))
+                                            Text(app.bundleId ?? "PID \(app.pid)")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        if isActive {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .foregroundStyle(accent)
+                                        }
+                                    }
+                                    .padding(.vertical, 4)
+                                    .padding(.horizontal, 6)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 5)
+                                            .fill(isActive ? accent.opacity(0.14) : Color.clear)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .padding(6)
+                } label: {
+                    Label("Running Apps", systemImage: "app.connected.to.app.below.fill")
+                }
+
+                // Section 3: Core Audio Input Devices
                 GroupBox {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
@@ -90,7 +222,7 @@ struct AudioPanelView: View {
                             .controlSize(.small)
                             Spacer()
                             Button("Refresh") {
-                                controller.refreshAudioDevices()
+                                controller.refreshAudioSources()
                             }
                             .controlSize(.small)
                         }
@@ -137,6 +269,22 @@ struct AudioPanelView: View {
                 }
             }
             .padding(14)
+        }
+    }
+
+    private func appIcon(for pid: Int32) -> Image {
+        if let nsIcon = NSRunningApplication(processIdentifier: pid)?.icon {
+            return Image(nsImage: nsIcon)
+        }
+        return Image(systemName: "app.fill")
+    }
+
+    private func statusBadge(for status: AudioPermissionStatus) -> String {
+        switch status {
+        case .granted: return "LIVE"
+        case .deniedOrSilent: return "SILENT"
+        case .unavailable: return "UNAVAILABLE"
+        case .unknown: return "ACTIVE"
         }
     }
 }
