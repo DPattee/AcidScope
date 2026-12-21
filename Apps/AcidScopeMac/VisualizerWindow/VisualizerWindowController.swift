@@ -6,8 +6,15 @@ import SwiftUI
 
 struct RetroHUDOverlayView: View {
     @Bindable var controller: AcidScopeAppController
+    @Environment(\.colorScheme) private var systemColorScheme
 
     var body: some View {
+        let palette = AcidScopeTheme.palette(
+            for: controller.themeMode,
+            appearance: controller.appearanceMode,
+            system: systemColorScheme
+        )
+
         VStack {
             Spacer()
             if controller.hudVisible {
@@ -15,21 +22,21 @@ struct RetroHUDOverlayView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(controller.currentPreset?.title ?? "AcidScope")
                             .font(.system(size: 18, weight: .bold, design: .monospaced))
-                            .foregroundStyle(AcidScopeTheme.phosphorGreen)
+                            .foregroundStyle(palette.accent)
                         HStack(spacing: 10) {
                             Text(controller.currentPreset?.author ?? "Unknown")
-                                .foregroundStyle(AcidScopeTheme.amber)
+                                .foregroundStyle(palette.secondaryAccent)
                             Text("·")
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(palette.secondaryText)
                             Text(controller.activeAudioSource.displayName)
-                                .foregroundStyle(.white.opacity(0.85))
+                                .foregroundStyle(palette.hudText.opacity(0.88))
                             if controller.playback.isPresetLocked {
                                 Text("[LOCK]")
-                                    .foregroundStyle(.orange)
+                                    .foregroundStyle(palette.warning)
                             }
                             if controller.audioSettings.isMuted {
                                 Text("[MUTE]")
-                                    .foregroundStyle(.red)
+                                    .foregroundStyle(palette.danger)
                             }
                         }
                         .font(.system(size: 12, design: .monospaced))
@@ -37,14 +44,14 @@ struct RetroHUDOverlayView: View {
                     Spacer()
                     Text(String(format: "%.0f FPS", controller.metrics.renderFps))
                         .font(.system(size: 14, weight: .bold, design: .monospaced))
-                        .foregroundStyle(AcidScopeTheme.phosphorGreen)
+                        .foregroundStyle(palette.accent)
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 12)
-                .background(AcidScopeTheme.chassis.opacity(0.82))
+                .background(palette.hudBackground)
                 .overlay(
                     RoundedRectangle(cornerRadius: 8)
-                        .stroke(AcidScopeTheme.phosphorGreen.opacity(0.4), lineWidth: 1)
+                        .stroke(palette.hudBorder, lineWidth: 1)
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 8))
                 .padding(24)
@@ -53,6 +60,7 @@ struct RetroHUDOverlayView: View {
         }
         .animation(.easeInOut(duration: 0.25), value: controller.hudVisible)
         .allowsHitTesting(false)
+        .preferredColorScheme(controller.appearanceMode.preferredColorScheme)
     }
 }
 

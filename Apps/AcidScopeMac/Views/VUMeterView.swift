@@ -1,19 +1,18 @@
-import AcidScopeControl
 import AcidScopeProtocol
 import SwiftUI
 
 struct VUMeterView: View {
     let levels: AudioLevels
-    let themeMode: UIThemeMode
+    let palette: AcidScopePalette
 
     var body: some View {
         VStack(spacing: 4) {
             meterRow(label: "L", rms: levels.rmsL, peak: levels.peakL)
             meterRow(label: "R", rms: levels.rmsR, peak: levels.peakR)
             HStack(spacing: 8) {
-                bandBar(label: "B", value: levels.bass, color: AcidScopeTheme.phosphorGreen)
-                bandBar(label: "M", value: levels.mid, color: AcidScopeTheme.amber)
-                bandBar(label: "T", value: levels.treble, color: .cyan)
+                bandBar(label: "B", value: levels.bass, color: palette.vuLow)
+                bandBar(label: "M", value: levels.mid, color: palette.vuMid)
+                bandBar(label: "T", value: levels.treble, color: palette.tertiaryAccent)
             }
             .padding(.top, 2)
         }
@@ -27,7 +26,7 @@ struct VUMeterView: View {
         return HStack(spacing: 4) {
             Text(label)
                 .font(.system(size: 10, weight: .bold, design: .monospaced))
-                .foregroundStyle(themeMode == .acid90s ? AcidScopeTheme.amber : .secondary)
+                .foregroundStyle(palette.usesNativeChrome ? palette.secondaryText : palette.secondaryAccent)
                 .frame(width: 12)
             HStack(spacing: 2) {
                 ForEach(0..<segments, id: \.self) { idx in
@@ -44,13 +43,13 @@ struct VUMeterView: View {
         HStack(spacing: 3) {
             Text(label)
                 .font(.system(size: 9, weight: .bold, design: .monospaced))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(palette.secondaryText)
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     RoundedRectangle(cornerRadius: 1)
-                        .fill(Color.white.opacity(0.08))
+                        .fill(palette.meterTrack)
                     RoundedRectangle(cornerRadius: 1)
-                        .fill(color.opacity(0.85))
+                        .fill(color.opacity(0.9))
                         .frame(width: max(0, geo.size.width * min(max(value, 0), 1)))
                 }
             }
@@ -60,14 +59,14 @@ struct VUMeterView: View {
 
     private func segmentColor(idx: Int, total: Int, isLit: Bool) -> Color {
         guard isLit else {
-            return Color.white.opacity(themeMode == .acid90s ? 0.07 : 0.12)
+            return palette.meterTrack
         }
         let ratio = Double(idx) / Double(max(total - 1, 1))
         if ratio > 0.85 {
-            return AcidScopeTheme.hotRed
+            return palette.vuPeak
         } else if ratio > 0.65 {
-            return AcidScopeTheme.amber
+            return palette.vuMid
         }
-        return themeMode == .acid90s ? AcidScopeTheme.phosphorGreen : .green
+        return palette.vuLow
     }
 }

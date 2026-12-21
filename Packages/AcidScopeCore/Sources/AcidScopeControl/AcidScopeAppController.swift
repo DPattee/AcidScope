@@ -8,14 +8,49 @@ import Foundation
 import Observation
 
 public enum UIThemeMode: String, CaseIterable, Identifiable, Sendable {
-    case acid90s
+    case jazz
+    case outrun
     case nativeMac
 
     public var id: String { rawValue }
+
     public var label: String {
         switch self {
-        case .acid90s: return "Classic 90s Acid"
+        case .jazz: return "Jazz"
+        case .outrun: return "Outrun"
         case .nativeMac: return "Native macOS"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .jazz: return "Jazz"
+        case .outrun: return "Outrun"
+        case .nativeMac: return "Native"
+        }
+    }
+
+    public var eraSubtitle: String {
+        switch self {
+        case .jazz: return "90s Solo Cup Swoosh"
+        case .outrun: return "80s Synthwave Sunset"
+        case .nativeMac: return "Adaptive macOS System"
+        }
+    }
+}
+
+public enum UIAppearanceMode: String, CaseIterable, Identifiable, Sendable {
+    case dark
+    case light
+    case system
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .dark: return "Dark"
+        case .light: return "Light"
+        case .system: return "System"
         }
     }
 }
@@ -31,8 +66,20 @@ public final class AcidScopeAppController {
     public let presetManager: PresetManager
     public let displaySleepManager = DisplaySleepManager()
 
+    private static let themeModeDefaultsKey = "AcidScope.uiThemeMode"
+    private static let appearanceModeDefaultsKey = "AcidScope.uiAppearanceMode"
+
     // Observable UI state
-    public var themeMode: UIThemeMode = .acid90s
+    public var themeMode: UIThemeMode = .jazz {
+        didSet {
+            UserDefaults.standard.set(themeMode.rawValue, forKey: Self.themeModeDefaultsKey)
+        }
+    }
+    public var appearanceMode: UIAppearanceMode = .dark {
+        didSet {
+            UserDefaults.standard.set(appearanceMode.rawValue, forKey: Self.appearanceModeDefaultsKey)
+        }
+    }
     public var playback = PlaybackState()
     public var presets: [PresetInfo] = []
     public var folders: [String] = []
@@ -59,6 +106,15 @@ public final class AcidScopeAppController {
     public var onApplyVisualizerMode: ((LocalDisplayMode, String?) -> Void)?
 
     public init() {
+        if let savedThemeRaw = UserDefaults.standard.string(forKey: Self.themeModeDefaultsKey),
+           let savedTheme = UIThemeMode(rawValue: savedThemeRaw) {
+            self.themeMode = savedTheme
+        }
+        if let savedAppearanceRaw = UserDefaults.standard.string(forKey: Self.appearanceModeDefaultsKey),
+           let savedAppearance = UIAppearanceMode(rawValue: savedAppearanceRaw) {
+            self.appearanceMode = savedAppearance
+        }
+
         self.audioEngine = AudioEngineManager()
         let bundledURL = Self.findBundledPresetsDirectory()
         self.presetManager = PresetManager(bundledFolder: bundledURL)

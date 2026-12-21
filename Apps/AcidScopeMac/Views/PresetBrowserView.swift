@@ -5,6 +5,7 @@ import SwiftUI
 
 struct PresetBrowserView: View {
     @Bindable var controller: AcidScopeAppController
+    @Environment(\.colorScheme) private var systemColorScheme
     @State private var searchText = ""
     @State private var selectedFolder = ""
     @State private var favoritesOnly = false
@@ -18,7 +19,11 @@ struct PresetBrowserView: View {
     }
 
     var body: some View {
-        let accent = AcidScopeTheme.accent(for: controller.themeMode)
+        let palette = AcidScopeTheme.palette(
+            for: controller.themeMode,
+            appearance: controller.appearanceMode,
+            system: systemColorScheme
+        )
 
         VStack(spacing: 0) {
             HStack(spacing: 8) {
@@ -55,6 +60,7 @@ struct PresetBrowserView: View {
             .padding(10)
 
             Divider()
+                .overlay(palette.bezel.opacity(0.6))
 
             List(filteredPresets) { preset in
                 let isCurrent = controller.currentPreset?.id == preset.id
@@ -63,7 +69,7 @@ struct PresetBrowserView: View {
                         controller.toggleFavorite(id: preset.id)
                     } label: {
                         Image(systemName: preset.isFavorite ? "star.fill" : "star")
-                            .foregroundStyle(preset.isFavorite ? AcidScopeTheme.amber : .secondary)
+                            .foregroundStyle(preset.isFavorite ? palette.secondaryAccent : palette.secondaryText)
                     }
                     .buttonStyle(.plain)
 
@@ -71,20 +77,20 @@ struct PresetBrowserView: View {
                         HStack(spacing: 6) {
                             Text(preset.title)
                                 .font(.system(size: 12, weight: isCurrent ? .bold : .regular, design: .monospaced))
-                                .foregroundStyle(isCurrent ? accent : .primary)
+                                .foregroundStyle(isCurrent ? palette.accent : palette.primaryText)
                             if preset.isQuarantined {
                                 Text("QUARANTINED")
                                     .font(.system(size: 9, weight: .bold, design: .monospaced))
                                     .padding(.horizontal, 4)
                                     .padding(.vertical, 1)
-                                    .background(Color.red.opacity(0.25))
-                                    .foregroundStyle(.red)
+                                    .background(palette.danger.opacity(0.22))
+                                    .foregroundStyle(palette.danger)
                                     .clipShape(RoundedRectangle(cornerRadius: 3))
                             }
                         }
                         Text("\(preset.author ?? "Unknown") · \(preset.folder)")
                             .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(palette.secondaryText)
                     }
 
                     Spacer()
@@ -92,10 +98,12 @@ struct PresetBrowserView: View {
                     if preset.playCount > 0 {
                         Text("\(preset.playCount)×")
                             .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(palette.secondaryText)
                     }
                 }
                 .padding(.vertical, 2)
+                .listRowBackground(isCurrent ? palette.accent.opacity(0.14) : Color.clear)
+                .listRowSeparatorTint(palette.bezel.opacity(0.5))
                 .contentShape(Rectangle())
                 .onTapGesture(count: 2) {
                     let hard = NSEvent.modifierFlags.contains(.option)
@@ -120,18 +128,25 @@ struct PresetBrowserView: View {
                 }
             }
             .listStyle(.inset)
+            .scrollContentBackground(palette.usesNativeChrome ? .automatic : .hidden)
+            .background(palette.listBackground)
+
+            Divider()
+                .overlay(palette.bezel.opacity(0.5))
 
             HStack {
                 Text("\(filteredPresets.count) presets shown (\(controller.presets.count) total)")
                     .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(palette.secondaryText)
                 Spacer()
                 Text("Double-click: soft cut · Option+double-click: hard cut")
                     .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(palette.secondaryText)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
+            .background(palette.panelSurface.opacity(0.5))
         }
+        .tint(palette.accent)
     }
 }

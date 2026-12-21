@@ -5,8 +5,15 @@ import SwiftUI
 
 struct OutputsPanelView: View {
     @Bindable var controller: AcidScopeAppController
+    @Environment(\.colorScheme) private var systemColorScheme
 
     var body: some View {
+        let palette = AcidScopeTheme.palette(
+            for: controller.themeMode,
+            appearance: controller.appearanceMode,
+            system: systemColorScheme
+        )
+
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 GroupBox("Local Display Visualizer") {
@@ -16,8 +23,8 @@ struct OutputsPanelView: View {
                                 controller.setVisualizerOpen(!controller.isVisualizerOpen)
                             }
                             .buttonStyle(.borderedProminent)
-                            .tint(AcidScopeTheme.accent(for: controller.themeMode))
-                            .foregroundStyle(controller.themeMode == .acid90s ? .black : .white)
+                            .tint(palette.accent)
+                            .foregroundStyle(palette.accentForeground)
 
                             Button("Windowed") {
                                 controller.setDisplayMode(.windowed)
@@ -86,7 +93,8 @@ struct OutputsPanelView: View {
                             label: "Preset Duration",
                             value: controller.playback.presetDurationSec,
                             range: 5...120,
-                            unit: "s"
+                            unit: "s",
+                            palette: palette
                         ) { val in
                             controller.updatePlayback { p in
                                 PlaybackState(
@@ -102,7 +110,8 @@ struct OutputsPanelView: View {
                             label: "Soft Cut Duration",
                             value: controller.playback.softCutDurationSec,
                             range: 0.5...10,
-                            unit: "s"
+                            unit: "s",
+                            palette: palette
                         ) { val in
                             controller.updatePlayback { p in
                                 PlaybackState(
@@ -118,7 +127,8 @@ struct OutputsPanelView: View {
                             label: "Beat Sensitivity",
                             value: controller.playback.beatSensitivity,
                             range: 0.2...3.0,
-                            unit: "×"
+                            unit: "×",
+                            palette: palette
                         ) { val in
                             controller.updatePlayback { p in
                                 PlaybackState(
@@ -175,12 +185,14 @@ struct OutputsPanelView: View {
                 GroupBox("Keyboard Shortcuts (Visualizer Window)") {
                     Text("Space: Lock · ←/→: Prev/Next · R: Random · F: Borderless Fullscreen · H: Cycle HUD · L: Favorite · M: Mute · P: Pause · Esc: Exit Fullscreen")
                         .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(palette.secondaryText)
                         .padding(4)
                 }
             }
             .padding(14)
         }
+        .groupBoxStyle(AcidScopeGroupBoxStyle(palette: palette))
+        .tint(palette.accent)
     }
 
     private func sliderRow(
@@ -188,15 +200,18 @@ struct OutputsPanelView: View {
         value: Double,
         range: ClosedRange<Double>,
         unit: String,
+        palette: AcidScopePalette,
         onChange: @escaping (Double) -> Void
     ) -> some View {
         HStack {
             Text(label)
                 .font(.caption)
+                .foregroundStyle(palette.primaryText)
                 .frame(width: 120, alignment: .leading)
             Slider(value: Binding(get: { value }, set: onChange), in: range)
             Text(String(format: "%.1f%@", value, unit))
                 .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(palette.primaryText)
                 .frame(width: 56, alignment: .trailing)
         }
     }

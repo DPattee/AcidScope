@@ -4,6 +4,7 @@ import SwiftUI
 
 struct ControlWindowView: View {
     @Bindable var controller: AcidScopeAppController
+    @Environment(\.colorScheme) private var systemColorScheme
     @State private var selectedTab: ControlTab = .presets
 
     enum ControlTab: String, CaseIterable, Identifiable {
@@ -22,8 +23,11 @@ struct ControlWindowView: View {
     }
 
     var body: some View {
-        let isAcid = controller.themeMode == .acid90s
-        let accent = AcidScopeTheme.accent(for: controller.themeMode)
+        let palette = AcidScopeTheme.palette(
+            for: controller.themeMode,
+            appearance: controller.appearanceMode,
+            system: systemColorScheme
+        )
 
         VStack(spacing: 0) {
             // Top deck: live mini-preview + LCD ticker + transport + VU meters
@@ -37,7 +41,7 @@ struct ControlWindowView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 6))
                 .overlay(
                     RoundedRectangle(cornerRadius: 6)
-                        .stroke(isAcid ? AcidScopeTheme.bezel : Color.secondary.opacity(0.3), lineWidth: 1)
+                        .stroke(palette.bezel, lineWidth: 1)
                 )
                 .onTapGesture(count: 2) {
                     controller.setVisualizerOpen(!controller.isVisualizerOpen)
@@ -49,40 +53,41 @@ struct ControlWindowView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(controller.currentPreset?.title ?? "No Preset Loaded")
                                 .font(.system(size: 14, weight: .bold, design: .monospaced))
-                                .foregroundStyle(isAcid ? AcidScopeTheme.phosphorGreen : .primary)
+                                .foregroundStyle(palette.usesNativeChrome ? palette.primaryText : palette.accent)
                                 .lineLimit(1)
                             Text(subtitleText)
                                 .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(isAcid ? AcidScopeTheme.amber : .secondary)
+                                .foregroundStyle(palette.usesNativeChrome ? palette.secondaryText : palette.secondaryAccent)
                                 .lineLimit(1)
                         }
                         Spacer()
                         VStack(alignment: .trailing, spacing: 2) {
                             Text(String(format: "%.0f FPS", controller.metrics.renderFps))
                                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(accent)
+                                .foregroundStyle(palette.accent)
                             Text(String(format: "%.1f ms", controller.metrics.gpuFrameMs))
                                 .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(palette.secondaryText)
                         }
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
-                    .background(isAcid ? AcidScopeTheme.lcdBackground : Color(nsColor: .textBackgroundColor))
+                    .background(palette.lcdBackground)
                     .clipShape(RoundedRectangle(cornerRadius: 4))
                     .overlay(
                         RoundedRectangle(cornerRadius: 4)
-                            .stroke(isAcid ? AcidScopeTheme.phosphorGreen.opacity(0.25) : Color.secondary.opacity(0.2), lineWidth: 1)
+                            .stroke(palette.lcdBorder, lineWidth: 1)
                     )
 
                     // Transport controls
                     HStack(spacing: 6) {
-                        transportButton(icon: "backward.fill", help: "Previous Preset") {
+                        transportButton(icon: "backward.fill", palette: palette, help: "Previous Preset") {
                             controller.previousPreset()
                         }
                         transportButton(
                             icon: controller.playback.isPaused ? "play.fill" : "pause.fill",
                             active: controller.playback.isPaused,
+                            palette: palette,
                             help: "Pause / Resume"
                         ) {
                             controller.togglePause()
@@ -90,6 +95,7 @@ struct ControlWindowView: View {
                         transportButton(
                             icon: controller.playback.isPresetLocked ? "lock.fill" : "lock.open",
                             active: controller.playback.isPresetLocked,
+                            palette: palette,
                             help: "Lock Preset"
                         ) {
                             controller.toggleLock()
@@ -97,19 +103,21 @@ struct ControlWindowView: View {
                         transportButton(
                             icon: "shuffle",
                             active: controller.playback.isShuffled,
+                            palette: palette,
                             help: "Shuffle"
                         ) {
                             controller.toggleShuffle()
                         }
-                        transportButton(icon: "die.face.5", help: "Random Preset") {
+                        transportButton(icon: "die.face.5", palette: palette, help: "Random Preset") {
                             controller.randomPreset()
                         }
-                        transportButton(icon: "forward.fill", help: "Next Preset") {
+                        transportButton(icon: "forward.fill", palette: palette, help: "Next Preset") {
                             controller.nextPreset()
                         }
                         transportButton(
                             icon: (controller.currentPreset?.isFavorite == true) ? "star.fill" : "star",
                             active: controller.currentPreset?.isFavorite == true,
+                            palette: palette,
                             help: "Favorite Preset"
                         ) {
                             controller.toggleFavorite()
@@ -119,35 +127,38 @@ struct ControlWindowView: View {
                             controller.setVisualizerOpen(!controller.isVisualizerOpen)
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(isAcid ? AcidScopeTheme.phosphorGreen : .accentColor)
-                        .foregroundStyle(isAcid ? .black : .white)
+                        .tint(palette.accent)
+                        .foregroundStyle(palette.accentForeground)
                         .controlSize(.small)
                     }
 
-                    VUMeterView(levels: controller.audioLevels, themeMode: controller.themeMode)
+                    VUMeterView(levels: controller.audioLevels, palette: palette)
                 }
             }
             .padding(14)
-            .background(AcidScopeTheme.surface(for: controller.themeMode))
+            .background(palette.panelSurface)
 
             if let error = controller.lastError {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.yellow)
+                        .foregroundStyle(palette.warning)
                     Text(error)
                         .font(.caption)
+                        .foregroundStyle(palette.primaryText)
                         .lineLimit(2)
                     Spacer()
                     Button("Dismiss") { controller.lastError = nil }
                         .buttonStyle(.borderless)
                         .font(.caption)
+                        .foregroundStyle(palette.primaryText)
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 6)
-                .background(Color.red.opacity(0.2))
+                .background(palette.danger.opacity(0.20))
             }
 
             Divider()
+                .overlay(palette.bezel.opacity(0.6))
 
             // Tabs + Content
             HStack(spacing: 0) {
@@ -166,28 +177,23 @@ struct ControlWindowView: View {
                             .padding(.vertical, 7)
                             .background(
                                 RoundedRectangle(cornerRadius: 6)
-                                    .fill(selectedTab == tab ? accent.opacity(0.18) : Color.clear)
+                                    .fill(selectedTab == tab ? palette.accent.opacity(0.18) : Color.clear)
                             )
-                            .foregroundStyle(selectedTab == tab ? accent : .primary)
+                            .foregroundStyle(selectedTab == tab ? palette.accent : palette.primaryText)
                         }
                         .buttonStyle(.plain)
                     }
 
                     Spacer()
 
-                    Picker("Theme", selection: $controller.themeMode) {
-                        ForEach(UIThemeMode.allCases) { mode in
-                            Text(mode == .acid90s ? "90s Acid" : "Native").tag(mode)
-                        }
-                    }
-                    .labelsHidden()
-                    .controlSize(.small)
+                    themeSelectorBox(palette: palette)
                 }
                 .padding(10)
-                .frame(width: 135)
-                .background(AcidScopeTheme.surface(for: controller.themeMode).opacity(0.6))
+                .frame(width: 168)
+                .background(palette.panelSurface.opacity(0.75))
 
                 Divider()
+                    .overlay(palette.bezel.opacity(0.6))
 
                 Group {
                     switch selectedTab {
@@ -202,9 +208,102 @@ struct ControlWindowView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .background(AcidScopeTheme.background(for: controller.themeMode))
-        .preferredColorScheme(isAcid ? .dark : nil)
-        .frame(minWidth: 780, minHeight: 540)
+        .background(palette.windowBackground)
+        .foregroundStyle(palette.primaryText)
+        .tint(palette.accent)
+        .preferredColorScheme(controller.appearanceMode.preferredColorScheme)
+        .frame(minWidth: 820, minHeight: 540)
+    }
+
+    private func themeSelectorBox(palette: AcidScopePalette) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Text("COLOR SCHEME")
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundStyle(palette.secondaryText)
+                Spacer(minLength: 0)
+                HStack(spacing: 3) {
+                    ForEach(Array(palette.swatchColors.enumerated()), id: \.offset) { _, color in
+                        Circle()
+                            .fill(color)
+                            .frame(width: 7, height: 7)
+                            .overlay(
+                                Circle()
+                                    .stroke(palette.primaryText.opacity(0.22), lineWidth: 0.5)
+                            )
+                    }
+                }
+            }
+
+            Menu {
+                ForEach(UIThemeMode.allCases) { mode in
+                    Button {
+                        controller.themeMode = mode
+                    } label: {
+                        HStack {
+                            Text(mode.label)
+                            if controller.themeMode == mode {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Text(controller.themeMode.shortLabel)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.primaryText)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(palette.secondaryText)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(palette.controlFill)
+                .clipShape(RoundedRectangle(cornerRadius: 5))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5)
+                        .stroke(palette.bezel, lineWidth: 1)
+                )
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .accessibilityLabel("Color Scheme")
+
+            Picker("Appearance", selection: $controller.appearanceMode) {
+                ForEach(UIAppearanceMode.allCases) { mode in
+                    Image(systemName: appearanceIcon(for: mode))
+                        .accessibilityLabel(mode.label)
+                        .help("\(mode.label) Mode")
+                        .tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+
+            Text(palette.tagline)
+                .font(.system(size: 9, design: .monospaced))
+                .foregroundStyle(palette.secondaryText)
+                .lineLimit(1)
+        }
+        .padding(8)
+        .background(palette.cardSurface.opacity(palette.usesNativeChrome ? 0.65 : 1.0))
+        .clipShape(RoundedRectangle(cornerRadius: 7))
+        .overlay(
+            RoundedRectangle(cornerRadius: 7)
+                .stroke(palette.bezel, lineWidth: 1)
+        )
+    }
+
+    private func appearanceIcon(for mode: UIAppearanceMode) -> String {
+        switch mode {
+        case .dark: return "moon.fill"
+        case .light: return "sun.max.fill"
+        case .system: return "circle.lefthalf.filled"
+        }
     }
 
     private var subtitleText: String {
@@ -217,18 +316,18 @@ struct ControlWindowView: View {
     private func transportButton(
         icon: String,
         active: Bool = false,
+        palette: AcidScopePalette,
         help: String,
         action: @escaping () -> Void
     ) -> some View {
-        let accent = AcidScopeTheme.accent(for: controller.themeMode)
-        return Button(action: action) {
+        Button(action: action) {
             Image(systemName: icon)
                 .font(.system(size: 12, weight: .semibold))
                 .frame(width: 28, height: 24)
-                .foregroundStyle(active ? (controller.themeMode == .acid90s ? .black : .white) : .primary)
+                .foregroundStyle(active ? palette.accentForeground : palette.primaryText)
                 .background(
                     RoundedRectangle(cornerRadius: 4)
-                        .fill(active ? accent : Color.white.opacity(0.08))
+                        .fill(active ? palette.accent : palette.controlFill)
                 )
         }
         .buttonStyle(.plain)

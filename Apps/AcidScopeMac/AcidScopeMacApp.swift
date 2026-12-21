@@ -41,7 +41,7 @@ struct AcidScopeMacApp: App {
         Window("AcidScope Controls", id: "controls") {
             ControlWindowView(controller: appDelegate.controller)
         }
-        .defaultSize(width: 860, height: 600)
+        .defaultSize(width: 900, height: 620)
 
         MenuBarExtra("AcidScope", systemImage: appDelegate.controller.isVisualizerOpen ? "waveform.circle.fill" : "waveform") {
             Text(appDelegate.controller.currentPreset?.title ?? "No Preset")
@@ -93,6 +93,30 @@ struct AcidScopeMacApp: App {
             }
             Button(appDelegate.controller.audioSettings.isMuted ? "Unmute Audio" : "Mute Audio") {
                 appDelegate.controller.toggleMute()
+            }
+            Divider()
+            Menu("Color Scheme") {
+                ForEach(UIThemeMode.allCases) { mode in
+                    Toggle(
+                        mode.label,
+                        isOn: Binding(
+                            get: { appDelegate.controller.themeMode == mode },
+                            set: { _ in appDelegate.controller.themeMode = mode }
+                        )
+                    )
+                }
+                Divider()
+                Section("Appearance") {
+                    ForEach(UIAppearanceMode.allCases) { mode in
+                        Toggle(
+                            mode.label,
+                            isOn: Binding(
+                                get: { appDelegate.controller.appearanceMode == mode },
+                                set: { _ in appDelegate.controller.appearanceMode = mode }
+                            )
+                        )
+                    }
+                }
             }
             Divider()
             Button(appDelegate.controller.isVisualizerOpen ? "Hide Visualizer" : "Show Visualizer") {
