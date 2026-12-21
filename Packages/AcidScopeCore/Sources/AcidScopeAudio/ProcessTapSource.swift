@@ -81,10 +81,15 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
     }
 
     public static func enumerateRunningAudioApps() -> [RunningAudioApp] {
+        struct MergedEntry {
+            var isOutputting: Bool
+            var hasRunningApp: Bool
+            var app: RunningAudioApp
+        }
+
         let selfPID = getpid()
         let processObjects = allProcessObjectIDs()
-        var entries: [(isOutputting: Bool, app: RunningAudioApp)] = []
-        var seenKeys = Set<String>()
+        var merged: [String: MergedEntry] = [:]
 
         for objectID in processObjects where objectID != kAudioObjectUnknown {
             guard let pid = processPID(for: objectID), pid > 0, pid != selfPID else { continue }
@@ -94,16 +99,27 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
             let name = runningApp?.localizedName
                 ?? bundleId
                 ?? "PID \(pid)"
-
-            // Skip anonymous system helper daemons unless actively outputting audio
-            if runningApp == nil && !isOutputting { continue }
-
+            let hasRunningApp = runningApp != nil
             let key = bundleId ?? String(pid)
-            guard seenKeys.insert(key).inserted else { continue }
-            entries.append((isOutputting, RunningAudioApp(pid: pid, bundleId: bundleId, name: name)))
+
+            if var existing = merged[key] {
+                existing.isOutputting = existing.isOutputting || isOutputting
+                if !existing.hasRunningApp && hasRunningApp {
+                    existing.app = RunningAudioApp(pid: pid, bundleId: bundleId, name: name)
+                    existing.hasRunningApp = true
+                }
+                merged[key] = existing
+            } else {
+                merged[key] = MergedEntry(
+                    isOutputting: isOutputting,
+                    hasRunningApp: hasRunningApp,
+                    app: RunningAudioApp(pid: pid, bundleId: bundleId, name: name)
+                )
+            }
         }
 
-        return entries
+        return merged.values
+            .filter { $0.hasRunningApp || $0.isOutputting }
             .sorted { lhs, rhs in
                 if lhs.isOutputting != rhs.isOutputting { return lhs.isOutputting }
                 return lhs.app.name.localizedCaseInsensitiveCompare(rhs.app.name) == .orderedAscending
@@ -192,11 +208,11 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
     public func startAppTapSync(bundleIdOrPid: String) throws {
         stopSync()
 
-        guard let target = Self.resolveProcessObject(matching: bundleIdOrPid) else {
+        guard let target = Self.resolveProcessObjects(matching: bundleIdOrPid) else {
             throw ProcessTapError.processNotFound(bundleIdOrPid)
         }
 
-        let desc = CATapDescription(stereoMixdownOfProcesses: [target.objectID])
+        let desc = CATapDescription(stereoMixdownOfProcesses: target.objectIDs)
         desc.name = "AcidScope App Tap (\(target.displayName))"
         desc.isPrivate = true
         desc.muteBehavior = .unmuted
@@ -206,7 +222,7 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
             type: .appTap,
             identifier: bundleIdOrPid,
             displayName: target.displayName,
-            targetObjectIDs: [target.objectID]
+            targetObjectIDs: target.objectIDs
         )
     }
 
@@ -427,23 +443,33 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
         return objectID
     }
 
-    private static func resolveProcessObject(matching identifier: String) -> (objectID: AudioObjectID, displayName: String)? {
+    private static func resolveProcessObjects(matching identifier: String) -> (objectIDs: [AudioObjectID], displayName: String)? {
         if let pidInt = Int32(identifier),
            let objID = translatePIDToProcessObject(pidInt) {
             let name = NSRunningApplication(processIdentifier: pidInt)?.localizedName ?? "PID \(pidInt)"
-            return (objID, name)
+            return ([objID], name)
         }
         let lower = identifier.lowercased()
+        var matchedIDs: [AudioObjectID] = []
+        var preferredName: String?
+        var fallbackName: String?
         for objID in allProcessObjectIDs() where objID != kAudioObjectUnknown {
             guard let pid = processPID(for: objID) else { continue }
             let app = NSRunningApplication(processIdentifier: pid)
             let bundleId = app?.bundleIdentifier ?? processBundleID(for: objID)
             let name = app?.localizedName ?? bundleId ?? "PID \(pid)"
             if bundleId?.lowercased() == lower || name.lowercased() == lower {
-                return (objID, name)
+                matchedIDs.append(objID)
+                if preferredName == nil, let localized = app?.localizedName {
+                    preferredName = localized
+                }
+                if fallbackName == nil {
+                    fallbackName = name
+                }
             }
         }
-        return nil
+        guard !matchedIDs.isEmpty else { return nil }
+        return (matchedIDs, preferredName ?? fallbackName ?? identifier)
     }
 
     private static func processPID(for objectID: AudioObjectID) -> pid_t? {
