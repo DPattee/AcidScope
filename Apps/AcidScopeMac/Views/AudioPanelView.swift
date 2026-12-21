@@ -21,18 +21,30 @@ struct AudioPanelView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("System Audio Tap is Silent")
                                 .font(.system(size: 12, weight: .bold))
-                            Text("macOS may be blocking System Audio Recording for AcidScope. Allow access in Privacy & Security → Screen & System Audio Recording.")
+                            Text("macOS may be blocking System Audio Recording for AcidScope. Allow access in Privacy & Security → Screen & System Audio Recording, then click Retry Tap (or restart AcidScope if macOS requires relaunch).")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("Open Settings") {
-                            controller.openAudioCapturePrivacySettings()
+                        HStack(spacing: 6) {
+                            Button("Retry Tap") {
+                                if controller.activeAudioSource.type == .appTap,
+                                   let id = controller.activeAudioSource.identifier {
+                                    controller.selectAppAudioTap(bundleIdOrPid: id, displayName: controller.activeAudioSource.displayName)
+                                } else {
+                                    controller.selectSystemAudioTap()
+                                }
+                            }
+                            .controlSize(.small)
+                            .buttonStyle(.bordered)
+                            Button("Open Settings") {
+                                controller.openAudioCapturePrivacySettings()
+                            }
+                            .controlSize(.small)
+                            .buttonStyle(.borderedProminent)
+                            .tint(AcidScopeTheme.amber)
+                            .foregroundStyle(.black)
                         }
-                        .controlSize(.small)
-                        .buttonStyle(.borderedProminent)
-                        .tint(AcidScopeTheme.amber)
-                        .foregroundStyle(.black)
                     }
                     .padding(10)
                     .background(AcidScopeTheme.amber.opacity(0.14))
