@@ -8,7 +8,7 @@ public final class AudioEngineManager: @unchecked Sendable {
     public let ringBuffer: LockFreeAudioRingBuffer
     public let router: AudioRouter
     public let inputSource: CoreAudioInputSource
-    public let processTapSource: ProcessTapSource
+    public let systemAudioProvider: any SystemAudioCaptureProvider
 
     private struct Callbacks: Sendable {
         var onTargetProcessExited: (@Sendable (String) -> Void)?
@@ -27,13 +27,13 @@ public final class AudioEngineManager: @unchecked Sendable {
     }
 
     public var onRunningAppsChanged: (@Sendable ([RunningAudioApp]) -> Void)? {
-        get { processTapSource.onRunningAppsChanged }
-        set { processTapSource.onRunningAppsChanged = newValue }
+        get { systemAudioProvider.onRunningAppsChanged }
+        set { systemAudioProvider.onRunningAppsChanged = newValue }
     }
 
     public var onPermissionStatusChanged: (@Sendable (AudioPermissionStatus) -> Void)? {
-        get { processTapSource.onPermissionStatusChanged }
-        set { processTapSource.onPermissionStatusChanged = newValue }
+        get { systemAudioProvider.onPermissionStatusChanged }
+        set { systemAudioProvider.onPermissionStatusChanged = newValue }
     }
 
     public var onTargetProcessExited: (@Sendable (String) -> Void)? {
@@ -48,14 +48,16 @@ public final class AudioEngineManager: @unchecked Sendable {
 
     public init(
         ringBuffer: LockFreeAudioRingBuffer = LockFreeAudioRingBuffer(capacityFrames: 16_384),
-        router: AudioRouter = AudioRouter()
+        router: AudioRouter = AudioRouter(),
+        systemAudioProvider: (any SystemAudioCaptureProvider)? = nil
     ) {
         self.ringBuffer = ringBuffer
         self.router = router
         self.inputSource = CoreAudioInputSource(ringBuffer: ringBuffer)
-        self.processTapSource = ProcessTapSource(ringBuffer: ringBuffer)
+        let provider = systemAudioProvider ?? ProcessTapSource(ringBuffer: ringBuffer)
+        self.systemAudioProvider = provider
 
-        self.processTapSource.onTargetProcessExited = { [weak self] appName in
+        provider.onTargetProcessExited = { [weak self] appName in
             guard let self else { return }
             self.activeSourceBox.withLock {
                 $0 = ActiveAudioSource(type: .inputDevice, displayName: "Stopped")
@@ -64,7 +66,7 @@ public final class AudioEngineManager: @unchecked Sendable {
             callback?(appName)
         }
 
-        self.processTapSource.onSampleRateChanged = { [weak self] newRate in
+        provider.onSampleRateChanged = { [weak self] newRate in
             guard let self else { return }
             self.activeSourceBox.withLock { source in
                 guard source.type == .systemTap || source.type == .appTap else { return }
@@ -88,7 +90,7 @@ public final class AudioEngineManager: @unchecked Sendable {
     }
 
     public var permissionStatus: AudioPermissionStatus {
-        processTapSource.currentPermissionStatus
+        systemAudioProvider.currentPermissionStatus
     }
 
     public func availableInputDevices() -> [AudioInputDevice] {
@@ -96,20 +98,20 @@ public final class AudioEngineManager: @unchecked Sendable {
     }
 
     public func availableRunningApps() -> [RunningAudioApp] {
-        ProcessTapSource.enumerateRunningAudioApps()
+        systemAudioProvider.enumerateRunningAudioApps()
     }
 
     public func selectSystemTap() throws -> ActiveAudioSource {
         try lifecycleLock.withLock { _ in
             stopAllLocked()
             ringBuffer.requestReset()
-            try processTapSource.startSystemTapSync()
+            try systemAudioProvider.startSystemTapSync()
             let source = ActiveAudioSource(
                 type: .systemTap,
                 identifier: nil,
                 displayName: "System Audio",
                 channelOffset: 0,
-                sampleRate: processTapSource.activeSampleRate,
+                sampleRate: systemAudioProvider.activeSampleRate,
                 channels: 2
             )
             activeSourceBox.withLock { $0 = source }
@@ -121,7 +123,7 @@ public final class AudioEngineManager: @unchecked Sendable {
         try lifecycleLock.withLock { _ in
             stopAllLocked()
             ringBuffer.requestReset()
-            try processTapSource.startAppTapSync(bundleIdOrPid: bundleIdOrPid)
+            try systemAudioProvider.startAppTapSync(bundleIdOrPid: bundleIdOrPid)
             let resolvedName = displayName
                 ?? availableRunningApps().first(where: { $0.bundleId == bundleIdOrPid || String($0.pid) == bundleIdOrPid })?.name
                 ?? bundleIdOrPid
@@ -130,7 +132,7 @@ public final class AudioEngineManager: @unchecked Sendable {
                 identifier: bundleIdOrPid,
                 displayName: resolvedName,
                 channelOffset: 0,
-                sampleRate: processTapSource.activeSampleRate,
+                sampleRate: systemAudioProvider.activeSampleRate,
                 channels: 2
             )
             activeSourceBox.withLock { $0 = source }
@@ -171,7 +173,7 @@ public final class AudioEngineManager: @unchecked Sendable {
 
     private func stopAllLocked() {
         inputSource.stop()
-        processTapSource.stopSync()
+        systemAudioProvider.stopSync()
         activeSourceBox.withLock {
             $0 = ActiveAudioSource(type: .inputDevice, displayName: "Stopped")
         }

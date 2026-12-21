@@ -108,6 +108,10 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
 
     // MARK: - Running Audio Apps Enumeration
 
+    public func enumerateRunningAudioApps() -> [RunningAudioApp] {
+        Self.enumerateRunningAudioApps()
+    }
+
     public func listRunningAudioApps() async -> [RunningAudioApp] {
         Self.enumerateRunningAudioApps()
     }
