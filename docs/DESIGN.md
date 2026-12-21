@@ -569,6 +569,7 @@ acidscope snapshot -o preview.jpg               # Saves current visual frame thu
 | **Swift Argument Parser** | SwiftPM `1.5+` | Apache-2.0 | Powers `acidscope` CLI. |
 | **Swift Synchronization** | Built-in Swift 6 stdlib (`Synchronization`) | Apache-2.0 | Lock-free `Atomic` / `Mutex` primitives for the SPSC ring buffer and thread-safe state (replaces external `swift-atomics`). |
 | **XcodeGen** | Homebrew (`xcodegen`) | MIT | Generates `.xcodeproj` from `project.yml`. |
+| **Sparkle 2** | SwiftPM (`sparkle-project/Sparkle`, `2.x`) | MIT | In-app auto-updater for Profile A (non-sandboxed direct macOS builds) with EdDSA-signed appcast updates. Excluded from Profile B (Mac App Store). |
 
 ### 6.2 Developer Machine Prerequisites (macOS 15 Apple Silicon)
 
@@ -718,19 +719,24 @@ Each phase is scoped to be **independently buildable, testable, and verifiable**
   - Clicking Next, Lock, and NDI Toggle on the desktop widget updates the running AcidScope app within <300 ms and refreshes the widget state.
   - Widget gracefully displays an "AcidScope Not Running" state (with launch action) when the host app is closed.
 
-### Phase 7: iOS Companion App (`AcidScopeiOS`), Release Packaging & Homebrew Distribution
-- **Goal:** Native iOS remote control app + production macOS Developer ID signing/notarization packaging + Homebrew Cask & Formula distribution.
+### Phase 7: iOS Companion App (`AcidScopeiOS`), Release Packaging, Sparkle Auto-Updater & Homebrew Distribution
+- **Goal:** Native iOS remote control app + production macOS Developer ID signing/notarization packaging + Sparkle 2 auto-updating + Homebrew Cask & Formula distribution.
 - **Deliverables:**
   - `Apps/AcidScopeiOS` SwiftUI app with `NWBrowser` Bonjour discovery, QR scanner & 6-digit PIN pairing, Keychain token storage, multi-Mac switching, live WebSocket VU meters, throttled live preview, full preset browser, and audio/video/NDI controls.
-  - `Scripts/package-dmg.sh` automating universal/arm64 release build, bundling the signed `acidscope` CLI (`Contents/MacOS/acidscope`) + completions (`Contents/Resources/Completions/`) inside `AcidScope.app`, `libndi.dylib` & `libprojectM.dylib` `@rpath` + Developer ID signing, Hardened Runtime verification, notarization, and emitting the standalone `acidscope-cli-<version>-macos.tar.gz` release archive alongside the notarized `.dmg`.
+  - **Sparkle 2 auto-updater integration** in `AcidScopeMac` (Profile A direct-distribution builds only; excluded from Profile B / MAS):
+    - Add `Sparkle` SwiftPM package dependency to `project.yml` (`AcidScopeMac` target).
+    - Configure `Info.plist` keys (`SUFeedURL`, `SUPublicEDKey`, `SUEnableAutomaticChecks`) and wire `SPUStandardUpdaterController` with a *"Check for Updates…"* menu item in the app menu / `MenuBarExtra` and an automatic-updates toggle in Settings.
+    - Store the EdDSA private signing key securely in the developer Keychain / CI secret (never committed to git) and commit only the public key in `Info.plist`.
+  - `Scripts/package-dmg.sh` automating universal/arm64 release build, bundling the signed `acidscope` CLI (`Contents/MacOS/acidscope`) + completions (`Contents/Resources/Completions/`) inside `AcidScope.app`, `libndi.dylib` & `libprojectM.dylib` `@rpath` + Developer ID signing (including Sparkle framework/XPC components), Hardened Runtime verification, notarization, generating/updating the EdDSA-signed Sparkle `appcast.xml` via `generate_appcast`, and emitting the standalone `acidscope-cli-<version>-macos.tar.gz` release archive alongside the notarized `.dmg`.
   - `Packaging/Homebrew/Casks/acidscope.rb` (`app "AcidScope.app"`, `binary "#{appdir}/AcidScope.app/Contents/MacOS/acidscope"`, completions, `depends_on macos: ">= :sequoia"`, and `zap trash:`) and multi-OS `Packaging/Homebrew/Formula/acidscope-cli.rb` (`on_macos` + `on_linux` blocks).
   - Optional `Packaging/Scoop/acidscope-cli.json` manifest for Windows CLI installs (`acidscope.exe`).
   - `Scripts/release-homebrew.sh` automating SHA-256 checksum updates, `brew style` / `brew audit` checks, and tap publication (`homebrew-acidscope`).
-  - Automated GitHub Releases publishing (via `.github/workflows/release-cli.yml` + `Scripts/package-dmg.sh`) for macOS DMG, Linux CLI tarballs (`x86_64`/`arm64`), and Windows CLI zip (`acidscope.exe`).
+  - Automated GitHub Releases publishing (via `.github/workflows/release-cli.yml` + `Scripts/package-dmg.sh`) for macOS DMG, Sparkle `appcast.xml`, Linux CLI tarballs (`x86_64`/`arm64`), and Windows CLI zip (`acidscope.exe`).
   - Optional verification report for Profile B (Sandboxed build configuration) confirming protocol isolation points.
 - **Verification Criteria:**
   - iOS Simulator / physical iPhone on the same LAN discovers Mac via Bonjour, pairs via PIN/QR, receives real-time preset/meter updates over WebSocket, and controls presets, audio sources, and NDI output with <150 ms perceived latency.
   - Release `.app` passes `codesign --verify --deep --strict` and `spctl --assess`.
+  - Sparkle 2 end-to-end update test succeeds: installing an older signed build pointed at a test `appcast.xml`, clicking *"Check for Updates…"*, verifying the EdDSA signature, downloading, installing, and relaunching the newer version (with bundled `libndi.dylib`, `libprojectM`, widget extension, and `acidscope` CLI all updated cleanly).
   - `brew audit --cask --strict` and `brew audit --strict` pass on the Cask and Formula with zero errors.
   - Installing from a local Homebrew tap via `brew install --cask` installs `/Applications/AcidScope.app`, places `acidscope` on `$PATH` with working `acidscope --version` / `acidscope status`, and cleanly removes the app & symlink on `brew uninstall --cask`.
   - Cross-platform CLI release binaries (Linux tarball & Windows `acidscope.exe`) build cleanly in CI, pass unit tests, and control a running macOS AcidScope host over LAN (`status`, `preset next`, `watch`, `snapshot`).

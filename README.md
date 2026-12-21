@@ -1,12 +1,16 @@
-# AcidScope
-
-A 90s-inspired, MilkDrop-compatible real-time audio visualizer for macOS.
+<div align="center">
+  <img src="Apps/AcidScopeMac/Resources/Assets.xcassets/AppIcon.appiconset/icon_256x256.png" alt="AcidScope App Icon" width="128" height="128" />
+  <h1>AcidScope</h1>
+  <p>A 90s-inspired real-time audio visualizer for macOS.</p>
+</div>
 
 ## Goals
 
-- Real-time `.milk` preset rendering on macOS
-- Native system audio capture (no third-party virtual audio drivers required)
-- Classic 90s visualizer aesthetics and responsive fullscreen playback
+- Milkdrop compatible visualizer support
+- Native visualizers
+- Full screen, high resolution, high framerate capabilities
+- Network control for integration in to light shows and home automation systems
+- Native system audio capture and NDI I/O
 
 ## Status
 
