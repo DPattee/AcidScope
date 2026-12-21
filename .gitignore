@@ -55,7 +55,10 @@ ThirdParty/projectM/include/
 ThirdParty/projectM/libprojectM.xcframework/
 ThirdParty/NDI/libndi.dylib
 ThirdParty/NDI/lib/
-ThirdParty/NDI/include/Processing.NDI.*.h
+ThirdParty/NDI/include/*.h
+ThirdParty/NDI/*.framework/
+ThirdParty/NDI/*.xcframework/
+ThirdParty/PresetsLocal/
 
 # Antigravity / Gemini
 .gemini/
@@ -70,3 +73,69 @@ _agent/
 _agents/
 GEMINI.md
 AGENTS.md
+
+# Environment & local secrets
+.env.*
+!.env.example
+*.secret
+*.secrets
+secrets/
+
+# Apple signing, notarization, Sparkle & crypto keys
+*.p12
+*.p8
+*.pem
+*.key
+*.cer
+*.crt
+*.mobileprovision
+*.provisionprofile
+ExportOptions.plist
+ExportOptions.*.plist
+Local.xcconfig
+*.local.xcconfig
+Signing.xcconfig
+
+# Xcode / Swift build, profiling & crash outputs (contain local paths/UUIDs)
+*.xcworkspace/
+*.xcarchive/
+*.xcresult/
+*.dSYM/
+*.ipa
+*.app/
+*.appex/
+*.trace/
+*.crash
+*.ips
+
+# AcidScope runtime auth, widget/preset state & CLI snapshot scratch files
+local.token
+*.token
+widget-auth.json
+widget-state.json
+widget-thumb.jpg
+preset-library.json
+ndi-config.v1.json
+preview.jpg
+snapshot.jpg
+
+# Cross-platform build & release artifacts (DMG, Linux/Windows CLI)
+*.dmg
+*.pkg
+*.exe
+*.dll
+*.so
+*.so.*
+*.pdb
+*.lib
+*.tar.gz
+*.zip
+release/
+artifacts/
+
+# Logs, temporary files & Windows OS noise
+*.log
+tmp/
+.tmp/
+Thumbs.db
+Desktop.ini
