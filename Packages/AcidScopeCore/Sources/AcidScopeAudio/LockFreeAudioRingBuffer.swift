@@ -15,6 +15,7 @@ public final class LockFreeAudioRingBuffer: @unchecked Sendable {
     private let writeIndex = Atomic<UInt64>(0)
     private let readIndex = Atomic<UInt64>(0)
     private let droppedFrames = Atomic<UInt64>(0)
+    private let pendingReset = Atomic<Bool>(false)
 
     /// Creates a ring buffer with capacity rounded up to the next power of two (default: 16,384 stereo frames).
     public init(capacityFrames requested: Int = 16_384) {
@@ -50,6 +51,12 @@ public final class LockFreeAudioRingBuffer: @unchecked Sendable {
         let w = writeIndex.load(ordering: .acquiring)
         readIndex.store(w, ordering: .releasing)
         droppedFrames.store(0, ordering: .releasing)
+    }
+
+    /// Requests that the consumer thread discard all buffered unread frames on its next read.
+    /// Safe to call from any thread without violating single-consumer `readIndex` ownership.
+    public func requestReset() {
+        pendingReset.store(true, ordering: .releasing)
     }
 
     // MARK: - Producer API (Real-Time Safe, Lock-Free, Allocation-Free)
@@ -230,6 +237,12 @@ public final class LockFreeAudioRingBuffer: @unchecked Sendable {
         maxFrames: Int,
         maxLatencyFrames: Int = 4_096
     ) -> Int {
+        if pendingReset.exchange(false, ordering: .acquiring) {
+            let wNow = writeIndex.load(ordering: .acquiring)
+            readIndex.store(wNow, ordering: .releasing)
+            droppedFrames.store(0, ordering: .releasing)
+            return 0
+        }
         guard maxFrames > 0, let base = storage.baseAddress else { return 0 }
         let w = writeIndex.load(ordering: .acquiring)
         var r = readIndex.load(ordering: .relaxed)

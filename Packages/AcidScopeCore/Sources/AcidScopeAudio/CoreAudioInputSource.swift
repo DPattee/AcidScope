@@ -13,9 +13,15 @@ public enum CoreAudioInputError: Error, Sendable {
 public final class CoreAudioInputSource: @unchecked Sendable {
     private let ringBuffer: LockFreeAudioRingBuffer
     private let stateLock = Mutex<CaptureState>(CaptureState())
+    private let lifecycleLock = Mutex<Void>(())
+    private let onDevicesChangedBox = Mutex<(@Sendable ([AudioInputDevice]) -> Void)?>(nil)
     private let listenerQueue = DispatchQueue(label: "com.acidscope.audio.input.listener")
     private var devicesListenerBlock: AudioObjectPropertyListenerBlock?
-    public var onDevicesChanged: (@Sendable ([AudioInputDevice]) -> Void)?
+
+    public var onDevicesChanged: (@Sendable ([AudioInputDevice]) -> Void)? {
+        get { onDevicesChangedBox.withLock { $0 } }
+        set { onDevicesChangedBox.withLock { $0 = newValue } }
+    }
 
     private struct CaptureState {
         var deviceID: AudioDeviceID = kAudioObjectUnknown
@@ -109,52 +115,60 @@ public final class CoreAudioInputSource: @unchecked Sendable {
     // MARK: - Capture Lifecycle
 
     public func start(deviceUID: String?, channelOffset: Int = 0) throws {
-        stop()
+        try lifecycleLock.withLock { _ in
+            stopLocked()
 
-        let resolvedID: AudioDeviceID
-        if let deviceUID, !deviceUID.isEmpty {
-            resolvedID = try Self.deviceID(forUID: deviceUID)
-        } else {
-            let defID = Self.defaultInputDeviceID()
-            guard defID != kAudioObjectUnknown else {
-                throw CoreAudioInputError.deviceNotFound("default")
+            let resolvedID: AudioDeviceID
+            if let deviceUID, !deviceUID.isEmpty {
+                resolvedID = try Self.deviceID(forUID: deviceUID)
+            } else {
+                let defID = Self.defaultInputDeviceID()
+                guard defID != kAudioObjectUnknown else {
+                    throw CoreAudioInputError.deviceNotFound("default")
+                }
+                resolvedID = defID
             }
-            resolvedID = defID
-        }
 
-        let sr = Self.nominalSampleRate(for: resolvedID) ?? 48_000.0
-        let uid = Self.stringProperty(resolvedID, selector: kAudioDevicePropertyDeviceUID)
-        let ring = self.ringBuffer
-        let offset = max(0, channelOffset)
+            let sr = Self.nominalSampleRate(for: resolvedID) ?? 48_000.0
+            let uid = Self.stringProperty(resolvedID, selector: kAudioDevicePropertyDeviceUID)
+            let ring = self.ringBuffer
+            let offset = max(0, channelOffset)
 
-        var ioProcID: AudioDeviceIOProcID?
-        let createStatus = AudioDeviceCreateIOProcIDWithBlock(&ioProcID, resolvedID, nil) { _, inInputData, _, _, _ in
-            let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inInputData))
-            guard abl.count > 0, let first = abl.first, first.mNumberChannels > 0 else { return }
-            let frameCount = Int(first.mDataByteSize) / (MemoryLayout<Float>.size * Int(first.mNumberChannels))
-            ring.writeAudioBufferList(inInputData, frameCount: frameCount, channelOffset: offset)
-        }
-        guard createStatus == noErr, let createdProc = ioProcID else {
-            throw CoreAudioInputError.osStatus("AudioDeviceCreateIOProcIDWithBlock", createStatus)
-        }
+            var ioProcID: AudioDeviceIOProcID?
+            let createStatus = AudioDeviceCreateIOProcIDWithBlock(&ioProcID, resolvedID, nil) { _, inInputData, _, _, _ in
+                let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inInputData))
+                guard abl.count > 0, let first = abl.first, first.mNumberChannels > 0 else { return }
+                let frameCount = Int(first.mDataByteSize) / (MemoryLayout<Float>.size * Int(first.mNumberChannels))
+                ring.writeAudioBufferList(inInputData, frameCount: frameCount, channelOffset: offset)
+            }
+            guard createStatus == noErr, let createdProc = ioProcID else {
+                throw CoreAudioInputError.osStatus("AudioDeviceCreateIOProcIDWithBlock", createStatus)
+            }
 
-        let startStatus = AudioDeviceStart(resolvedID, createdProc)
-        guard startStatus == noErr else {
-            AudioDeviceDestroyIOProcID(resolvedID, createdProc)
-            throw CoreAudioInputError.osStatus("AudioDeviceStart", startStatus)
-        }
+            let startStatus = AudioDeviceStart(resolvedID, createdProc)
+            guard startStatus == noErr else {
+                AudioDeviceDestroyIOProcID(resolvedID, createdProc)
+                throw CoreAudioInputError.osStatus("AudioDeviceStart", startStatus)
+            }
 
-        stateLock.withLock { state in
-            state.deviceID = resolvedID
-            state.deviceUID = uid
-            state.ioProcID = createdProc
-            state.sampleRate = sr
-            state.channelOffset = offset
-            state.isRunning = true
+            stateLock.withLock { state in
+                state.deviceID = resolvedID
+                state.deviceUID = uid
+                state.ioProcID = createdProc
+                state.sampleRate = sr
+                state.channelOffset = offset
+                state.isRunning = true
+            }
         }
     }
 
     public func stop() {
+        lifecycleLock.withLock { _ in
+            stopLocked()
+        }
+    }
+
+    private func stopLocked() {
         let snapshot = stateLock.withLock { state -> (AudioDeviceID, AudioDeviceIOProcID?) in
             let id = state.deviceID
             let proc = state.ioProcID
@@ -181,7 +195,8 @@ public final class CoreAudioInputSource: @unchecked Sendable {
         )
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             guard let self else { return }
-            self.onDevicesChanged?(Self.enumerateInputDevices())
+            let callback = self.onDevicesChangedBox.withLock { $0 }
+            callback?(Self.enumerateInputDevices())
         }
         self.devicesListenerBlock = block
         AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, listenerQueue, block)

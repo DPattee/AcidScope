@@ -113,4 +113,32 @@ struct RingBufferTests {
         #expect(readMono == 2)
         #expect(monoOut == [0.4, 0.4, 0.8, 0.8])
     }
+
+    @Test func requestResetDrainsBufferedFramesOnConsumer() {
+        let ring = LockFreeAudioRingBuffer(capacityFrames: 128)
+        let stale = [Float](repeating: 0.75, count: 16 * 2)
+        stale.withUnsafeBufferPointer { ptr in
+            ring.writeInterleavedStereo(ptr.baseAddress!, frameCount: 16)
+        }
+        #expect(ring.availableFrames == 16)
+
+        ring.requestReset()
+        var out = [Float](repeating: 0, count: 16 * 2)
+        let drained = out.withUnsafeMutableBufferPointer { ptr in
+            ring.readInterleavedStereo(into: ptr.baseAddress!, maxFrames: 16)
+        }
+        #expect(drained == 0)
+        #expect(ring.availableFrames == 0)
+
+        let fresh: [Float] = [0.2, -0.2, 0.4, -0.4]
+        fresh.withUnsafeBufferPointer { ptr in
+            ring.writeInterleavedStereo(ptr.baseAddress!, frameCount: 2)
+        }
+        var freshOut = [Float](repeating: 0, count: 4)
+        let readFresh = freshOut.withUnsafeMutableBufferPointer { ptr in
+            ring.readInterleavedStereo(into: ptr.baseAddress!, maxFrames: 2)
+        }
+        #expect(readFresh == 2)
+        #expect(freshOut == fresh)
+    }
 }

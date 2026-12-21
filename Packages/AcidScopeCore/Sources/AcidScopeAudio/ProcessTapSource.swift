@@ -35,18 +35,42 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
         var sampleRateListener: ListenerBlockBox?
     }
 
+    private struct Callbacks: Sendable {
+        var onRunningAppsChanged: (@Sendable ([RunningAudioApp]) -> Void)?
+        var onPermissionStatusChanged: (@Sendable (AudioPermissionStatus) -> Void)?
+        var onTargetProcessExited: (@Sendable (String) -> Void)?
+        var onSampleRateChanged: (@Sendable (Double) -> Void)?
+    }
+
     private let ringBuffer: LockFreeAudioRingBuffer
     private let watchdog: SilenceWatchdog
     private let stateBox = Mutex<TapState>(TapState())
+    private let callbacksBox = Mutex<Callbacks>(Callbacks())
+    private let lifecycleLock = Mutex<Void>(())
     private let listenerQueue = DispatchQueue(label: "com.acidscope.audio.processtap.listener")
     private var processListListener: AudioObjectPropertyListenerBlock?
     private var watchdogTimer: DispatchSourceTimer?
     private var lastEnumeratedApps: [RunningAudioApp] = []
 
-    public var onRunningAppsChanged: (@Sendable ([RunningAudioApp]) -> Void)?
-    public var onPermissionStatusChanged: (@Sendable (AudioPermissionStatus) -> Void)?
-    public var onTargetProcessExited: (@Sendable (String) -> Void)?
-    public var onSampleRateChanged: (@Sendable (Double) -> Void)?
+    public var onRunningAppsChanged: (@Sendable ([RunningAudioApp]) -> Void)? {
+        get { callbacksBox.withLock { $0.onRunningAppsChanged } }
+        set { callbacksBox.withLock { $0.onRunningAppsChanged = newValue } }
+    }
+
+    public var onPermissionStatusChanged: (@Sendable (AudioPermissionStatus) -> Void)? {
+        get { callbacksBox.withLock { $0.onPermissionStatusChanged } }
+        set { callbacksBox.withLock { $0.onPermissionStatusChanged = newValue } }
+    }
+
+    public var onTargetProcessExited: (@Sendable (String) -> Void)? {
+        get { callbacksBox.withLock { $0.onTargetProcessExited } }
+        set { callbacksBox.withLock { $0.onTargetProcessExited = newValue } }
+    }
+
+    public var onSampleRateChanged: (@Sendable (Double) -> Void)? {
+        get { callbacksBox.withLock { $0.onSampleRateChanged } }
+        set { callbacksBox.withLock { $0.onSampleRateChanged = newValue } }
+    }
 
     public init(
         ringBuffer: LockFreeAudioRingBuffer,
@@ -192,50 +216,60 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
     // MARK: - Synchronous Lifecycle API
 
     public func startSystemTapSync() throws {
-        stopSync()
+        try lifecycleLock.withLock { _ in
+            stopLocked()
 
-        var excludeIDs: [AudioObjectID] = []
-        if let selfObjID = Self.translatePIDToProcessObject(getpid()), selfObjID != kAudioObjectUnknown {
-            excludeIDs.append(selfObjID)
+            var excludeIDs: [AudioObjectID] = []
+            if let selfObjID = Self.translatePIDToProcessObject(getpid()), selfObjID != kAudioObjectUnknown {
+                excludeIDs.append(selfObjID)
+            }
+
+            let desc = CATapDescription(stereoGlobalTapButExcludeProcesses: excludeIDs)
+            desc.name = "AcidScope System Audio Tap"
+            desc.isPrivate = true
+            desc.muteBehavior = .unmuted
+
+            try activateTapLocked(
+                description: desc,
+                type: .systemTap,
+                identifier: nil,
+                displayName: "System Audio",
+                targetObjectIDs: []
+            )
         }
-
-        let desc = CATapDescription(stereoGlobalTapButExcludeProcesses: excludeIDs)
-        desc.name = "AcidScope System Audio Tap"
-        desc.isPrivate = true
-        desc.muteBehavior = .unmuted
-
-        try activateTap(
-            description: desc,
-            type: .systemTap,
-            identifier: nil,
-            displayName: "System Audio",
-            targetObjectIDs: []
-        )
     }
 
     public func startAppTapSync(bundleIdOrPid: String) throws {
-        stopSync()
+        try lifecycleLock.withLock { _ in
+            stopLocked()
 
-        guard let target = Self.resolveProcessObjects(matching: bundleIdOrPid) else {
-            throw ProcessTapError.processNotFound(bundleIdOrPid)
+            guard let target = Self.resolveProcessObjects(matching: bundleIdOrPid) else {
+                throw ProcessTapError.processNotFound(bundleIdOrPid)
+            }
+
+            let desc = CATapDescription(stereoMixdownOfProcesses: target.objectIDs)
+            desc.name = "AcidScope App Tap (\(target.displayName))"
+            desc.isPrivate = true
+            desc.muteBehavior = .unmuted
+
+            try activateTapLocked(
+                description: desc,
+                type: .appTap,
+                identifier: bundleIdOrPid,
+                displayName: target.displayName,
+                targetObjectIDs: target.objectIDs
+            )
         }
-
-        let desc = CATapDescription(stereoMixdownOfProcesses: target.objectIDs)
-        desc.name = "AcidScope App Tap (\(target.displayName))"
-        desc.isPrivate = true
-        desc.muteBehavior = .unmuted
-
-        try activateTap(
-            description: desc,
-            type: .appTap,
-            identifier: bundleIdOrPid,
-            displayName: target.displayName,
-            targetObjectIDs: target.objectIDs
-        )
     }
 
     public func stopSync() {
-        stopWatchdogTimer()
+        lifecycleLock.withLock { _ in
+            stopLocked()
+        }
+    }
+
+    private func stopLocked() {
+        stopWatchdogTimerLocked()
 
         let snapshot = stateBox.withLock { state -> (AudioDeviceID, AudioDeviceIOProcID?, AudioObjectID, ListenerBlockBox?) in
             let aggID = state.aggregateDeviceID
@@ -273,7 +307,7 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
         }
     }
 
-    private func activateTap(
+    private func activateTapLocked(
         description: CATapDescription,
         type: AudioSourceType,
         identifier: String?,
@@ -348,7 +382,8 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
                 return true
             }
             if changed {
-                self.onSampleRateChanged?(newRate)
+                let callback = self.callbacksBox.withLock { $0.onSampleRateChanged }
+                callback?(newRate)
             }
         }
         var srAddress = AudioObjectPropertyAddress(
@@ -373,13 +408,13 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
             state.sampleRateListener = installedSRListener
         }
 
-        startWatchdogTimer()
+        startWatchdogTimerLocked()
     }
 
     // MARK: - Silence Watchdog Polling
 
-    private func startWatchdogTimer() {
-        stopWatchdogTimer()
+    private func startWatchdogTimerLocked() {
+        stopWatchdogTimerLocked()
         let timer = DispatchSource.makeTimerSource(queue: listenerQueue)
         timer.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500))
         timer.setEventHandler { [weak self] in
@@ -400,20 +435,22 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
             }
             let updated = self.watchdog.evaluate(systemOutputActive: outputActive)
             if updated != previous {
-                self.onPermissionStatusChanged?(updated)
+                let callback = self.callbacksBox.withLock { $0.onPermissionStatusChanged }
+                callback?(updated)
             }
 
             let latestApps = Self.enumerateRunningAudioApps()
             if latestApps != self.lastEnumeratedApps {
                 self.lastEnumeratedApps = latestApps
-                self.onRunningAppsChanged?(latestApps)
+                let callback = self.callbacksBox.withLock { $0.onRunningAppsChanged }
+                callback?(latestApps)
             }
         }
         self.watchdogTimer = timer
         timer.resume()
     }
 
-    private func stopWatchdogTimer() {
+    private func stopWatchdogTimerLocked() {
         watchdogTimer?.cancel()
         watchdogTimer = nil
     }
@@ -430,7 +467,8 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
             guard let self else { return }
             let apps = Self.enumerateRunningAudioApps()
             self.lastEnumeratedApps = apps
-            self.onRunningAppsChanged?(apps)
+            let appsCallback = self.callbacksBox.withLock { $0.onRunningAppsChanged }
+            appsCallback?(apps)
 
             let tapCheck = self.stateBox.withLock { state -> ([AudioObjectID], String)? in
                 guard state.isRunning, state.activeType == .appTap, !state.targetObjectIDs.isEmpty else {
@@ -443,7 +481,8 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
                 let hasLiveTarget = targetIDs.contains { liveIDs.contains($0) }
                 if !hasLiveTarget {
                     self.stopSync()
-                    self.onTargetProcessExited?(displayName)
+                    let exitCallback = self.callbacksBox.withLock { $0.onTargetProcessExited }
+                    exitCallback?(displayName)
                 }
             }
         }
