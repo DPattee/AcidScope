@@ -282,6 +282,8 @@ public final class AcidScopeAppController {
             lastError = nil
             triggerHUDToast()
         } catch {
+            activeAudioSource = audioEngine.activeSource
+            audioPermissionStatus = audioEngine.permissionStatus
             lastError = "Failed to start System Audio Tap: \(error)"
         }
     }
@@ -297,6 +299,8 @@ public final class AcidScopeAppController {
             lastError = nil
             triggerHUDToast()
         } catch {
+            activeAudioSource = audioEngine.activeSource
+            audioPermissionStatus = audioEngine.permissionStatus
             lastError = "Failed to tap app audio (\(displayName ?? bundleIdOrPid)): \(error)"
         }
     }
@@ -311,12 +315,13 @@ public final class AcidScopeAppController {
         do {
             let source = try audioEngine.selectInputDevice(uid: uid, channelOffset: channelOffset)
             activeAudioSource = source
-            audioPermissionStatus = .granted
             if let sr = source.sampleRate {
                 renderCoordinator?.setAudioSampleRate(sr)
             }
             lastError = nil
         } catch {
+            activeAudioSource = audioEngine.activeSource
+            audioPermissionStatus = audioEngine.permissionStatus
             lastError = "Failed to start audio input: \(error)"
         }
     }
