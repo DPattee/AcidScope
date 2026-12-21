@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Support & Questions
+    url: https://github.com/DPattee/AcidScope/blob/main/SUPPORT.md
+    about: Where to ask questions and get help with AcidScope.
+  - name: Security Vulnerability
+    url: https://github.com/DPattee/AcidScope/security/advisories/new
+    about: Please report security issues privately instead of opening a public issue.
