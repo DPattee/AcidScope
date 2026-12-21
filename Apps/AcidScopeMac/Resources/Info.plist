@@ -18,5 +18,16 @@
 	<string>1.0</string>
 	<key>CFBundleVersion</key>
 	<string>1</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>AcidScope captures macOS system and per-application audio to drive real-time MilkDrop audio visualizations.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_acidscope._tcp</string>
+		<string>_ndi._tcp</string>
+	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>AcidScope uses the local network for NDI audio/video discovery and streaming and for LAN remote control API discovery.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>AcidScope captures audio from microphones and audio input interfaces to drive real-time MilkDrop audio visualizations.</string>
 </dict>
 </plist>
