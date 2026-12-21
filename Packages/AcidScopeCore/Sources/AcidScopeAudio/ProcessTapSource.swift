@@ -17,7 +17,11 @@ public enum ProcessTapError: Error, Sendable {
 public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Sendable {
     public static let aggregateUIDPrefix = "com.acidscope.tap.aggregate."
 
-    private struct TapState {
+    private struct ListenerBlockBox: @unchecked Sendable {
+        let block: AudioObjectPropertyListenerBlock
+    }
+
+    private struct TapState: @unchecked Sendable {
         var tapID: AudioObjectID = kAudioObjectUnknown
         var aggregateDeviceID: AudioDeviceID = kAudioObjectUnknown
         var aggregateUID: String?
@@ -28,6 +32,7 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
         var activeIdentifier: String?
         var activeType: AudioSourceType = .systemTap
         var targetObjectIDs: [AudioObjectID] = []
+        var sampleRateListener: ListenerBlockBox?
     }
 
     private let ringBuffer: LockFreeAudioRingBuffer
@@ -36,9 +41,12 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
     private let listenerQueue = DispatchQueue(label: "com.acidscope.audio.processtap.listener")
     private var processListListener: AudioObjectPropertyListenerBlock?
     private var watchdogTimer: DispatchSourceTimer?
+    private var lastEnumeratedApps: [RunningAudioApp] = []
 
     public var onRunningAppsChanged: (@Sendable ([RunningAudioApp]) -> Void)?
     public var onPermissionStatusChanged: (@Sendable (AudioPermissionStatus) -> Void)?
+    public var onTargetProcessExited: (@Sendable (String) -> Void)?
+    public var onSampleRateChanged: (@Sendable (Double) -> Void)?
 
     public init(
         ringBuffer: LockFreeAudioRingBuffer,
@@ -229,20 +237,30 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
     public func stopSync() {
         stopWatchdogTimer()
 
-        let snapshot = stateBox.withLock { state -> (AudioDeviceID, AudioDeviceIOProcID?, AudioObjectID) in
+        let snapshot = stateBox.withLock { state -> (AudioDeviceID, AudioDeviceIOProcID?, AudioObjectID, ListenerBlockBox?) in
             let aggID = state.aggregateDeviceID
             let proc = state.ioProcID
             let tap = state.tapID
+            let srListener = state.sampleRateListener
             state.aggregateDeviceID = kAudioObjectUnknown
             state.aggregateUID = nil
             state.ioProcID = nil
             state.tapID = kAudioObjectUnknown
             state.targetObjectIDs = []
+            state.sampleRateListener = nil
             state.isRunning = false
-            return (aggID, proc, tap)
+            return (aggID, proc, tap, srListener)
         }
 
         // Strict reverse-order teardown to prevent any HAL leak
+        if snapshot.0 != kAudioObjectUnknown, let srListener = snapshot.3 {
+            var srAddress = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyNominalSampleRate,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(snapshot.0, &srAddress, listenerQueue, srListener.block)
+        }
         if snapshot.0 != kAudioObjectUnknown, let proc = snapshot.1 {
             AudioDeviceStop(snapshot.0, proc)
             AudioDeviceDestroyIOProcID(snapshot.0, proc)
@@ -322,6 +340,25 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
             throw ProcessTapError.osStatus("AudioDeviceStart", startStatus)
         }
 
+        let srListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self, let newRate = Self.nominalSampleRate(for: aggregateID) else { return }
+            let changed = self.stateBox.withLock { state -> Bool in
+                guard state.aggregateDeviceID == aggregateID, state.sampleRate != newRate else { return false }
+                state.sampleRate = newRate
+                return true
+            }
+            if changed {
+                self.onSampleRateChanged?(newRate)
+            }
+        }
+        var srAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let srListenerStatus = AudioObjectAddPropertyListenerBlock(aggregateID, &srAddress, listenerQueue, srListener)
+        let installedSRListener: ListenerBlockBox? = (srListenerStatus == noErr) ? ListenerBlockBox(block: srListener) : nil
+
         stateBox.withLock { state in
             state.tapID = tapID
             state.aggregateDeviceID = aggregateID
@@ -333,6 +370,7 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
             state.activeIdentifier = identifier
             state.activeDisplayName = displayName
             state.targetObjectIDs = targetObjectIDs
+            state.sampleRateListener = installedSRListener
         }
 
         startWatchdogTimer()
@@ -364,6 +402,12 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
             if updated != previous {
                 self.onPermissionStatusChanged?(updated)
             }
+
+            let latestApps = Self.enumerateRunningAudioApps()
+            if latestApps != self.lastEnumeratedApps {
+                self.lastEnumeratedApps = latestApps
+                self.onRunningAppsChanged?(latestApps)
+            }
         }
         self.watchdogTimer = timer
         timer.resume()
@@ -384,7 +428,24 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
         )
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             guard let self else { return }
-            self.onRunningAppsChanged?(Self.enumerateRunningAudioApps())
+            let apps = Self.enumerateRunningAudioApps()
+            self.lastEnumeratedApps = apps
+            self.onRunningAppsChanged?(apps)
+
+            let tapCheck = self.stateBox.withLock { state -> ([AudioObjectID], String)? in
+                guard state.isRunning, state.activeType == .appTap, !state.targetObjectIDs.isEmpty else {
+                    return nil
+                }
+                return (state.targetObjectIDs, state.activeDisplayName)
+            }
+            if let (targetIDs, displayName) = tapCheck {
+                let liveIDs = Set(Self.allProcessObjectIDs())
+                let hasLiveTarget = targetIDs.contains { liveIDs.contains($0) }
+                if !hasLiveTarget {
+                    self.stopSync()
+                    self.onTargetProcessExited?(displayName)
+                }
+            }
         }
         self.processListListener = block
         AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, listenerQueue, block)

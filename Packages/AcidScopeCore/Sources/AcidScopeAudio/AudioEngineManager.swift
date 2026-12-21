@@ -29,6 +29,9 @@ public final class AudioEngineManager: @unchecked Sendable {
         set { processTapSource.onPermissionStatusChanged = newValue }
     }
 
+    public var onTargetProcessExited: (@Sendable (String) -> Void)?
+    public var onSampleRateChanged: (@Sendable (Double) -> Void)?
+
     public init(
         ringBuffer: LockFreeAudioRingBuffer = LockFreeAudioRingBuffer(capacityFrames: 16_384),
         router: AudioRouter = AudioRouter()
@@ -37,6 +40,31 @@ public final class AudioEngineManager: @unchecked Sendable {
         self.router = router
         self.inputSource = CoreAudioInputSource(ringBuffer: ringBuffer)
         self.processTapSource = ProcessTapSource(ringBuffer: ringBuffer)
+
+        self.processTapSource.onTargetProcessExited = { [weak self] appName in
+            guard let self else { return }
+            self.activeSourceBox.withLock {
+                $0 = ActiveAudioSource(type: .inputDevice, displayName: "Stopped")
+            }
+            self.onTargetProcessExited?(appName)
+        }
+
+        self.processTapSource.onSampleRateChanged = { [weak self] newRate in
+            guard let self else { return }
+            self.activeSourceBox.withLock { source in
+                guard source.type == .systemTap || source.type == .appTap else { return }
+                source = ActiveAudioSource(
+                    type: source.type,
+                    identifier: source.identifier,
+                    displayName: source.displayName,
+                    channelOffset: source.channelOffset,
+                    sampleRate: newRate,
+                    channels: source.channels,
+                    ndiConnectionState: source.ndiConnectionState
+                )
+            }
+            self.onSampleRateChanged?(newRate)
+        }
     }
 
     public var activeSource: ActiveAudioSource {

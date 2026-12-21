@@ -508,6 +508,24 @@ public final class AcidScopeAppController {
             }
         }
 
+        audioEngine.onTargetProcessExited = { [weak self] appName in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.activeAudioSource = self.audioEngine.activeSource
+                self.audioPermissionStatus = self.audioEngine.permissionStatus
+                self.lastError = "Tapped app exited (\(appName)). Audio capture stopped."
+                self.triggerHUDToast()
+            }
+        }
+
+        audioEngine.onSampleRateChanged = { [weak self] sr in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.renderCoordinator?.setAudioSampleRate(sr)
+                self.activeAudioSource = self.audioEngine.activeSource
+            }
+        }
+
         presetManager.onLibraryChanged = { [weak self] items in
             Task { @MainActor [weak self] in
                 self?.presets = items
