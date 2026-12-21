@@ -7,7 +7,10 @@ let package = Package(
         .macOS(.v15)
     ],
     products: [
-        .library(name: "AcidScopeRender", targets: ["AcidScopeRender"])
+        .library(name: "AcidScopeAudio", targets: ["AcidScopeAudio"]),
+        .library(name: "AcidScopeRender", targets: ["AcidScopeRender"]),
+        .library(name: "AcidScopePresets", targets: ["AcidScopePresets"]),
+        .library(name: "AcidScopeControl", targets: ["AcidScopeControl"])
     ],
     dependencies: [
         .package(path: "../AcidScopeProtocol")
@@ -37,17 +40,55 @@ let package = Package(
             publicHeadersPath: "include"
         ),
         .target(
+            name: "AcidScopeAudio",
+            dependencies: ["AcidScopeProtocol"],
+            path: "Sources/AcidScopeAudio",
+            linkerSettings: [
+                .linkedFramework("CoreAudio"),
+                .linkedFramework("AudioToolbox"),
+                .linkedFramework("AppKit")
+            ]
+        ),
+        .target(
             name: "AcidScopeRender",
-            dependencies: ["AcidScopeProtocol", "CProjectMBridge", "CNDIBridge"],
+            dependencies: ["AcidScopeProtocol", "AcidScopeAudio", "CProjectMBridge", "CNDIBridge"],
             path: "Sources/AcidScopeRender",
             linkerSettings: [
                 .linkedFramework("IOSurface"),
-                .linkedFramework("OpenGL")
+                .linkedFramework("OpenGL"),
+                .linkedFramework("CoreVideo"),
+                .linkedFramework("Metal"),
+                .linkedFramework("MetalKit"),
+                .linkedFramework("IOKit"),
+                .linkedFramework("AppKit")
+            ]
+        ),
+        .target(
+            name: "AcidScopePresets",
+            dependencies: ["AcidScopeProtocol"],
+            path: "Sources/AcidScopePresets",
+            linkerSettings: [
+                .linkedFramework("CoreServices")
+            ]
+        ),
+        .target(
+            name: "AcidScopeControl",
+            dependencies: ["AcidScopeProtocol", "AcidScopeAudio", "AcidScopeRender", "AcidScopePresets"],
+            path: "Sources/AcidScopeControl",
+            linkerSettings: [
+                .linkedFramework("AppKit"),
+                .linkedFramework("CoreGraphics")
             ]
         ),
         .testTarget(
             name: "AcidScopeCoreTests",
-            dependencies: ["AcidScopeRender"],
+            dependencies: [
+                "AcidScopeRender",
+                "AcidScopeAudio",
+                "AcidScopePresets",
+                "AcidScopeControl",
+                "AcidScopeProtocol"
+            ],
             path: "Tests/AcidScopeCoreTests"
         )
     ]

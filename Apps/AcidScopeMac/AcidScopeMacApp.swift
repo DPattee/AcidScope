@@ -1,19 +1,80 @@
+import AcidScopeControl
 import AcidScopeProtocol
+import AppKit
 import SwiftUI
+
+@MainActor
+final class AcidScopeAppDelegate: NSObject, NSApplicationDelegate {
+    let controller = AcidScopeAppController()
+    private var visualizerController: VisualizerWindowController?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let viz = VisualizerWindowController(controller: controller)
+        self.visualizerController = viz
+
+        controller.onToggleVisualizerWindow = { [weak self] open in
+            guard let self else { return }
+            if open {
+                self.visualizerController?.open()
+            } else {
+                self.visualizerController?.closeVisualizer()
+            }
+        }
+        controller.onApplyVisualizerMode = { [weak self] mode, displayId in
+            self?.visualizerController?.apply(mode: mode, displayId: displayId)
+        }
+
+        controller.bootstrap()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        visualizerController?.closeVisualizer()
+        controller.shutdown()
+    }
+}
 
 @main
 struct AcidScopeMacApp: App {
+    @NSApplicationDelegateAdaptor(AcidScopeAppDelegate.self) private var appDelegate
+
     var body: some Scene {
-        WindowGroup {
-            VStack(spacing: 12) {
-                Text("AcidScope")
-                    .font(.system(.title, design: .monospaced).bold())
-                Text("Phase 0 Foundation Ready · API v\(AcidScopeBonjourConstants.apiVersion)")
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(.secondary)
+        Window("AcidScope Controls", id: "controls") {
+            ControlWindowView(controller: appDelegate.controller)
+        }
+        .defaultSize(width: 860, height: 600)
+
+        MenuBarExtra("AcidScope", systemImage: appDelegate.controller.isVisualizerOpen ? "waveform.circle.fill" : "waveform") {
+            Text(appDelegate.controller.currentPreset?.title ?? "No Preset")
+            Text("Audio: \(appDelegate.controller.activeAudioSource.displayName)")
+            Divider()
+            Button("Previous Preset") { appDelegate.controller.previousPreset() }
+            Button("Next Preset") { appDelegate.controller.nextPreset() }
+            Button("Random Preset") { appDelegate.controller.randomPreset() }
+            Button(appDelegate.controller.playback.isPresetLocked ? "Unlock Preset" : "Lock Preset") {
+                appDelegate.controller.toggleLock()
             }
-            .padding()
-            .frame(minWidth: 420, minHeight: 240)
+            Divider()
+            Menu("Audio Source") {
+                if !appDelegate.controller.audioDevices.isEmpty {
+                    ForEach(appDelegate.controller.audioDevices) { device in
+                        Button(device.name) {
+                            appDelegate.controller.selectInputDevice(uid: device.uid)
+                        }
+                    }
+                }
+            }
+            Button(appDelegate.controller.audioSettings.isMuted ? "Unmute Audio" : "Mute Audio") {
+                appDelegate.controller.toggleMute()
+            }
+            Divider()
+            Button(appDelegate.controller.isVisualizerOpen ? "Hide Visualizer" : "Show Visualizer") {
+                appDelegate.controller.setVisualizerOpen(!appDelegate.controller.isVisualizerOpen)
+            }
+            Divider()
+            Button("Quit AcidScope") {
+                NSApplication.shared.terminate(nil)
+            }
+            .keyboardShortcut("q")
         }
     }
 }

@@ -47,7 +47,13 @@ targets:
       - package: AcidScopeProtocol
         product: AcidScopeProtocol
       - package: AcidScopeCore
+        product: AcidScopeAudio
+      - package: AcidScopeCore
         product: AcidScopeRender
+      - package: AcidScopeCore
+        product: AcidScopePresets
+      - package: AcidScopeCore
+        product: AcidScopeControl
       - target: AcidScopeMacWidget
         embed: true
     postBuildScripts:
