@@ -42,3 +42,31 @@ dist/
 .idea/
 *.swp
 *~
+
+# Generated Xcode project (regenerated via xcodegen from project.yml)
+AcidScope.xcodeproj/
+
+# Native third-party build artifacts (rebuilt via Scripts/)
+ThirdParty/projectM/src/
+ThirdParty/projectM/build/
+ThirdParty/projectM/dist/
+ThirdParty/projectM/lib/
+ThirdParty/projectM/include/
+ThirdParty/projectM/libprojectM.xcframework/
+ThirdParty/NDI/libndi.dylib
+ThirdParty/NDI/lib/
+ThirdParty/NDI/include/Processing.NDI.*.h
+
+# Antigravity / Gemini
+.gemini/
+.geminiignore
+.antigravity/
+.antigravityignore
+.agy/
+.agyignore
+.agent/
+.agents/
+_agent/
+_agents/
+GEMINI.md
+AGENTS.md
