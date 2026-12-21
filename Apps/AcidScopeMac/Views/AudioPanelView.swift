@@ -122,13 +122,7 @@ struct AudioPanelView: View {
                             }
                             Spacer()
                             if isSystemActive {
-                                Text(statusBadge(for: controller.audioPermissionStatus))
-                                    .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(accent.opacity(0.18))
-                                    .foregroundStyle(accent)
-                                    .clipShape(RoundedRectangle(cornerRadius: 3))
+                                statusBadgeView(for: controller.audioPermissionStatus, accent: accent)
                             }
                         }
                         .padding(.vertical, 4)
@@ -185,6 +179,7 @@ struct AudioPanelView: View {
                                         }
                                         Spacer()
                                         if isActive {
+                                            statusBadgeView(for: controller.audioPermissionStatus, accent: accent)
                                             Image(systemName: "checkmark.circle.fill")
                                                 .foregroundStyle(accent)
                                         }
@@ -277,6 +272,17 @@ struct AudioPanelView: View {
             return Image(nsImage: nsIcon)
         }
         return Image(systemName: "app.fill")
+    }
+
+    private func statusBadgeView(for status: AudioPermissionStatus, accent: Color) -> some View {
+        let color: Color = status == .deniedOrSilent ? AcidScopeTheme.amber : accent
+        return Text(statusBadge(for: status))
+            .font(.system(size: 9, weight: .bold, design: .monospaced))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.18))
+            .foregroundStyle(color)
+            .clipShape(RoundedRectangle(cornerRadius: 3))
     }
 
     private func statusBadge(for status: AudioPermissionStatus) -> String {
