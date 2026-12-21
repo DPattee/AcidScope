@@ -55,14 +55,38 @@ struct AcidScopeMacApp: App {
             }
             Divider()
             Menu("Audio Source") {
-                Button("All System Audio") {
-                    appDelegate.controller.selectSystemAudioTap()
+                let active = appDelegate.controller.activeAudioSource
+                Toggle(
+                    "All System Audio",
+                    isOn: Binding(
+                        get: { active.type == .systemTap },
+                        set: { _ in appDelegate.controller.selectSystemAudioTap() }
+                    )
+                )
+                if !appDelegate.controller.runningAudioApps.isEmpty {
+                    Section("Running Apps") {
+                        ForEach(appDelegate.controller.runningAudioApps) { app in
+                            let key = app.bundleId ?? String(app.pid)
+                            Toggle(
+                                app.name,
+                                isOn: Binding(
+                                    get: { active.type == .appTap && active.identifier == key },
+                                    set: { _ in appDelegate.controller.selectAppAudioTap(bundleIdOrPid: key, displayName: app.name) }
+                                )
+                            )
+                        }
+                    }
                 }
                 if !appDelegate.controller.audioDevices.isEmpty {
-                    Divider()
-                    ForEach(appDelegate.controller.audioDevices) { device in
-                        Button(device.name) {
-                            appDelegate.controller.selectInputDevice(uid: device.uid)
+                    Section("Input Devices") {
+                        ForEach(appDelegate.controller.audioDevices) { device in
+                            Toggle(
+                                device.name,
+                                isOn: Binding(
+                                    get: { active.type == .inputDevice && active.identifier == device.uid },
+                                    set: { _ in appDelegate.controller.selectInputDevice(uid: device.uid) }
+                                )
+                            )
                         }
                     }
                 }
