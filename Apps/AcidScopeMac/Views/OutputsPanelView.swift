@@ -62,6 +62,23 @@ struct OutputsPanelView: View {
                         .font(.caption)
 
                         HStack(spacing: 16) {
+                            Picker("Resolution", selection: Binding(
+                                get: { controller.renderResolutionPreset },
+                                set: { controller.setRenderResolutionPreset($0) }
+                            )) {
+                                ForEach(RenderResolutionPreset.allCases) { preset in
+                                    Text(preset.label).tag(preset)
+                                }
+                            }
+                            .frame(width: 240)
+
+                            Text("Active: \(controller.renderWidth)×\(controller.renderHeight)")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(palette.secondaryText)
+                        }
+                        .font(.caption)
+
+                        HStack(spacing: 16) {
                             Picker("Target FPS", selection: Binding(
                                 get: { controller.localVideo.fps },
                                 set: { controller.setTargetFPS($0) }

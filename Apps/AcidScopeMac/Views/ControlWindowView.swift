@@ -65,7 +65,7 @@ struct ControlWindowView: View {
                             Text(String(format: "%.0f FPS", controller.metrics.renderFps))
                                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(palette.accent)
-                            Text(String(format: "%.1f ms", controller.metrics.gpuFrameMs))
+                            Text("\(controller.renderWidth)×\(controller.renderHeight) · \(String(format: "%.1f ms", controller.metrics.gpuFrameMs))")
                                 .font(.system(size: 10, design: .monospaced))
                                 .foregroundStyle(palette.secondaryText)
                         }

@@ -159,6 +159,12 @@ public final class ProjectMOffscreenEngine: @unchecked Sendable {
         acidscope_pm_set_aspect_correction(ctx, enabled)
     }
 
+    public func render(intoSlot slot: Int) throws {
+        guard acidscope_pm_render_to_slot(ctx, Int32(slot)) else {
+            throw ProjectMEngineError.renderFailed
+        }
+    }
+
     @discardableResult
     public func renderNextSlot() throws -> Int {
         let slot = Int(acidscope_pm_render_next_slot(ctx))

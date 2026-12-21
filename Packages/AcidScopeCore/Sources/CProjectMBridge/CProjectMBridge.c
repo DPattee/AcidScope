@@ -53,8 +53,12 @@ static void pm_requested_trampoline(bool is_hard_cut, void *user_data) {
 static IOSurfaceRef create_bgra_iosurface(uint32_t width, uint32_t height) {
     const size_t bytes_per_element = 4;
     size_t raw_bpr = (size_t)width * bytes_per_element;
-    // Align rows to 16 bytes for IOSurface + Metal compatibility
-    size_t bytes_per_row = (raw_bpr + 15u) & ~((size_t)15u);
+    // Query platform IOSurface row alignment (at least 64 bytes for Metal/IOSurface coherence)
+    size_t align = IOSurfaceGetPropertyAlignment(kIOSurfaceBytesPerRow);
+    if (align < 64u) {
+        align = 64u;
+    }
+    size_t bytes_per_row = ((raw_bpr + align - 1u) / align) * align;
     size_t alloc_size = bytes_per_row * (size_t)height;
 
     int32_t w = (int32_t)width;
@@ -456,24 +460,23 @@ void acidscope_pm_set_aspect_correction(AcidScopePMContext *ctx, bool enabled) {
     projectm_set_aspect_correction(ctx->pm, enabled);
 }
 
+bool acidscope_pm_render_to_slot(AcidScopePMContext *ctx, int32_t slot) {
+    if (!ctx || !ctx->pm || slot < 0 || slot >= ACIDSCOPE_PM_POOL_SIZE) return false;
+    GLuint fbo = ctx->fbos[slot];
+    if (!fbo) return false;
+    if (CGLSetCurrentContext(ctx->gl_ctx) != kCGLNoError) return false;
+
+    projectm_opengl_render_frame_fbo(ctx->pm, fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glFinish();
+    ctx->latest_slot = slot;
+    return true;
+}
+
 int32_t acidscope_pm_render_next_slot(AcidScopePMContext *ctx) {
     if (!ctx || !ctx->pm) return -1;
     int32_t next_slot = (ctx->latest_slot + 1) % ACIDSCOPE_PM_POOL_SIZE;
-    GLuint fbo = ctx->fbos[next_slot];
-    if (!fbo) return -1;
-    if (CGLSetCurrentContext(ctx->gl_ctx) != kCGLNoError) return -1;
-
-    projectm_opengl_render_frame_fbo(ctx->pm, fbo);
-    glFlush();
-    GLsync sync = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-    if (sync) {
-        glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, 2000000000ULL);
-        glDeleteSync(sync);
-    } else {
-        glFinish();
-    }
-    ctx->latest_slot = next_slot;
-    return next_slot;
+    return acidscope_pm_render_to_slot(ctx, next_slot) ? next_slot : -1;
 }
 
 bool acidscope_pm_render_frame(AcidScopePMContext *ctx) {

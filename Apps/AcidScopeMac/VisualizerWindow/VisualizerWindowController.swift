@@ -42,9 +42,14 @@ struct RetroHUDOverlayView: View {
                         .font(.system(size: 12, design: .monospaced))
                     }
                     Spacer()
-                    Text(String(format: "%.0f FPS", controller.metrics.renderFps))
-                        .font(.system(size: 14, weight: .bold, design: .monospaced))
-                        .foregroundStyle(palette.accent)
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text(String(format: "%.0f FPS", controller.metrics.renderFps))
+                            .font(.system(size: 14, weight: .bold, design: .monospaced))
+                            .foregroundStyle(palette.accent)
+                        Text("\(controller.renderWidth)×\(controller.renderHeight)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(palette.hudText.opacity(0.75))
+                    }
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 12)
@@ -61,6 +66,26 @@ struct RetroHUDOverlayView: View {
         .animation(.easeInOut(duration: 0.25), value: controller.hudVisible)
         .allowsHitTesting(false)
         .preferredColorScheme(controller.appearanceMode.preferredColorScheme)
+    }
+}
+
+private struct VisualizerRootView: View {
+    @Bindable var controller: AcidScopeAppController
+    let onDrawableSizeChanged: @MainActor @Sendable (CGSize, NSScreen?) -> Void
+    let onDidPresentFrame: @Sendable () -> Void
+
+    var body: some View {
+        ZStack {
+            MetalPreviewView(
+                surfacePool: controller.surfacePool,
+                scalingMode: controller.aspectScalingMode,
+                targetFPS: controller.localVideo.fps,
+                onDrawableSizeChanged: onDrawableSizeChanged,
+                onDidPresentFrame: onDidPresentFrame
+            )
+            RetroHUDOverlayView(controller: controller)
+        }
+        .ignoresSafeArea()
     }
 }
 
@@ -91,15 +116,18 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
         window.collectionBehavior = [.fullScreenPrimary]
         window.minSize = NSSize(width: 480, height: 270)
 
-        let rootView = ZStack {
-            MetalPreviewView(
-                surfacePool: controller.surfacePool,
-                scalingMode: controller.aspectScalingMode,
-                targetFPS: controller.localVideo.fps
-            )
-            RetroHUDOverlayView(controller: controller)
-        }
-        .ignoresSafeArea()
+        let renderCoordinator = controller.renderCoordinator
+        let rootView = VisualizerRootView(
+            controller: controller,
+            onDrawableSizeChanged: { [weak controller] size, screen in
+                guard let controller else { return }
+                let isFullscreen = controller.localVideo.mode == .fullscreen || controller.localVideo.mode == .borderlessFullscreen
+                controller.updateVisualizerViewport(drawableSize: size, screen: screen, immediate: isFullscreen)
+            },
+            onDidPresentFrame: {
+                renderCoordinator?.notifyDisplayVSync()
+            }
+        )
 
         window.contentView = NSHostingView(rootView: rootView)
         super.init(window: window)
@@ -115,12 +143,15 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
         installEventMonitors()
+        controller.setVisualizerDisplaySyncActive(true)
+        syncCurrentViewport(immediate: true)
     }
 
     func closeVisualizer() {
         exitBorderlessFullscreenIfNeeded()
         showCursorIfNeeded()
         removeEventMonitors()
+        controller.setVisualizerDisplaySyncActive(false)
         window?.orderOut(nil)
     }
 
@@ -155,7 +186,18 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
         case .fullscreen:
             exitBorderlessFullscreenIfNeeded()
             if let target = controller.screen(for: displayId), window.screen != target {
-                window.setFrameOrigin(target.frame.origin)
+                let frame = target.visibleFrame
+                let w = min(window.frame.width, frame.width * 0.9)
+                let h = min(window.frame.height, frame.height * 0.9)
+                window.setFrame(
+                    NSRect(
+                        x: frame.midX - w / 2,
+                        y: frame.midY - h / 2,
+                        width: w,
+                        height: h
+                    ),
+                    display: true
+                )
             }
             if !window.styleMask.contains(.fullScreen) {
                 window.toggleFullScreen(nil)
@@ -174,15 +216,57 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
         exitBorderlessFullscreenIfNeeded()
         showCursorIfNeeded()
         removeEventMonitors()
-        controller.isVisualizerOpen = false
+        controller.setVisualizerDisplaySyncActive(false)
+        controller.setVisualizerOpen(false)
     }
 
     func windowDidEnterFullScreen(_ notification: Notification) {
+        if controller.localVideo.mode != .fullscreen {
+            controller.localVideo = LocalVideoState(
+                enabled: true,
+                mode: .fullscreen,
+                displayId: controller.localVideo.displayId,
+                hudMode: controller.localVideo.hudMode,
+                fps: controller.localVideo.fps
+            )
+        }
+        syncCurrentViewport(immediate: true)
         scheduleCursorHide()
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
+        if !borderlessActive && controller.localVideo.mode == .fullscreen {
+            controller.localVideo = LocalVideoState(
+                enabled: controller.isVisualizerOpen,
+                mode: .windowed,
+                displayId: controller.localVideo.displayId,
+                hudMode: controller.localVideo.hudMode,
+                fps: controller.localVideo.fps
+            )
+        }
+        syncCurrentViewport(immediate: true)
         showCursorIfNeeded()
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        guard let window else { return }
+        controller.setVisualizerDisplaySyncActive(window.isVisible && window.occlusionState.contains(.visible))
+    }
+
+    func windowDidChangeScreen(_ notification: Notification) {
+        syncCurrentViewport(immediate: true)
+    }
+
+    func windowDidChangeBackingProperties(_ notification: Notification) {
+        syncCurrentViewport(immediate: true)
+    }
+
+    private func syncCurrentViewport(immediate: Bool) {
+        guard let window else { return }
+        let bounds = window.contentView?.bounds.size ?? window.contentLayoutRect.size
+        let scale = window.backingScaleFactor
+        let pixelSize = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+        controller.updateVisualizerViewport(drawableSize: pixelSize, screen: window.screen, immediate: immediate)
     }
 
     // MARK: - Borderless Fullscreen
@@ -199,6 +283,7 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
         window.level = .screenSaver
         window.setFrame(target.frame, display: true)
         window.makeKeyAndOrderFront(nil)
+        syncCurrentViewport(immediate: true)
         scheduleCursorHide()
     }
 
@@ -309,9 +394,9 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
             return true
         case "f":
             if borderlessActive || window?.styleMask.contains(.fullScreen) == true {
-                apply(mode: .windowed, displayId: controller.localVideo.displayId)
+                controller.setDisplayMode(.windowed, displayId: controller.localVideo.displayId)
             } else {
-                apply(mode: .borderlessFullscreen, displayId: controller.localVideo.displayId)
+                controller.setDisplayMode(.borderlessFullscreen, displayId: controller.localVideo.displayId)
             }
             return true
         case "h":

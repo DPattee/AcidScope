@@ -93,6 +93,9 @@ public final class AcidScopeAppController {
     public var metrics = RenderMetrics()
     public var displays: [DisplayDescriptor] = []
     public var localVideo = LocalVideoState(enabled: false, mode: .windowed, hudMode: .auto, fps: 60)
+    public var renderResolutionPreset: RenderResolutionPreset = .auto
+    public private(set) var renderWidth: Int = 1280
+    public private(set) var renderHeight: Int = 720
     public var aspectScalingMode: AspectScalingMode = .aspectFill
     public var isVisualizerOpen: Bool = false
     public var hudVisible: Bool = false
@@ -100,6 +103,9 @@ public final class AcidScopeAppController {
     public var presetToastID: Int = 0
 
     private var hudHideTask: Task<Void, Never>?
+    private var resizeDebounceTask: Task<Void, Never>?
+    private var lastVisualizerDrawableSize: CGSize = .zero
+    private var lastVisualizerNativeDisplaySize: CGSize?
     private var hasBootstrapped = false
 
     public var onToggleVisualizerWindow: ((Bool) -> Void)?
@@ -180,6 +186,8 @@ public final class AcidScopeAppController {
 
     public func shutdown() {
         hudHideTask?.cancel()
+        resizeDebounceTask?.cancel()
+        resizeDebounceTask = nil
         audioEngine.stopAll()
         renderCoordinator?.stop()
         displaySleepManager.allowSleep()
@@ -450,6 +458,10 @@ public final class AcidScopeAppController {
             hudMode: localVideo.hudMode,
             fps: localVideo.fps
         )
+        if !open {
+            renderCoordinator?.setDisplaySyncActive(false)
+            applyResolvedRenderSize(immediate: true)
+        }
         onToggleVisualizerWindow?(open)
     }
 
@@ -462,11 +474,76 @@ public final class AcidScopeAppController {
             hudMode: localVideo.hudMode,
             fps: localVideo.fps
         )
+        if mode == .fullscreen || mode == .borderlessFullscreen,
+           let target = screen(for: targetDisplay) {
+            let scale = target.backingScaleFactor
+            lastVisualizerDrawableSize = CGSize(
+                width: target.frame.width * scale,
+                height: target.frame.height * scale
+            )
+            lastVisualizerNativeDisplaySize = RenderResolutionResolver.nativePixelSize(for: target)
+            applyResolvedRenderSize(immediate: true)
+        }
         if !isVisualizerOpen {
             isVisualizerOpen = true
             onToggleVisualizerWindow?(true)
         }
         onApplyVisualizerMode?(mode, targetDisplay)
+    }
+
+    public func setRenderResolutionPreset(_ preset: RenderResolutionPreset) {
+        renderResolutionPreset = preset
+        applyResolvedRenderSize(immediate: true)
+    }
+
+    public func updateVisualizerViewport(drawableSize: CGSize, screen: NSScreen?, immediate: Bool = false) {
+        lastVisualizerDrawableSize = drawableSize
+        lastVisualizerNativeDisplaySize = screen.flatMap { RenderResolutionResolver.nativePixelSize(for: $0) }
+        applyResolvedRenderSize(immediate: immediate)
+    }
+
+    public func setVisualizerDisplaySyncActive(_ active: Bool) {
+        renderCoordinator?.setDisplaySyncActive(active)
+    }
+
+    public func notifyVisualizerDidPresentFrame() {
+        renderCoordinator?.notifyDisplayVSync()
+    }
+
+    private func applyResolvedRenderSize(immediate: Bool) {
+        let resolved = RenderResolutionResolver.resolve(
+            preset: renderResolutionPreset,
+            isVisualizerOpen: isVisualizerOpen,
+            drawableSize: lastVisualizerDrawableSize,
+            nativeDisplaySize: lastVisualizerNativeDisplaySize
+        )
+        guard resolved.width != renderWidth || resolved.height != renderHeight else {
+            resizeDebounceTask?.cancel()
+            resizeDebounceTask = nil
+            return
+        }
+        resizeDebounceTask?.cancel()
+        if immediate {
+            resizeDebounceTask = nil
+            renderWidth = resolved.width
+            renderHeight = resolved.height
+            renderCoordinator?.resize(width: resolved.width, height: resolved.height)
+        } else {
+            resizeDebounceTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(150))
+                guard !Task.isCancelled, let self else { return }
+                let latest = RenderResolutionResolver.resolve(
+                    preset: self.renderResolutionPreset,
+                    isVisualizerOpen: self.isVisualizerOpen,
+                    drawableSize: self.lastVisualizerDrawableSize,
+                    nativeDisplaySize: self.lastVisualizerNativeDisplaySize
+                )
+                guard latest.width != self.renderWidth || latest.height != self.renderHeight else { return }
+                self.renderWidth = latest.width
+                self.renderHeight = latest.height
+                self.renderCoordinator?.resize(width: latest.width, height: latest.height)
+            }
+        }
     }
 
     public func cycleHUDMode() {

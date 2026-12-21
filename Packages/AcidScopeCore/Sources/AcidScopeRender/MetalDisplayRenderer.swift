@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Metal
 import MetalKit
@@ -31,6 +32,9 @@ public final class MetalDisplayRenderer: NSObject, MTKViewDelegate, @unchecked S
     private let pipelineState: MTLRenderPipelineState?
     private let samplerState: MTLSamplerState?
     private let scalingModeBox: Mutex<AspectScalingMode>
+    private let inFlightSemaphore = DispatchSemaphore(value: 3)
+    private let onDrawableSizeChanged: (@MainActor @Sendable (CGSize, NSScreen?) -> Void)?
+    private let onDidPresentFrame: (@Sendable () -> Void)?
 
     public var scalingMode: AspectScalingMode {
         get { scalingModeBox.withLock { $0 } }
@@ -74,9 +78,16 @@ public final class MetalDisplayRenderer: NSObject, MTKViewDelegate, @unchecked S
     }
     """
 
-    public init(surfacePool: IOSurfacePool, scalingMode: AspectScalingMode = .aspectFill) {
+    public init(
+        surfacePool: IOSurfacePool,
+        scalingMode: AspectScalingMode = .aspectFill,
+        onDrawableSizeChanged: (@MainActor @Sendable (CGSize, NSScreen?) -> Void)? = nil,
+        onDidPresentFrame: (@Sendable () -> Void)? = nil
+    ) {
         self.surfacePool = surfacePool
         self.scalingModeBox = Mutex(scalingMode)
+        self.onDrawableSizeChanged = onDrawableSizeChanged
+        self.onDidPresentFrame = onDidPresentFrame
         let device = surfacePool.device
         self.commandQueue = device.makeCommandQueue()
 
@@ -101,9 +112,30 @@ public final class MetalDisplayRenderer: NSObject, MTKViewDelegate, @unchecked S
         super.init()
     }
 
-    public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+    public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        if size.width >= 16 && size.height >= 16 {
+            onDrawableSizeChanged?(size, view.window?.screen)
+        }
+    }
 
     public func draw(in view: MTKView) {
+        guard view.drawableSize.width >= 1 && view.drawableSize.height >= 1 else {
+            return
+        }
+        guard inFlightSemaphore.wait(timeout: .now()) == .success else {
+            return
+        }
+
+        var committed = false
+        var lease: IOSurfacePool.TextureLease?
+        let semaphore = inFlightSemaphore
+        defer {
+            if !committed {
+                lease?.release()
+                semaphore.signal()
+            }
+        }
+
         guard let drawable = view.currentDrawable,
               let rpd = view.currentRenderPassDescriptor,
               let commandQueue,
@@ -119,13 +151,14 @@ public final class MetalDisplayRenderer: NSObject, MTKViewDelegate, @unchecked S
             return
         }
 
+        lease = surfacePool.acquireLatestTexture()
         if let pipelineState,
            let samplerState,
-           let snapshot = surfacePool.latestTexture() {
+           let activeLease = lease {
             let drawableSize = view.drawableSize
             let scale = Self.aspectScale(
-                sourceWidth: Double(snapshot.width),
-                sourceHeight: Double(snapshot.height),
+                sourceWidth: Double(activeLease.width),
+                sourceHeight: Double(activeLease.height),
                 targetWidth: Double(max(drawableSize.width, 1)),
                 targetHeight: Double(max(drawableSize.height, 1)),
                 mode: scalingMode
@@ -134,14 +167,22 @@ public final class MetalDisplayRenderer: NSObject, MTKViewDelegate, @unchecked S
 
             encoder.setRenderPipelineState(pipelineState)
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.size, index: 0)
-            encoder.setFragmentTexture(snapshot.texture, index: 0)
+            encoder.setFragmentTexture(activeLease.texture, index: 0)
             encoder.setFragmentSamplerState(samplerState, index: 0)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         }
 
         encoder.endEncoding()
+
+        let completedLease = lease
+        commandBuffer.addCompletedHandler { _ in
+            completedLease?.release()
+            semaphore.signal()
+        }
         commandBuffer.present(drawable)
         commandBuffer.commit()
+        committed = true
+        onDidPresentFrame?()
     }
 
     private static func aspectScale(
