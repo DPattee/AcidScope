@@ -203,6 +203,8 @@ public final class RenderCoordinator: @unchecked Sendable {
         engine.setSoftCutDuration(state.softCutDurationSec)
         engine.setBeatSensitivity(Float(state.beatSensitivity))
         engine.setHardCutEnabled(state.hardCutEnabled)
+        engine.setHardCutSensitivity(Float(state.hardCutSensitivity))
+        engine.setHardCutDuration(state.hardCutDurationSec)
         engine.setMeshSize(width: state.meshWidth, height: state.meshHeight)
     }
 

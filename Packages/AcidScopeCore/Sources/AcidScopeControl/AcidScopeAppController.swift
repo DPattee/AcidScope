@@ -199,6 +199,8 @@ public final class AcidScopeAppController {
                 softCutDurationSec: saved.playback.softCutDurationSec,
                 beatSensitivity: saved.playback.beatSensitivity,
                 hardCutEnabled: saved.playback.hardCutEnabled,
+                hardCutSensitivity: saved.playback.hardCutSensitivity,
+                hardCutDurationSec: saved.playback.hardCutDurationSec,
                 meshWidth: saved.playback.meshWidth,
                 meshHeight: saved.playback.meshHeight
             )
@@ -435,6 +437,8 @@ public final class AcidScopeAppController {
                 softCutDurationSec: p.softCutDurationSec,
                 beatSensitivity: p.beatSensitivity,
                 hardCutEnabled: p.hardCutEnabled,
+                hardCutSensitivity: p.hardCutSensitivity,
+                hardCutDurationSec: p.hardCutDurationSec,
                 meshWidth: p.meshWidth,
                 meshHeight: p.meshHeight
             )
@@ -451,6 +455,8 @@ public final class AcidScopeAppController {
                 softCutDurationSec: p.softCutDurationSec,
                 beatSensitivity: p.beatSensitivity,
                 hardCutEnabled: p.hardCutEnabled,
+                hardCutSensitivity: p.hardCutSensitivity,
+                hardCutDurationSec: p.hardCutDurationSec,
                 meshWidth: p.meshWidth,
                 meshHeight: p.meshHeight
             )
@@ -468,6 +474,8 @@ public final class AcidScopeAppController {
                 softCutDurationSec: p.softCutDurationSec,
                 beatSensitivity: p.beatSensitivity,
                 hardCutEnabled: p.hardCutEnabled,
+                hardCutSensitivity: p.hardCutSensitivity,
+                hardCutDurationSec: p.hardCutDurationSec,
                 meshWidth: p.meshWidth,
                 meshHeight: p.meshHeight
             )

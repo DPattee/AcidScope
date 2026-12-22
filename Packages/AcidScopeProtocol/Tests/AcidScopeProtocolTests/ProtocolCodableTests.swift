@@ -59,6 +59,8 @@ struct ProtocolCodableTests {
                 softCutDurationSec: 2.5,
                 beatSensitivity: 1.3,
                 hardCutEnabled: true,
+                hardCutSensitivity: 3.1,
+                hardCutDurationSec: 12.5,
                 meshWidth: 64,
                 meshHeight: 48
             ),
@@ -108,7 +110,7 @@ struct ProtocolCodableTests {
         #expect(try roundTrip(PresetRandomRequest(favoritesOnly: true, transition: .soft)) == PresetRandomRequest(favoritesOnly: true, transition: .soft))
         #expect(try roundTrip(PresetPatchRequest(isFavorite: true, isQuarantined: false)) == PresetPatchRequest(isFavorite: true, isQuarantined: false))
         #expect(try roundTrip(PresetRescanResponse(totalCount: 15, addedCount: 2)) == PresetRescanResponse(totalCount: 15, addedCount: 2))
-        #expect(try roundTrip(PlaybackPatchRequest(isPresetLocked: true, meshWidth: 48)) == PlaybackPatchRequest(isPresetLocked: true, meshWidth: 48))
+        #expect(try roundTrip(PlaybackPatchRequest(isPresetLocked: true, hardCutSensitivity: 2.8, hardCutDurationSec: 15.0, meshWidth: 48)) == PlaybackPatchRequest(isPresetLocked: true, hardCutSensitivity: 2.8, hardCutDurationSec: 15.0, meshWidth: 48))
         #expect(try roundTrip(AudioSourceSelectRequest(type: .appTap, identifier: "com.apple.Music", channelOffset: 0)) == AudioSourceSelectRequest(type: .appTap, identifier: "com.apple.Music", channelOffset: 0))
         #expect(try roundTrip(AudioSettingsPatchRequest(gainDb: -3.5, agcEnabled: false, isMuted: true)) == AudioSettingsPatchRequest(gainDb: -3.5, agcEnabled: false, isMuted: true))
         #expect(try roundTrip(LocalVideoPatchRequest(enabled: true, mode: .fullscreen, displayId: "1", hudMode: .always, fps: 120)) == LocalVideoPatchRequest(enabled: true, mode: .fullscreen, displayId: "1", hudMode: .always, fps: 120))
@@ -159,5 +161,26 @@ struct ProtocolCodableTests {
         #expect(try roundTrip(cmd2) == cmd2)
         let cmdJSON = String(decoding: try encoder.encode(cmd1), as: UTF8.self)
         #expect(cmdJSON.contains("\"audio.levels\""))
+    }
+
+    @Test func legacyPlaybackStateDecodesWithDefaultHardCutSettings() throws {
+        let legacyJSON = """
+        {
+          "isPaused": false,
+          "isPresetLocked": true,
+          "isShuffled": false,
+          "presetDurationSec": 35.0,
+          "softCutDurationSec": 2.0,
+          "beatSensitivity": 1.2,
+          "hardCutEnabled": true,
+          "meshWidth": 48,
+          "meshHeight": 36
+        }
+        """
+        let decoded = try decoder.decode(PlaybackState.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.hardCutEnabled == true)
+        #expect(decoded.hardCutSensitivity == 2.0)
+        #expect(decoded.hardCutDurationSec == 20.0)
+        #expect(decoded.presetDurationSec == 35.0)
     }
 }

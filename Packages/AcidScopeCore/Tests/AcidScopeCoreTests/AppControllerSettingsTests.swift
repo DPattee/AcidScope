@@ -26,6 +26,8 @@ struct AppControllerSettingsTests {
                 softCutDurationSec: 4.5,
                 beatSensitivity: 1.8,
                 hardCutEnabled: true,
+                hardCutSensitivity: 3.2,
+                hardCutDurationSec: 15.0,
                 meshWidth: 96,
                 meshHeight: 72
             )
@@ -47,6 +49,8 @@ struct AppControllerSettingsTests {
         #expect(controller2.playback.softCutDurationSec == 4.5)
         #expect(controller2.playback.beatSensitivity == 1.8)
         #expect(controller2.playback.hardCutEnabled == true)
+        #expect(controller2.playback.hardCutSensitivity == 3.2)
+        #expect(controller2.playback.hardCutDurationSec == 15.0)
         #expect(controller2.playback.meshWidth == 96)
         #expect(controller2.playback.meshHeight == 72)
         #expect(controller2.presetManager.isShuffled == true)

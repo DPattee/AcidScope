@@ -118,6 +118,7 @@ struct OutputsPanelView: View {
                                     isPaused: p.isPaused, isPresetLocked: p.isPresetLocked, isShuffled: p.isShuffled,
                                     presetDurationSec: val, softCutDurationSec: p.softCutDurationSec,
                                     beatSensitivity: p.beatSensitivity, hardCutEnabled: p.hardCutEnabled,
+                                    hardCutSensitivity: p.hardCutSensitivity, hardCutDurationSec: p.hardCutDurationSec,
                                     meshWidth: p.meshWidth, meshHeight: p.meshHeight
                                 )
                             }
@@ -135,6 +136,7 @@ struct OutputsPanelView: View {
                                     isPaused: p.isPaused, isPresetLocked: p.isPresetLocked, isShuffled: p.isShuffled,
                                     presetDurationSec: p.presetDurationSec, softCutDurationSec: val,
                                     beatSensitivity: p.beatSensitivity, hardCutEnabled: p.hardCutEnabled,
+                                    hardCutSensitivity: p.hardCutSensitivity, hardCutDurationSec: p.hardCutDurationSec,
                                     meshWidth: p.meshWidth, meshHeight: p.meshHeight
                                 )
                             }
@@ -152,6 +154,7 @@ struct OutputsPanelView: View {
                                     isPaused: p.isPaused, isPresetLocked: p.isPresetLocked, isShuffled: p.isShuffled,
                                     presetDurationSec: p.presetDurationSec, softCutDurationSec: p.softCutDurationSec,
                                     beatSensitivity: val, hardCutEnabled: p.hardCutEnabled,
+                                    hardCutSensitivity: p.hardCutSensitivity, hardCutDurationSec: p.hardCutDurationSec,
                                     meshWidth: p.meshWidth, meshHeight: p.meshHeight
                                 )
                             }
@@ -166,6 +169,7 @@ struct OutputsPanelView: View {
                                             isPaused: p.isPaused, isPresetLocked: p.isPresetLocked, isShuffled: p.isShuffled,
                                             presetDurationSec: p.presetDurationSec, softCutDurationSec: p.softCutDurationSec,
                                             beatSensitivity: p.beatSensitivity, hardCutEnabled: val,
+                                            hardCutSensitivity: p.hardCutSensitivity, hardCutDurationSec: p.hardCutDurationSec,
                                             meshWidth: p.meshWidth, meshHeight: p.meshHeight
                                         )
                                     }
@@ -181,6 +185,7 @@ struct OutputsPanelView: View {
                                             isPaused: p.isPaused, isPresetLocked: p.isPresetLocked, isShuffled: p.isShuffled,
                                             presetDurationSec: p.presetDurationSec, softCutDurationSec: p.softCutDurationSec,
                                             beatSensitivity: p.beatSensitivity, hardCutEnabled: p.hardCutEnabled,
+                                            hardCutSensitivity: p.hardCutSensitivity, hardCutDurationSec: p.hardCutDurationSec,
                                             meshWidth: w, meshHeight: h
                                         )
                                     }
@@ -195,6 +200,46 @@ struct OutputsPanelView: View {
                             .frame(width: 170)
                         }
                         .font(.caption)
+
+                        sliderRow(
+                            label: "Hard Cut Sensitivity",
+                            value: controller.playback.hardCutSensitivity,
+                            range: 0.5...5.0,
+                            unit: "×",
+                            palette: palette
+                        ) { val in
+                            controller.updatePlayback { p in
+                                PlaybackState(
+                                    isPaused: p.isPaused, isPresetLocked: p.isPresetLocked, isShuffled: p.isShuffled,
+                                    presetDurationSec: p.presetDurationSec, softCutDurationSec: p.softCutDurationSec,
+                                    beatSensitivity: p.beatSensitivity, hardCutEnabled: p.hardCutEnabled,
+                                    hardCutSensitivity: val, hardCutDurationSec: p.hardCutDurationSec,
+                                    meshWidth: p.meshWidth, meshHeight: p.meshHeight
+                                )
+                            }
+                        }
+                        .disabled(!controller.playback.hardCutEnabled)
+                        .opacity(controller.playback.hardCutEnabled ? 1.0 : 0.5)
+
+                        sliderRow(
+                            label: "Hard Cut Min Delay",
+                            value: controller.playback.hardCutDurationSec,
+                            range: 5.0...120.0,
+                            unit: "s",
+                            palette: palette
+                        ) { val in
+                            controller.updatePlayback { p in
+                                PlaybackState(
+                                    isPaused: p.isPaused, isPresetLocked: p.isPresetLocked, isShuffled: p.isShuffled,
+                                    presetDurationSec: p.presetDurationSec, softCutDurationSec: p.softCutDurationSec,
+                                    beatSensitivity: p.beatSensitivity, hardCutEnabled: p.hardCutEnabled,
+                                    hardCutSensitivity: p.hardCutSensitivity, hardCutDurationSec: val,
+                                    meshWidth: p.meshWidth, meshHeight: p.meshHeight
+                                )
+                            }
+                        }
+                        .disabled(!controller.playback.hardCutEnabled)
+                        .opacity(controller.playback.hardCutEnabled ? 1.0 : 0.5)
                     }
                     .padding(6)
                 }
