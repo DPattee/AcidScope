@@ -270,3 +270,57 @@ struct AcidScopeGroupBoxStyle: GroupBoxStyle {
         }
     }
 }
+
+struct AcidScopeCollapsibleGroupBox<Content: View>: View {
+    let title: String
+    @Binding var isExpanded: Bool
+    let palette: AcidScopePalette
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(palette.secondaryText)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                        .frame(width: 12, height: 12)
+                    Text(title)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(palette.primaryText)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 2)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
+
+            if isExpanded {
+                if palette.usesNativeChrome {
+                    GroupBox {
+                        content()
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .groupBoxStyle(.automatic)
+                } else {
+                    content()
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(8)
+                        .background(palette.cardSurface)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(palette.bezel, lineWidth: 1)
+                        )
+                }
+            }
+        }
+    }
+}
