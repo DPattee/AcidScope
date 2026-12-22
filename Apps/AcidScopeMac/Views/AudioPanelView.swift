@@ -12,6 +12,15 @@ enum AudioSourceTab: String, CaseIterable, Identifiable, Hashable, Sendable {
     var id: String { rawValue }
     var title: String { rawValue }
 
+    var icon: String {
+        switch self {
+        case .systemAudio: return "macwindow.badge.plus"
+        case .runningApps: return "app.connected.to.app.below.fill"
+        case .inputDevices: return "mic.fill"
+        case .ndiAudioSources: return "network"
+        }
+    }
+
     var sourceType: AudioSourceType {
         switch self {
         case .systemAudio: return .systemTap
@@ -159,22 +168,24 @@ struct AudioPanelView: View {
 
                             Spacer()
 
-                            if hasCustomBandSensitivities {
-                                Button("Reset Bands") {
-                                    controller.updateAudioSettings { current in
-                                        AudioSettings(
-                                            gainDb: current.gainDb,
-                                            agcEnabled: current.agcEnabled,
-                                            isMuted: current.isMuted,
-                                            bassSensitivity: 1.0,
-                                            midSensitivity: 1.0,
-                                            trebleSensitivity: 1.0
-                                        )
-                                    }
+                            Button("Reset Bands") {
+                                controller.updateAudioSettings { current in
+                                    AudioSettings(
+                                        gainDb: current.gainDb,
+                                        agcEnabled: current.agcEnabled,
+                                        isMuted: current.isMuted,
+                                        bassSensitivity: 1.0,
+                                        midSensitivity: 1.0,
+                                        trebleSensitivity: 1.0
+                                    )
                                 }
-                                .controlSize(.mini)
-                                .buttonStyle(.bordered)
                             }
+                            .controlSize(.mini)
+                            .buttonStyle(.bordered)
+                            .opacity(hasCustomBandSensitivities ? 1 : 0)
+                            .disabled(!hasCustomBandSensitivities)
+                            .allowsHitTesting(hasCustomBandSensitivities)
+                            .accessibilityHidden(!hasCustomBandSensitivities)
                         }
                         .font(.caption)
 
@@ -251,9 +262,29 @@ struct AudioPanelView: View {
                     .padding(6)
                 }
 
-                VStack(alignment: .leading, spacing: 10) {
-                    sourceTabBar(palette: palette)
-
+                AcidScopeTabbedBox(
+                    tabs: AudioSourceTab.allCases,
+                    selectedTab: effectiveSelectedTab,
+                    palette: palette,
+                    onSelect: { selectedSourceTab = $0 }
+                ) { tab, isSelected in
+                    let isEnabled = isOptionEnabled(tab)
+                    let showSilentIcon = tab == .systemAudio && isEnabled && isSystemAudioSilentWarningVisible
+                    HStack(spacing: 5) {
+                        Image(systemName: tab.icon)
+                            .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                        Text(tab.title)
+                            .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        if isEnabled {
+                            Image(systemName: showSilentIcon ? "speaker.slash.fill" : "checkmark.circle.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(showSilentIcon ? palette.warning : palette.accent)
+                                .accessibilityLabel(showSilentIcon ? "Silent" : "Enabled")
+                        }
+                    }
+                } content: {
                     switch effectiveSelectedTab {
                     case .systemAudio:
                         systemAudioSection(palette: palette)
@@ -267,8 +298,7 @@ struct AudioPanelView: View {
                 }
 
                 // Non-blocking System Audio permission / silent-stream remediation banner
-                if (controller.activeAudioSource.type == .systemTap || controller.activeAudioSource.type == .appTap)
-                    && controller.audioPermissionStatus == .deniedOrSilent {
+                if isSystemAudioSilentWarningVisible {
                     HStack(spacing: 10) {
                         Image(systemName: "speaker.slash.fill")
                             .foregroundStyle(palette.warning)
@@ -383,6 +413,11 @@ struct AudioPanelView: View {
             || abs(controller.audioSettings.trebleSensitivity - 1.0) > 0.01
     }
 
+    private var isSystemAudioSilentWarningVisible: Bool {
+        (controller.activeAudioSource.type == .systemTap || controller.activeAudioSource.type == .appTap)
+            && controller.audioPermissionStatus == .deniedOrSilent
+    }
+
     private func bandMonitorControl(
         label: String,
         level: Double,
@@ -425,356 +460,289 @@ struct AudioPanelView: View {
         .frame(maxWidth: .infinity)
     }
 
-    private func sourceTabBar(palette: AcidScopePalette) -> some View {
-        HStack(spacing: 4) {
-            ForEach(AudioSourceTab.allCases) { tab in
-                let isSelected = effectiveSelectedTab == tab
-                let isEnabled = isOptionEnabled(tab)
-                Button {
-                    selectedSourceTab = tab
-                } label: {
-                    HStack(spacing: 5) {
-                        Text(tab.title)
-                            .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
-                        if isEnabled {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(palette.accent)
-                                .accessibilityLabel("Enabled")
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .foregroundStyle(isSelected ? palette.accent : palette.primaryText)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(isSelected ? palette.accent.opacity(0.18) : Color.clear)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6)
-                            .stroke(isSelected ? palette.accent.opacity(0.45) : Color.clear, lineWidth: 1)
-                    )
-                    .contentShape(RoundedRectangle(cornerRadius: 6))
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
-            }
-        }
-        .padding(4)
-        .background(palette.panelSurface)
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(palette.bezel, lineWidth: 1)
-        )
-    }
-
     private func systemAudioSection(palette: AcidScopePalette) -> some View {
-        GroupBox {
-            let isSystemActive = controller.activeAudioSource.type == .systemTap
-            Button {
-                controller.selectSystemAudioTap()
-            } label: {
-                HStack {
-                    Image(systemName: isSystemActive ? "checkmark.circle.fill" : "speaker.wave.3.fill")
-                        .foregroundStyle(isSystemActive ? palette.accent : palette.secondaryText)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("All System Audio")
-                            .font(.system(size: 12, weight: isSystemActive ? .semibold : .regular))
-                            .foregroundStyle(palette.primaryText)
-                        Text("Captures all audio")
-                            .font(.caption2)
-                            .foregroundStyle(palette.secondaryText)
-                    }
-                    Spacer()
-                    if isSystemActive {
-                        statusBadgeView(for: controller.audioPermissionStatus, palette: palette)
-                    }
-                }
-                .padding(.vertical, 4)
-                .padding(.horizontal, 6)
-                .background(
-                    RoundedRectangle(cornerRadius: 5)
-                        .fill(isSystemActive ? palette.accent.opacity(0.14) : Color.clear)
-                )
-            }
-            .buttonStyle(.plain)
-            .padding(4)
+        let isSystemActive = controller.activeAudioSource.type == .systemTap
+        return Button {
+            controller.selectSystemAudioTap()
         } label: {
-            Label("System Audio", systemImage: "macwindow.badge.plus")
+            HStack {
+                Image(systemName: isSystemActive ? "checkmark.circle.fill" : "speaker.wave.3.fill")
+                    .foregroundStyle(isSystemActive ? palette.accent : palette.secondaryText)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("All System Audio")
+                        .font(.system(size: 12, weight: isSystemActive ? .semibold : .regular))
+                        .foregroundStyle(palette.primaryText)
+                    Text("Captures all audio")
+                        .font(.caption2)
+                        .foregroundStyle(palette.secondaryText)
+                }
+                Spacer()
+                if isSystemActive {
+                    statusBadgeView(for: controller.audioPermissionStatus, palette: palette)
+                }
+            }
+            .padding(.vertical, 4)
+            .padding(.horizontal, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(isSystemActive ? palette.accent.opacity(0.14) : Color.clear)
+            )
         }
+        .buttonStyle(.plain)
     }
 
     private func runningAppsSection(palette: AcidScopePalette) -> some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("Capture a single application's audio")
-                        .font(.caption2)
-                        .foregroundStyle(palette.secondaryText)
-                    Spacer()
-                    Button("Refresh") {
-                        controller.refreshAudioSources()
-                    }
-                    .controlSize(.small)
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("Capture a single application's audio")
+                    .font(.caption2)
+                    .foregroundStyle(palette.secondaryText)
+                Spacer()
+                Button("Refresh") {
+                    controller.refreshAudioSources()
                 }
-                .padding(.bottom, 2)
+                .controlSize(.small)
+            }
+            .padding(.bottom, 2)
 
-                if controller.runningAudioApps.isEmpty {
-                    Text("No active audio applications detected.")
-                        .font(.caption)
-                        .foregroundStyle(palette.secondaryText)
-                        .padding(.vertical, 4)
-                } else {
-                    ForEach(controller.runningAudioApps) { app in
-                        let key = app.bundleId ?? String(app.pid)
-                        let isActive = controller.activeAudioSource.type == .appTap
-                            && controller.activeAudioSource.identifier == key
-                        Button {
-                            controller.selectAppAudioTap(bundleIdOrPid: key, displayName: app.name)
-                        } label: {
-                            HStack(spacing: 8) {
-                                appIcon(for: app.pid)
-                                    .resizable()
-                                    .frame(width: 18, height: 18)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(app.name)
-                                        .font(.system(size: 12, weight: isActive ? .semibold : .regular))
-                                        .foregroundStyle(palette.primaryText)
-                                    Text(app.bundleId ?? "PID \(app.pid)")
-                                        .font(.caption2)
-                                        .foregroundStyle(palette.secondaryText)
-                                }
-                                Spacer()
-                                if isActive {
-                                    statusBadgeView(for: controller.audioPermissionStatus, palette: palette)
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .foregroundStyle(palette.accent)
-                                }
+            if controller.runningAudioApps.isEmpty {
+                Text("No active audio applications detected.")
+                    .font(.caption)
+                    .foregroundStyle(palette.secondaryText)
+                    .padding(.vertical, 4)
+            } else {
+                ForEach(controller.runningAudioApps) { app in
+                    let key = app.bundleId ?? String(app.pid)
+                    let isActive = controller.activeAudioSource.type == .appTap
+                        && controller.activeAudioSource.identifier == key
+                    Button {
+                        controller.selectAppAudioTap(bundleIdOrPid: key, displayName: app.name)
+                    } label: {
+                        HStack(spacing: 8) {
+                            appIcon(for: app.pid)
+                                .resizable()
+                                .frame(width: 18, height: 18)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(app.name)
+                                    .font(.system(size: 12, weight: isActive ? .semibold : .regular))
+                                    .foregroundStyle(palette.primaryText)
+                                Text(app.bundleId ?? "PID \(app.pid)")
+                                    .font(.caption2)
+                                    .foregroundStyle(palette.secondaryText)
                             }
-                            .padding(.vertical, 4)
-                            .padding(.horizontal, 6)
-                            .background(
-                                RoundedRectangle(cornerRadius: 5)
-                                    .fill(isActive ? palette.accent.opacity(0.14) : Color.clear)
-                            )
+                            Spacer()
+                            if isActive {
+                                statusBadgeView(for: controller.audioPermissionStatus, palette: palette)
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(palette.accent)
+                            }
                         }
-                        .buttonStyle(.plain)
+                        .padding(.vertical, 4)
+                        .padding(.horizontal, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5)
+                                .fill(isActive ? palette.accent.opacity(0.14) : Color.clear)
+                        )
                     }
+                    .buttonStyle(.plain)
                 }
             }
-            .padding(6)
-        } label: {
-            Label("Running Apps", systemImage: "app.connected.to.app.below.fill")
         }
     }
 
     private func inputDevicesSection(palette: AcidScopePalette) -> some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Channel Pair:")
+                    .font(.caption)
+                    .foregroundStyle(palette.secondaryText)
+                let totalChannels = activeInputChannelCount
+                Picker("", selection: $channelOffset) {
+                    ForEach(availableChannelOffsets, id: \.self) { offset in
+                        Text(channelPairLabel(offset: offset, totalChannels: totalChannels)).tag(offset)
+                    }
+                }
+                .frame(width: 110)
+                .controlSize(.small)
+                Spacer()
+                Button("Refresh") {
+                    controller.refreshAudioSources()
+                }
+                .controlSize(.small)
+            }
+
+            Divider()
+                .overlay(palette.bezel.opacity(0.6))
+
+            if controller.audioDevices.isEmpty {
+                Text("No audio input devices detected.")
+                    .font(.caption)
+                    .foregroundStyle(palette.secondaryText)
+            } else {
+                ForEach(controller.audioDevices) { device in
+                    let isActive = controller.activeAudioSource.type == .inputDevice
+                        && controller.activeAudioSource.identifier == device.uid
+                    Button {
+                        let clampedOffset = channelOffset < device.channelCount ? channelOffset : 0
+                        if channelOffset != clampedOffset {
+                            channelOffset = clampedOffset
+                        }
+                        controller.selectInputDevice(uid: device.uid, channelOffset: clampedOffset)
+                    } label: {
+                        HStack {
+                            Image(systemName: isActive ? "checkmark.circle.fill" : "mic")
+                                .foregroundStyle(isActive ? palette.accent : palette.secondaryText)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(device.name)
+                                    .font(.system(size: 12, weight: isActive ? .semibold : .regular))
+                                    .foregroundStyle(palette.primaryText)
+                                Text("\(device.channelCount) ch · \(Int(device.sampleRate)) Hz\(device.isDefault ? " · Default" : "")")
+                                    .font(.caption2)
+                                    .foregroundStyle(palette.secondaryText)
+                            }
+                            Spacer()
+                        }
+                        .padding(.vertical, 4)
+                        .padding(.horizontal, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5)
+                                .fill(isActive ? palette.accent.opacity(0.14) : Color.clear)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private func ndiAudioSourcesSection(palette: AcidScopePalette) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Receive audio over local network via NDI")
+                    .font(.caption2)
+                    .foregroundStyle(palette.secondaryText)
+                Spacer()
+                Button("Refresh") {
+                    controller.refreshNDISources()
+                }
+                .controlSize(.small)
+            }
+            .padding(.bottom, 2)
+
+            if controller.activeAudioSource.type == .ndi && activeNDIChannelCount > 2 {
                 HStack {
                     Text("Channel Pair:")
                         .font(.caption)
                         .foregroundStyle(palette.secondaryText)
-                    let totalChannels = activeInputChannelCount
-                    Picker("", selection: $channelOffset) {
-                        ForEach(availableChannelOffsets, id: \.self) { offset in
+                    let totalChannels = activeNDIChannelCount
+                    Picker("", selection: $ndiChannelOffset) {
+                        ForEach(availableNDIChannelOffsets, id: \.self) { offset in
                             Text(channelPairLabel(offset: offset, totalChannels: totalChannels)).tag(offset)
                         }
                     }
                     .frame(width: 110)
                     .controlSize(.small)
                     Spacer()
-                    Button("Refresh") {
-                        controller.refreshAudioSources()
-                    }
-                    .controlSize(.small)
                 }
+            }
 
-                Divider()
-                    .overlay(palette.bezel.opacity(0.6))
-
-                if controller.audioDevices.isEmpty {
-                    Text("No audio input devices detected.")
-                        .font(.caption)
-                        .foregroundStyle(palette.secondaryText)
-                } else {
-                    ForEach(controller.audioDevices) { device in
-                        let isActive = controller.activeAudioSource.type == .inputDevice
-                            && controller.activeAudioSource.identifier == device.uid
-                        Button {
-                            let clampedOffset = channelOffset < device.channelCount ? channelOffset : 0
-                            if channelOffset != clampedOffset {
-                                channelOffset = clampedOffset
-                            }
-                            controller.selectInputDevice(uid: device.uid, channelOffset: clampedOffset)
-                        } label: {
-                            HStack {
-                                Image(systemName: isActive ? "checkmark.circle.fill" : "mic")
-                                    .foregroundStyle(isActive ? palette.accent : palette.secondaryText)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(device.name)
+            if controller.ndiSources.isEmpty {
+                Text("Searching for NDI sources on the local network…")
+                    .font(.caption)
+                    .foregroundStyle(palette.secondaryText)
+                    .padding(.vertical, 4)
+            } else {
+                ForEach(controller.ndiSources) { source in
+                    let isActive = controller.activeAudioSource.type == .ndi
+                        && controller.activeAudioSource.identifier == source.name
+                    let isSelf = controller.ndiActiveSourceName == source.name
+                    Button {
+                        let requestedOffset = isActive ? ndiChannelOffset : 0
+                        controller.selectNDIAudioSource(name: source.name, urlAddress: source.urlAddress, channelOffset: requestedOffset)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: isActive ? "checkmark.circle.fill" : "dot.radiowaves.left.and.right")
+                                .foregroundStyle(isActive ? palette.accent : palette.secondaryText)
+                            VStack(alignment: .leading, spacing: 1) {
+                                HStack(spacing: 4) {
+                                    Text(source.name)
                                         .font(.system(size: 12, weight: isActive ? .semibold : .regular))
                                         .foregroundStyle(palette.primaryText)
-                                    Text("\(device.channelCount) ch · \(Int(device.sampleRate)) Hz\(device.isDefault ? " · Default" : "")")
+                                    if isSelf {
+                                        Text("(This Mac)")
+                                            .font(.caption2)
+                                            .foregroundStyle(palette.secondaryText)
+                                    }
+                                }
+                                if isActive,
+                                   let sr = controller.activeAudioSource.sampleRate,
+                                   let ch = controller.activeAudioSource.channels {
+                                    Text("\(ch) ch · \(Int(sr.rounded())) Hz")
+                                        .font(.caption2)
+                                        .foregroundStyle(palette.secondaryText)
+                                } else if let url = source.urlAddress, !url.isEmpty {
+                                    Text(url)
                                         .font(.caption2)
                                         .foregroundStyle(palette.secondaryText)
                                 }
-                                Spacer()
                             }
-                            .padding(.vertical, 4)
-                            .padding(.horizontal, 6)
-                            .background(
-                                RoundedRectangle(cornerRadius: 5)
-                                    .fill(isActive ? palette.accent.opacity(0.14) : Color.clear)
-                            )
+                            Spacer()
+                            if isActive {
+                                ndiStateBadgeView(
+                                    for: controller.activeAudioSource.ndiConnectionState ?? .connecting,
+                                    palette: palette
+                                )
+                            }
                         }
-                        .buttonStyle(.plain)
+                        .padding(.vertical, 4)
+                        .padding(.horizontal, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5)
+                                .fill(isActive ? palette.accent.opacity(0.14) : Color.clear)
+                        )
                     }
+                    .buttonStyle(.plain)
                 }
             }
-            .padding(6)
-        } label: {
-            Label("Input Devices", systemImage: "mic.fill")
-        }
-    }
 
-    private func ndiAudioSourcesSection(palette: AcidScopePalette) -> some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("Receive audio over local network via NDI")
-                        .font(.caption2)
-                        .foregroundStyle(palette.secondaryText)
-                    Spacer()
-                    Button("Refresh") {
-                        controller.refreshNDISources()
-                    }
-                    .controlSize(.small)
-                }
-                .padding(.bottom, 2)
+            Divider()
+                .overlay(palette.bezel.opacity(0.6))
 
-                if controller.activeAudioSource.type == .ndi && activeNDIChannelCount > 2 {
+            DisclosureGroup("Discovery Settings") {
+                VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text("Channel Pair:")
+                        Text("Groups")
                             .font(.caption)
                             .foregroundStyle(palette.secondaryText)
-                        let totalChannels = activeNDIChannelCount
-                        Picker("", selection: $ndiChannelOffset) {
-                            ForEach(availableNDIChannelOffsets, id: \.self) { offset in
-                                Text(channelPairLabel(offset: offset, totalChannels: totalChannels)).tag(offset)
-                            }
-                        }
-                        .frame(width: 110)
-                        .controlSize(.small)
+                            .frame(width: 72, alignment: .leading)
+                        TextField("Default (public)", text: $ndiGroupsDraft)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+                    }
+                    HStack {
+                        Text("Extra IPs")
+                            .font(.caption)
+                            .foregroundStyle(palette.secondaryText)
+                            .frame(width: 72, alignment: .leading)
+                        TextField("e.g. 192.168.1.50, 10.0.0.12", text: $ndiExtraIPsDraft)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+                    }
+                    HStack {
+                        Text("Comma-separated NDI groups or unicast host IPs.")
+                            .font(.caption2)
+                            .foregroundStyle(palette.secondaryText)
                         Spacer()
+                        Button("Apply") {
+                            controller.updateNDIDiscovery(groups: ndiGroupsDraft, extraIPs: ndiExtraIPsDraft)
+                        }
+                        .controlSize(.small)
                     }
                 }
-
-                if controller.ndiSources.isEmpty {
-                    Text("Searching for NDI sources on the local network…")
-                        .font(.caption)
-                        .foregroundStyle(palette.secondaryText)
-                        .padding(.vertical, 4)
-                } else {
-                    ForEach(controller.ndiSources) { source in
-                        let isActive = controller.activeAudioSource.type == .ndi
-                            && controller.activeAudioSource.identifier == source.name
-                        let isSelf = controller.ndiActiveSourceName == source.name
-                        Button {
-                            let requestedOffset = isActive ? ndiChannelOffset : 0
-                            controller.selectNDIAudioSource(name: source.name, urlAddress: source.urlAddress, channelOffset: requestedOffset)
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: isActive ? "checkmark.circle.fill" : "dot.radiowaves.left.and.right")
-                                    .foregroundStyle(isActive ? palette.accent : palette.secondaryText)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    HStack(spacing: 4) {
-                                        Text(source.name)
-                                            .font(.system(size: 12, weight: isActive ? .semibold : .regular))
-                                            .foregroundStyle(palette.primaryText)
-                                        if isSelf {
-                                            Text("(This Mac)")
-                                                .font(.caption2)
-                                                .foregroundStyle(palette.secondaryText)
-                                        }
-                                    }
-                                    if isActive,
-                                       let sr = controller.activeAudioSource.sampleRate,
-                                       let ch = controller.activeAudioSource.channels {
-                                        Text("\(ch) ch · \(Int(sr.rounded())) Hz")
-                                            .font(.caption2)
-                                            .foregroundStyle(palette.secondaryText)
-                                    } else if let url = source.urlAddress, !url.isEmpty {
-                                        Text(url)
-                                            .font(.caption2)
-                                            .foregroundStyle(palette.secondaryText)
-                                    }
-                                }
-                                Spacer()
-                                if isActive {
-                                    ndiStateBadgeView(
-                                        for: controller.activeAudioSource.ndiConnectionState ?? .connecting,
-                                        palette: palette
-                                    )
-                                }
-                            }
-                            .padding(.vertical, 4)
-                            .padding(.horizontal, 6)
-                            .background(
-                                RoundedRectangle(cornerRadius: 5)
-                                    .fill(isActive ? palette.accent.opacity(0.14) : Color.clear)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                Divider()
-                    .overlay(palette.bezel.opacity(0.6))
-
-                DisclosureGroup("Discovery Settings") {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("Groups")
-                                .font(.caption)
-                                .foregroundStyle(palette.secondaryText)
-                                .frame(width: 72, alignment: .leading)
-                            TextField("Default (public)", text: $ndiGroupsDraft)
-                                .textFieldStyle(.roundedBorder)
-                                .font(.caption)
-                        }
-                        HStack {
-                            Text("Extra IPs")
-                                .font(.caption)
-                                .foregroundStyle(palette.secondaryText)
-                                .frame(width: 72, alignment: .leading)
-                            TextField("e.g. 192.168.1.50, 10.0.0.12", text: $ndiExtraIPsDraft)
-                                .textFieldStyle(.roundedBorder)
-                                .font(.caption)
-                        }
-                        HStack {
-                            Text("Comma-separated NDI groups or unicast host IPs.")
-                                .font(.caption2)
-                                .foregroundStyle(palette.secondaryText)
-                            Spacer()
-                            Button("Apply") {
-                                controller.updateNDIDiscovery(groups: ndiGroupsDraft, extraIPs: ndiExtraIPsDraft)
-                            }
-                            .controlSize(.small)
-                        }
-                    }
-                    .padding(.top, 4)
-                }
-                .font(.caption)
-                .foregroundStyle(palette.secondaryText)
+                .padding(.top, 4)
             }
-            .padding(6)
-        } label: {
-            Label("NDI Audio", systemImage: "network")
+            .font(.caption)
+            .foregroundStyle(palette.secondaryText)
         }
     }
 
