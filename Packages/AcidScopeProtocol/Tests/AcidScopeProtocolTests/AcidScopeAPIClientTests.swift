@@ -94,6 +94,8 @@ struct AcidScopeAPIClientTests {
             #expect(map["q"] == "tunnel")
             #expect(map["folder"] == "Starter")
             #expect(map["favoritesOnly"] == "true")
+            #expect(map["tag"] == "retro")
+            #expect(map["playlistId"] == "pl-1")
             #expect(map["limit"] == "20")
             #expect(map["offset"] == "5")
             let list = PresetListResponse(items: [], totalCount: 0, limit: 20, offset: 5)
@@ -104,7 +106,7 @@ struct AcidScopeAPIClientTests {
         let gotState = try await client.getState()
         #expect(gotState == state)
 
-        let list = try await client.listPresets(query: "tunnel", folder: "Starter", favoritesOnly: true, limit: 20, offset: 5)
+        let list = try await client.listPresets(query: "tunnel", folder: "Starter", favoritesOnly: true, tag: "retro", playlistId: "pl-1", limit: 20, offset: 5)
         #expect(list.limit == 20)
         #expect(list.offset == 5)
     }
@@ -189,5 +191,53 @@ struct AcidScopeAPIClientTests {
         let client = makeClient()
         _ = try await client.patchPreset(id: "folder/preset 1", request: PresetPatchRequest(isFavorite: true))
         try await client.revokeClient(id: "client/1")
+    }
+
+    @Test func playlistsAndTagsEndpoints() async throws {
+        let now = Date(timeIntervalSince1970: 1_734_738_000)
+        let playlist = PresetPlaylist(id: "pl/1", name: "Club Set", presetIds: ["p1", "p2"], createdAt: now, updatedAt: now)
+        let state = AppStateSnapshot(
+            serverId: "s1",
+            serverName: "Mac",
+            updatedAt: now,
+            activePlaylistId: "pl/1",
+            activePlaylistName: "Club Set",
+            audio: AudioState(activeSource: ActiveAudioSource(type: .systemTap, displayName: "System"))
+        )
+
+        MockURLProtocol.handler = { req in
+            #expect(req.value(forHTTPHeaderField: "Authorization") == "Bearer test-token")
+            let encodedPath = req.url?.path(percentEncoded: true) ?? ""
+            switch (req.httpMethod, encodedPath) {
+            case ("GET", "/api/v1/playlists"):
+                return (self.response(url: req.url!, status: 200), try self.encoder.encode([playlist]))
+            case ("POST", "/api/v1/playlists"):
+                return (self.response(url: req.url!, status: 201), try self.encoder.encode(playlist))
+            case ("PATCH", "/api/v1/playlists/pl%2F1"):
+                return (self.response(url: req.url!, status: 200), try self.encoder.encode(playlist))
+            case ("DELETE", "/api/v1/playlists/pl%2F1"):
+                return (self.response(url: req.url!, status: 204), Data())
+            case ("PUT", "/api/v1/playlists/active"):
+                return (self.response(url: req.url!, status: 200), try self.encoder.encode(state))
+            case ("GET", "/api/v1/tags"):
+                return (self.response(url: req.url!, status: 200), try self.encoder.encode([TagSummary(tag: "retro", count: 3)]))
+            default:
+                Issue.record("Unexpected request: \(req.httpMethod ?? "?") \(encodedPath)")
+                return (self.response(url: req.url!, status: 404), Data())
+            }
+        }
+
+        let client = makeClient()
+        let listed = try await client.listPlaylists()
+        #expect(listed == [playlist])
+        let created = try await client.createPlaylist(PlaylistCreateRequest(name: "Club Set", presetIds: ["p1", "p2"]))
+        #expect(created == playlist)
+        let patched = try await client.patchPlaylist(id: "pl/1", request: PlaylistPatchRequest(name: "Club Set"))
+        #expect(patched == playlist)
+        try await client.deletePlaylist(id: "pl/1")
+        let updatedState = try await client.setActivePlaylist(ActivePlaylistSelectRequest(playlistId: "pl/1"))
+        #expect(updatedState.activePlaylistId == "pl/1")
+        let tags = try await client.listTags()
+        #expect(tags == [TagSummary(tag: "retro", count: 3)])
     }
 }

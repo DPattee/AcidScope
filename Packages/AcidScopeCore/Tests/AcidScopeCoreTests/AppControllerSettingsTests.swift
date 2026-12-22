@@ -1,3 +1,4 @@
+import AcidScopePresets
 import AcidScopeProtocol
 import AcidScopeRender
 import Foundation
@@ -175,5 +176,63 @@ struct AppControllerSettingsTests {
 
         controller.setVisualizerVisible(false)
         #expect(controller.isRenderIdle == true)
+    }
+
+    @Test func controllerManagesPlaylistsAndTagsWithIsolatedStore() throws {
+        let suiteName = "com.acidscope.tests.playlists.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            Issue.record("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("acidscope-ctrl-playlist-\(UUID().uuidString)", isDirectory: true)
+        let presetsDir = tempRoot.appendingPathComponent("Presets", isDirectory: true)
+        let storeURL = tempRoot.appendingPathComponent("preset-library.json")
+        try FileManager.default.createDirectory(at: presetsDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let repoPresets = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("ThirdParty/Presets", isDirectory: true)
+        let sample = try Data(contentsOf: repoPresets.appendingPathComponent("AcidScope - Neon Oscilloscope.milk"))
+        try sample.write(to: presetsDir.appendingPathComponent("Alpha - One.milk"))
+        try sample.write(to: presetsDir.appendingPathComponent("Beta - Two.milk"))
+
+        let controller = AcidScopeAppController(userDefaults: defaults, presetStoreURL: storeURL)
+        // Load temporary presets directly through presetManager with Direct access provider
+        let loaded = PresetManager(
+            bundledFolder: presetsDir,
+            storeURL: storeURL,
+            enableFileWatcher: false
+        )
+        _ = loaded.rescan()
+        let ids = loaded.list().map(\.id)
+        #expect(ids.count == 2)
+
+        // Create, rename, reorder, activate, and delete playlists through controller
+        let created = try #require(controller.createPlaylist(name: "Warmup", presetIds: ids))
+        #expect(controller.playlists.count == 1)
+        let initialRev = controller.libraryRevision
+
+        controller.renamePlaylist(id: created.id, name: "Main Set")
+        #expect(controller.playlists.first?.name == "Main Set")
+        #expect(controller.libraryRevision > initialRev)
+
+        controller.movePresets(inPlaylist: created.id, fromOffsets: IndexSet(integer: 1), toOffset: 0)
+        #expect(controller.playlists.first?.presetIds == [ids[1], ids[0]])
+
+        controller.activatePlaylist(id: created.id, loadIfNeeded: false)
+        #expect(controller.activePlaylistId == created.id)
+        #expect(controller.activePlaylist?.name == "Main Set")
+
+        controller.deletePlaylist(id: created.id)
+        #expect(controller.playlists.isEmpty)
+        #expect(controller.activePlaylistId == nil)
     }
 }

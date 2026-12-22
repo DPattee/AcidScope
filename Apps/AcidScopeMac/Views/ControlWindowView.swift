@@ -64,14 +64,7 @@ struct ControlWindowView: View {
                                 .lineLimit(1)
                         }
                         Spacer()
-                        VStack(alignment: .trailing, spacing: 2) {
-                            Text(String(format: "%.0f FPS", controller.metrics.renderFps))
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(palette.accent)
-                            Text("\(controller.renderWidth)×\(controller.renderHeight) · \(String(format: "%.1f ms", controller.metrics.gpuFrameMs))")
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(palette.secondaryText)
-                        }
+                        TopDeckMetricsView(controller: controller, palette: palette)
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
@@ -135,7 +128,7 @@ struct ControlWindowView: View {
                         .controlSize(.small)
                     }
 
-                    VUMeterView(levels: controller.audioLevels, palette: palette)
+                    TopDeckVUMeterView(controller: controller, palette: palette)
                 }
             }
             .padding(14)
@@ -215,7 +208,7 @@ struct ControlWindowView: View {
         .foregroundStyle(palette.primaryText)
         .tint(palette.accent)
         .preferredColorScheme(controller.appearanceMode.preferredColorScheme)
-        .frame(minWidth: 820, minHeight: 540)
+        .frame(minWidth: 880, minHeight: 540)
     }
 
     private func themeSelectorBox(palette: AcidScopePalette) -> some View {
@@ -312,8 +305,9 @@ struct ControlWindowView: View {
     private var subtitleText: String {
         let author = controller.currentPreset?.author ?? "Unknown"
         let src = controller.activeAudioSource.displayName
+        let playlist = controller.activePlaylist.map { " · Playlist: \($0.name)" } ?? ""
         let lock = controller.playback.isPresetLocked ? " · LOCKED" : ""
-        return "\(author) · Audio: \(src)\(lock)"
+        return "\(author) · Audio: \(src)\(playlist)\(lock)"
     }
 
     private func transportButton(
@@ -335,5 +329,30 @@ struct ControlWindowView: View {
         }
         .buttonStyle(.plain)
         .help(help)
+    }
+}
+
+private struct TopDeckMetricsView: View {
+    let controller: AcidScopeAppController
+    let palette: AcidScopePalette
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 2) {
+            Text(String(format: "%.0f FPS", controller.metrics.renderFps))
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .foregroundStyle(palette.accent)
+            Text("\(controller.renderWidth)×\(controller.renderHeight) · \(String(format: "%.1f ms", controller.metrics.gpuFrameMs))")
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(palette.secondaryText)
+        }
+    }
+}
+
+private struct TopDeckVUMeterView: View {
+    let controller: AcidScopeAppController
+    let palette: AcidScopePalette
+
+    var body: some View {
+        VUMeterView(levels: controller.audioLevels, palette: palette)
     }
 }

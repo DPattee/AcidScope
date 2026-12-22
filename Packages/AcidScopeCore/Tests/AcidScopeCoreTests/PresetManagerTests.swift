@@ -55,6 +55,7 @@ struct PresetManagerTests {
 
         _ = manager.setFavorite(id: targetId, isFavorite: true)
         #expect(manager.list(favoritesOnly: true).contains { $0.id == targetId })
+        #expect(manager.list(tag: "Favorite").contains { $0.id == targetId })
 
         let first = manager.next()
         #expect(first != nil)
@@ -82,6 +83,7 @@ struct PresetManagerTests {
         _ = reloaded.rescan()
         let persisted = reloaded.list().first { $0.id == targetId }
         #expect(persisted?.isFavorite == true)
+        #expect(persisted?.tags.contains(PresetManager.favoriteTag) == true)
         #expect(persisted?.isQuarantined == true)
         #expect(persisted?.quarantineReason == "shader error")
     }

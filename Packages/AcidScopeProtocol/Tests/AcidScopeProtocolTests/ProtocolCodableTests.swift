@@ -67,6 +67,8 @@ struct ProtocolCodableTests {
             currentPreset: preset,
             historyIndex: 2,
             presetCount: 15,
+            activePlaylistId: "pl-1",
+            activePlaylistName: "Late Night",
             audio: AudioState(
                 activeSource: ActiveAudioSource(
                     type: .ndi,
@@ -107,9 +109,16 @@ struct ProtocolCodableTests {
     @Test func presetAudioVideoAuthDTOsRoundTrip() throws {
         let now = Date(timeIntervalSince1970: 1_734_738_000)
         #expect(try roundTrip(PresetSelectRequest(presetId: "p1", transition: .hard)) == PresetSelectRequest(presetId: "p1", transition: .hard))
-        #expect(try roundTrip(PresetRandomRequest(favoritesOnly: true, transition: .soft)) == PresetRandomRequest(favoritesOnly: true, transition: .soft))
-        #expect(try roundTrip(PresetPatchRequest(isFavorite: true, isQuarantined: false)) == PresetPatchRequest(isFavorite: true, isQuarantined: false))
+        #expect(try roundTrip(PresetRandomRequest(favoritesOnly: true, playlistId: "pl-1", tag: "retro", transition: .soft)) == PresetRandomRequest(favoritesOnly: true, playlistId: "pl-1", tag: "retro", transition: .soft))
+        #expect(try roundTrip(PresetPatchRequest(isFavorite: true, isQuarantined: false, tags: ["retro", "tunnel"])) == PresetPatchRequest(isFavorite: true, isQuarantined: false, tags: ["retro", "tunnel"]))
         #expect(try roundTrip(PresetRescanResponse(totalCount: 15, addedCount: 2)) == PresetRescanResponse(totalCount: 15, addedCount: 2))
+        let playlist = PresetPlaylist(id: "pl-1", name: "Warmup", presetIds: ["p1", "p2"], createdAt: now, updatedAt: now)
+        #expect(try roundTrip(playlist) == playlist)
+        #expect(try roundTrip(PlaylistCreateRequest(name: "Warmup", presetIds: ["p1"])) == PlaylistCreateRequest(name: "Warmup", presetIds: ["p1"]))
+        #expect(try roundTrip(PlaylistPatchRequest(name: "Main Set", presetIds: ["p2", "p1"])) == PlaylistPatchRequest(name: "Main Set", presetIds: ["p2", "p1"]))
+        #expect(try roundTrip(ActivePlaylistSelectRequest(playlistId: "pl-1")) == ActivePlaylistSelectRequest(playlistId: "pl-1"))
+        #expect(try roundTrip(ActivePlaylistSelectRequest(playlistId: nil)) == ActivePlaylistSelectRequest(playlistId: nil))
+        #expect(try roundTrip(TagSummary(tag: "retro", count: 4)) == TagSummary(tag: "retro", count: 4))
         #expect(try roundTrip(PlaybackPatchRequest(isPresetLocked: true, hardCutSensitivity: 2.8, hardCutDurationSec: 15.0, meshWidth: 48)) == PlaybackPatchRequest(isPresetLocked: true, hardCutSensitivity: 2.8, hardCutDurationSec: 15.0, meshWidth: 48))
         #expect(try roundTrip(AudioSourceSelectRequest(type: .appTap, identifier: "com.apple.Music", channelOffset: 0)) == AudioSourceSelectRequest(type: .appTap, identifier: "com.apple.Music", channelOffset: 0))
         #expect(try roundTrip(AudioSettingsPatchRequest(gainDb: -3.5, agcEnabled: false, isMuted: true)) == AudioSettingsPatchRequest(gainDb: -3.5, agcEnabled: false, isMuted: true))
@@ -135,9 +144,17 @@ struct ProtocolCodableTests {
         let metrics = RenderMetrics(renderFps: 60, gpuFrameMs: 3.1, ndiReceiverCount: 1, droppedFrames: 0)
         let snapshot = AppStateSnapshot(serverId: "s", serverName: "Mac", updatedAt: Date(timeIntervalSince1970: 1_734_738_000), audio: audio)
 
+        let playlist = PresetPlaylist(
+            id: "pl-1",
+            name: "Late Night",
+            presetIds: [preset.id],
+            createdAt: Date(timeIntervalSince1970: 1_734_738_000),
+            updatedAt: Date(timeIntervalSince1970: 1_734_738_000)
+        )
         let events: [WebSocketEvent] = [
             .stateSnapshot(snapshot),
             .presetChanged(PresetChangedPayload(currentPreset: preset, historyIndex: 1, transition: .soft)),
+            .playlistsUpdated([playlist]),
             .playbackUpdated(PlaybackState()),
             .audioUpdated(audio),
             .audioSourcesChanged(sources),
@@ -154,6 +171,9 @@ struct ProtocolCodableTests {
         // Verify exact discriminator strings per Section 5.5.5
         let levelJSON = String(decoding: try encoder.encode(WebSocketEvent.audioLevels(levels)), as: UTF8.self)
         #expect(levelJSON.contains("\"type\":\"audio.levels\""))
+
+        let playlistsJSON = String(decoding: try encoder.encode(WebSocketEvent.playlistsUpdated([playlist])), as: UTF8.self)
+        #expect(playlistsJSON.contains("\"type\":\"playlists.updated\""))
 
         let cmd1 = WebSocketCommand.subscribe(channels: [.state, .audioLevels, .metrics])
         let cmd2 = WebSocketCommand.ping(ts: 1_734_738_000)
@@ -182,5 +202,162 @@ struct ProtocolCodableTests {
         #expect(decoded.hardCutSensitivity == 2.0)
         #expect(decoded.hardCutDurationSec == 20.0)
         #expect(decoded.presetDurationSec == 35.0)
+    }
+
+    @Test func legacyAppStateSnapshotDecodesWithoutActivePlaylistFields() throws {
+        let legacyJSON = """
+        {
+          "serverId": "srv-1",
+          "serverName": "Mac",
+          "updatedAt": "2024-12-21T00:00:00Z",
+          "playback": {
+            "isPaused": false,
+            "isPresetLocked": false,
+            "isShuffled": false,
+            "presetDurationSec": 30.0,
+            "softCutDurationSec": 3.0,
+            "beatSensitivity": 1.0,
+            "hardCutEnabled": false,
+            "meshWidth": 48,
+            "meshHeight": 36
+          },
+          "historyIndex": 0,
+          "presetCount": 10,
+          "audio": {
+            "activeSource": {
+              "type": "systemTap",
+              "displayName": "System Audio",
+              "channelOffset": 0
+            },
+            "settings": {
+              "gainDb": 0.0,
+              "agcEnabled": true,
+              "isMuted": false
+            },
+            "systemTapAvailable": true,
+            "permissionStatus": "granted",
+            "isSilent": false
+          },
+          "video": {
+            "local": {
+              "enabled": true,
+              "mode": "windowed",
+              "hudMode": "auto",
+              "fps": 60
+            },
+            "ndi": {
+              "enabled": false,
+              "streamName": "AcidScope",
+              "width": 1920,
+              "height": 1080,
+              "fps": 60,
+              "pixelFormat": "uyvy",
+              "includeAudio": false,
+              "hudBurnIn": false,
+              "pauseWhenNoReceivers": true,
+              "receiverCount": 0
+            }
+          },
+          "metrics": {
+            "renderFps": 60,
+            "gpuFrameMs": 3.0,
+            "ndiReceiverCount": 0,
+            "droppedFrames": 0
+          }
+        }
+        """
+        let decoded = try decoder.decode(AppStateSnapshot.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.activePlaylistId == nil)
+        #expect(decoded.activePlaylistSlug == nil)
+        #expect(decoded.activePlaylistName == nil)
+        #expect(decoded.presetCount == 10)
+    }
+
+    @Test func slugifiesDisplayNamesForRESTAndCLI() throws {
+        // Spaces
+        #expect(AcidScopeSlug.make(from: "Cyber Grid Horizon") == "cyber-grid-horizon")
+        #expect(AcidScopeSlug.make(from: "  Too   Many    Spaces  ") == "too-many-spaces")
+
+        // Emojis & emoji-only fallback
+        #expect(AcidScopeSlug.make(from: "Club Set 🔥") == "club-set")
+        #expect(AcidScopeSlug.make(from: "🔥Club🚀Set🎶") == "club-set")
+        #expect(AcidScopeSlug.make(from: "🔥🔥🔥", fallback: "playlist-12345678") == "playlist-12345678")
+        #expect(AcidScopeSlug.make(from: "🔥🔥🔥", fallback: "!!!") == "item")
+        #expect(AcidScopeSlug.normalize("🔥🔥🔥") == nil)
+
+        // Punctuation, apostrophes, URL-reserved & CLI-unsafe chars
+        #expect(AcidScopeSlug.make(from: "Acid/Scope: v2.1 (Remix) & More?!") == "acid-scope-v2-1-remix-more")
+        #expect(AcidScopeSlug.make(from: "Don't Stop — 80's Mix") == "dont-stop-80s-mix")
+        #expect(AcidScopeSlug.make(from: "---Trim Me---") == "trim-me")
+
+        // Diacritics, transliterations & fullwidth characters
+        #expect(AcidScopeSlug.make(from: "Café & Crème Brûlée") == "cafe-creme-brulee")
+        #expect(AcidScopeSlug.make(from: "Über Straße") == "uber-strasse")
+        #expect(AcidScopeSlug.make(from: "Ｆｕｌｌｗｉｄｔｈ　１２３") == "fullwidth-123")
+
+        // Validation & uniqueness
+        #expect(AcidScopeSlug.isValid("club-set-2") == true)
+        #expect(AcidScopeSlug.isValid("") == false)
+        #expect(AcidScopeSlug.isValid("-leading") == false)
+        #expect(AcidScopeSlug.isValid("trailing-") == false)
+        #expect(AcidScopeSlug.isValid("double--hyphen") == false)
+        #expect(AcidScopeSlug.isValid("Has Spaces") == false)
+        #expect(AcidScopeSlug.isValid("Upper") == false)
+        #expect(AcidScopeSlug.isValid("emoji-🔥") == false)
+
+        #expect(AcidScopeSlug.unique(base: "Club Set 🔥", existing: []) == "club-set")
+        #expect(AcidScopeSlug.unique(base: "Club Set 🔥", existing: ["club-set"]) == "club-set-2")
+        #expect(AcidScopeSlug.unique(base: "Club Set 🔥", existing: ["club-set", "club-set-2"]) == "club-set-3")
+
+        // Codable round-trip with explicit slugs
+        let now = Date(timeIntervalSince1970: 1_734_738_000)
+        let explicitPreset = PresetInfo(
+            id: "abc12345",
+            slug: "tunnel-2",
+            title: "Tunnel",
+            folder: "Starter",
+            fileName: "Tunnel.milk"
+        )
+        #expect(try roundTrip(explicitPreset) == explicitPreset)
+        #expect(try roundTrip(explicitPreset).slug == "tunnel-2")
+
+        let explicitPlaylist = PresetPlaylist(
+            id: "pl-12345678",
+            slug: "club-set-2",
+            name: "Club Set 🔥",
+            presetIds: ["abc12345"],
+            createdAt: now,
+            updatedAt: now
+        )
+        #expect(try roundTrip(explicitPlaylist) == explicitPlaylist)
+        #expect(try roundTrip(explicitPlaylist).slug == "club-set-2")
+
+        // Legacy JSON without slug derives valid slugs automatically
+        let legacyPresetJSON = """
+        {
+          "id": "deadbeef1234",
+          "title": "Don't Stop 🚀!",
+          "folder": "Starter",
+          "fileName": "Don't Stop.milk",
+          "isFavorite": false,
+          "isQuarantined": false,
+          "playCount": 3
+        }
+        """
+        let decodedPreset = try decoder.decode(PresetInfo.self, from: Data(legacyPresetJSON.utf8))
+        #expect(decodedPreset.slug == "dont-stop")
+        #expect(decodedPreset.tags.isEmpty)
+
+        let legacyPlaylistJSON = """
+        {
+          "id": "12345678-abcd",
+          "name": "🔥🔥🔥",
+          "presetIds": ["deadbeef1234"],
+          "createdAt": "2024-12-21T00:00:00Z",
+          "updatedAt": "2024-12-21T00:00:00Z"
+        }
+        """
+        let decodedPlaylist = try decoder.decode(PresetPlaylist.self, from: Data(legacyPlaylistJSON.utf8))
+        #expect(decodedPlaylist.slug == "playlist-12345678")
     }
 }

@@ -30,6 +30,10 @@ struct RetroHUDOverlayView: View {
                                 .foregroundStyle(palette.secondaryText)
                             Text(controller.activeAudioSource.displayName)
                                 .foregroundStyle(palette.hudText.opacity(0.88))
+                            if let playlist = controller.activePlaylist {
+                                Text("[\(playlist.name)]")
+                                    .foregroundStyle(palette.tertiaryAccent)
+                            }
                             if controller.playback.isPresetLocked {
                                 Text("[LOCK]")
                                     .foregroundStyle(palette.warning)

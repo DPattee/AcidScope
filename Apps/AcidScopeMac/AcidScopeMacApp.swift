@@ -87,6 +87,9 @@ private struct MenuBarMenuView: View {
 
     var body: some View {
         Text(controller.currentPreset?.title ?? "No Preset")
+        if let playlist = controller.activePlaylist {
+            Text("Playlist: \(playlist.name)")
+        }
         Text("Audio: \(controller.activeAudioSource.displayName)")
         Divider()
         Button("Previous Preset") { controller.previousPreset() }
@@ -94,6 +97,27 @@ private struct MenuBarMenuView: View {
         Button("Random Preset") { controller.randomPreset() }
         Button(controller.playback.isPresetLocked ? "Unlock Preset" : "Lock Preset") {
             controller.toggleLock()
+        }
+        if !controller.playlists.isEmpty {
+            Menu("Playlist") {
+                Toggle(
+                    "All Presets",
+                    isOn: Binding(
+                        get: { controller.activePlaylistId == nil },
+                        set: { _ in controller.activatePlaylist(id: nil, loadIfNeeded: false) }
+                    )
+                )
+                Divider()
+                ForEach(controller.playlists) { playlist in
+                    Toggle(
+                        playlist.name,
+                        isOn: Binding(
+                            get: { controller.activePlaylistId == playlist.id },
+                            set: { _ in controller.activatePlaylist(id: playlist.id) }
+                        )
+                    )
+                }
+            }
         }
         Divider()
         Menu("Audio Source") {

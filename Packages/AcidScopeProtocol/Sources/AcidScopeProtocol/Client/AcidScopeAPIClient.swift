@@ -64,6 +64,8 @@ public struct AcidScopeAPIClient: Sendable {
         query: String? = nil,
         folder: String? = nil,
         favoritesOnly: Bool? = nil,
+        tag: String? = nil,
+        playlistId: String? = nil,
         limit: Int? = nil,
         offset: Int? = nil
     ) async throws -> PresetListResponse {
@@ -76,6 +78,12 @@ public struct AcidScopeAPIClient: Sendable {
         }
         if let favoritesOnly {
             items.append(URLQueryItem(name: "favoritesOnly", value: favoritesOnly ? "true" : "false"))
+        }
+        if let tag, !tag.isEmpty {
+            items.append(URLQueryItem(name: "tag", value: tag))
+        }
+        if let playlistId, !playlistId.isEmpty {
+            items.append(URLQueryItem(name: "playlistId", value: playlistId))
         }
         if let limit {
             items.append(URLQueryItem(name: "limit", value: String(limit)))
@@ -108,6 +116,32 @@ public struct AcidScopeAPIClient: Sendable {
 
     public func rescanPresets() async throws -> PresetRescanResponse {
         try await send(method: "POST", path: "/api/v1/presets/rescan")
+    }
+
+    // MARK: - Playlists & Tags
+
+    public func listPlaylists() async throws -> [PresetPlaylist] {
+        try await send(method: "GET", path: "/api/v1/playlists")
+    }
+
+    public func createPlaylist(_ request: PlaylistCreateRequest) async throws -> PresetPlaylist {
+        try await send(method: "POST", path: "/api/v1/playlists", body: request)
+    }
+
+    public func patchPlaylist(id: String, request: PlaylistPatchRequest) async throws -> PresetPlaylist {
+        try await send(method: "PATCH", path: "/api/v1/playlists/\(encodePathSegment(id))", body: request)
+    }
+
+    public func deletePlaylist(id: String) async throws {
+        try await sendNoContent(method: "DELETE", path: "/api/v1/playlists/\(encodePathSegment(id))")
+    }
+
+    public func setActivePlaylist(_ request: ActivePlaylistSelectRequest) async throws -> AppStateSnapshot {
+        try await send(method: "PUT", path: "/api/v1/playlists/active", body: request)
+    }
+
+    public func listTags() async throws -> [TagSummary] {
+        try await send(method: "GET", path: "/api/v1/tags")
     }
 
     // MARK: - Playback

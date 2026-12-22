@@ -22,6 +22,7 @@ public struct PresetChangedPayload: Codable, Equatable, Sendable {
 public enum WebSocketEvent: Equatable, Sendable {
     case stateSnapshot(AppStateSnapshot)
     case presetChanged(PresetChangedPayload)
+    case playlistsUpdated([PresetPlaylist])
     case playbackUpdated(PlaybackState)
     case audioUpdated(AudioState)
     case audioSourcesChanged(AudioSourcesResponse)
@@ -41,6 +42,7 @@ extension WebSocketEvent: Codable {
     private enum EventType: String, Codable {
         case stateSnapshot = "state.snapshot"
         case presetChanged = "preset.changed"
+        case playlistsUpdated = "playlists.updated"
         case playbackUpdated = "playback.updated"
         case audioUpdated = "audio.updated"
         case audioSourcesChanged = "audio.sources_changed"
@@ -58,6 +60,8 @@ extension WebSocketEvent: Codable {
             self = .stateSnapshot(try container.decode(AppStateSnapshot.self, forKey: .payload))
         case .presetChanged:
             self = .presetChanged(try container.decode(PresetChangedPayload.self, forKey: .payload))
+        case .playlistsUpdated:
+            self = .playlistsUpdated(try container.decode([PresetPlaylist].self, forKey: .payload))
         case .playbackUpdated:
             self = .playbackUpdated(try container.decode(PlaybackState.self, forKey: .payload))
         case .audioUpdated:
@@ -83,6 +87,9 @@ extension WebSocketEvent: Codable {
             try container.encode(value, forKey: .payload)
         case .presetChanged(let value):
             try container.encode(EventType.presetChanged, forKey: .type)
+            try container.encode(value, forKey: .payload)
+        case .playlistsUpdated(let value):
+            try container.encode(EventType.playlistsUpdated, forKey: .type)
             try container.encode(value, forKey: .payload)
         case .playbackUpdated(let value):
             try container.encode(EventType.playbackUpdated, forKey: .type)

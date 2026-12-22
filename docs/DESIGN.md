@@ -388,11 +388,18 @@ AcidScope decouples **rendering** from **window visibility**:
 - **Bundled Starter Pack:** Ships with 15 curated, self-contained, MIT-licensed `.milk` starter presets (classic geometric, tunnel, plasma, oscilloscope, and shader-rich presets) inside `ThirdParty/Presets/`, copied to `Resources/Presets/` (matching Phase 0's `10–20` target; expandable in later releases).
 - **User Directories:** Add any number of local folders containing `.milk` files (recursive scan + live filesystem watcher).
 - **Preset Identification & Metadata:**
-  - Stable ID: SHA-256 prefix (16 hex chars) of canonical relative path + file size so favorites and playlists remain stable across restarts.
-  - Parses standard MilkDrop filename convention (`Author - Preset Name.milk`) into `author`, `title`, `folder`, `tags`.
+  - Stable ID: SHA-256 prefix (16 hex chars) of canonical relative path + file size so favorites, tags, and playlists remain stable across restarts.
+  - REST/CLI Slug (`AcidScopeSlug`): Every `PresetInfo` and `PresetPlaylist` also carries a deterministic, unique lowercase ASCII `slug` (`^[a-z0-9]+(?:-[a-z0-9]+)*$`) derived from its display name (transliterating diacritics, dropping apostrophes, and collapsing spaces, emojis, and punctuation into `-` with numeric disambiguation `-2`, `-3`, … on collisions and fallback IDs for symbol-only names). `PresetManager` resolves presets and playlists by either canonical ID or slug.
+  - Parses standard MilkDrop filename convention (`Author - Preset Name.milk`) into `author`, `title`, `folder`, and initial `tags` extracted from bracketed `[tag]` / `[tag1, tag2]` and `#tag` tokens (only stripping tokens from `title` when non-empty text remains).
+- **Tags:**
+  - User-editable normalized tags (trimmed, leading `#` stripped, internal whitespace collapsed, lowercased, deduplicated, sorted alphabetically).
+  - Supports setting, adding, removing (explicitly persisted even when empty so removing filename-parsed tags sticks across rescans), renaming, and deleting tags across the library, plus multi-tag filtering and search matching.
+- **Custom Playlists & Active Playback Scoping:**
+  - Ordered, deduplicated collections (`PresetPlaylist`) with create, rename, duplicate, delete, add/remove, set, and reorder (`IndexSet` move) operations via `PlaylistController`.
+  - Setting an active playlist scopes `next()`, `previous()`, shuffled `next()`, and `random()` strictly to the playable (indexed, non-quarantined) presets in that playlist, preserving custom order and wrapping cleanly. Deleting the active playlist clears `activePlaylistId` back to All Presets.
 - **Quarantine / Resilience:**
   - If `libprojectM` triggers `preset_switch_failed` on a corrupt `.milk` file or incompatible shader, `PresetManager` marks it `quarantined = true` (with error reason), logs it, and immediately advances to the next valid preset without freezing playback.
-- **Persistence:** Lightweight SQLite or JSON store in `~/Library/Application Support/AcidScope/` (and synced summary in App Group for widgets) storing favorites, custom playlists, play counts, and quarantined preset records.
+- **Persistence:** Lightweight JSON store (`~/Library/Application Support/AcidScope/preset-library.json`, ISO-8601 dates via `AcidScopeJSONCodec`, with backward-compatible `decodeIfPresent` defaults) storing user folders, favorites, play counts, quarantined preset records, per-preset tags (`tagsByPresetId`), custom playlists, and `activePlaylistId` (plus synced summary in App Group for widgets).
 
 ---
 
@@ -438,13 +445,19 @@ All JSON payloads use `camelCase`, ISO-8601 timestamps, and standard HTTP status
 | `GET` | `/api/v1/auth/clients` | List paired remote clients | Returns `[ClientInfo]` |
 | `DELETE` | `/api/v1/auth/clients/{id}` | Revoke a paired client's token | `204 No Content` |
 | `GET` | `/api/v1/state` | Complete canonical state snapshot | Returns `AppStateSnapshot` (playback, preset, audio, local video, NDI video, telemetry) |
-| `GET` | `/api/v1/presets` | List/search presets | Query: `?q=`, `?folder=`, `?favoritesOnly=true`, `?limit=50`, `?offset=0` |
+| `GET` | `/api/v1/presets` | List/search presets | Query: `?q=`, `?folder=`, `?favoritesOnly=true`, `?tag=`, `?playlistId=`, `?limit=50`, `?offset=0` |
 | `POST` | `/api/v1/presets/select` | Load specific preset | `{ presetId, transition: "soft" \| "hard" }` |
 | `POST` | `/api/v1/presets/next` | Advance to next preset | `{ transition?: "soft" \| "hard" }` |
 | `POST` | `/api/v1/presets/previous` | Return to previous preset in history | `{ transition?: "soft" \| "hard" }` |
-| `POST` | `/api/v1/presets/random` | Jump to random preset | `{ favoritesOnly?: Bool, transition?: "soft" \| "hard" }` |
-| `PATCH` | `/api/v1/presets/{id}` | Update preset metadata | `{ isFavorite?: Bool, isQuarantined?: Bool }` |
+| `POST` | `/api/v1/presets/random` | Jump to random preset | `{ favoritesOnly?: Bool, playlistId?: String, tag?: String, transition?: "soft" \| "hard" }` |
+| `PATCH` | `/api/v1/presets/{id}` | Update preset metadata | `{ isFavorite?: Bool, isQuarantined?: Bool, tags?: [String] }` |
 | `POST` | `/api/v1/presets/rescan` | Trigger library folder rescan | Returns `{ totalCount, addedCount }` |
+| `GET` | `/api/v1/playlists` | List custom playlists | Returns `[PresetPlaylist]` |
+| `POST` | `/api/v1/playlists` | Create a playlist | `{ name, presetIds? }` → `PresetPlaylist` |
+| `PATCH` | `/api/v1/playlists/{id}` | Rename or replace playlist items | `{ name?, presetIds? }` → `PresetPlaylist` |
+| `DELETE` | `/api/v1/playlists/{id}` | Delete a playlist | `204 No Content` |
+| `PUT` | `/api/v1/playlists/active` | Activate/clear playback playlist | `{ playlistId: String \| null }` → `AppStateSnapshot` |
+| `GET` | `/api/v1/tags` | List tags with preset counts | Returns `[{ tag, count }]` |
 | `PATCH` | `/api/v1/playback` | Modify visualizer playback settings | `{ isPaused?, isPresetLocked?, isShuffled?, presetDurationSec?, softCutDurationSec?, beatSensitivity?, hardCutEnabled?, meshWidth?, meshHeight? }` |
 | `GET` | `/api/v1/audio/sources` | Enumerate all available audio sources | Returns `{ systemTapAvailable, permissionStatus, runningApps: [...], inputDevices: [...], ndiSources: [...] }` |
 | `PUT` | `/api/v1/audio/source` | Switch active audio source | `{ type: "systemTap" \| "appTap" \| "inputDevice" \| "ndi", identifier?: String, channelOffset?: Int }` |
@@ -460,6 +473,7 @@ All JSON payloads use `camelCase`, ISO-8601 timestamps, and standard HTTP status
 - **Server → Client Events:**
   - `state.snapshot` — full `AppStateSnapshot`
   - `preset.changed` — `{ currentPreset, historyIndex, transition }`
+  - `playlists.updated` — `[PresetPlaylist]`
   - `playback.updated` — updated `PlaybackState`
   - `audio.updated` — active audio source & settings
   - `audio.sources_changed` — updated list of running apps / devices / NDI sources
