@@ -65,21 +65,6 @@ struct RetroHUDOverlayView: View {
                 .padding(.horizontal, 18)
                 .padding(.vertical, 12)
                 .background(palette.hudBackground)
-                .overlay {
-                    if controller.hudScanlinesEnabled {
-                        Canvas { context, size in
-                            var y: CGFloat = 0
-                            while y < size.height {
-                                context.fill(
-                                    Path(CGRect(x: 0, y: y, width: size.width, height: 1)),
-                                    with: .color(Color.black.opacity(0.16))
-                                )
-                                y += 3
-                            }
-                        }
-                        .allowsHitTesting(false)
-                    }
-                }
                 .overlay(
                     RoundedRectangle(cornerRadius: 8)
                         .stroke(palette.hudBorder, lineWidth: 1)

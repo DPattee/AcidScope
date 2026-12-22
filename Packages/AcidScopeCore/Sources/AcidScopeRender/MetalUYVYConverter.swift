@@ -11,7 +11,6 @@ public struct NDIHUDBurnInState: Equatable, Sendable {
     public let author: String
     public let audioSourceName: String
     public let playlistName: String?
-    public let scanlinesEnabled: Bool
     public let isLocked: Bool
     public let isMuted: Bool
     public let isVisible: Bool
@@ -21,7 +20,6 @@ public struct NDIHUDBurnInState: Equatable, Sendable {
         author: String,
         audioSourceName: String,
         playlistName: String? = nil,
-        scanlinesEnabled: Bool = false,
         isLocked: Bool,
         isMuted: Bool,
         isVisible: Bool
@@ -30,7 +28,6 @@ public struct NDIHUDBurnInState: Equatable, Sendable {
         self.author = author
         self.audioSourceName = audioSourceName
         self.playlistName = playlistName
-        self.scanlinesEnabled = scanlinesEnabled
         self.isLocked = isLocked
         self.isMuted = isMuted
         self.isVisible = isVisible
@@ -428,17 +425,6 @@ final class NDIHUDBurnInTextureBuilder: @unchecked Sendable {
             ctx.addPath(path)
             ctx.setFillColor(red: 0.04, green: 0.06, blue: 0.08, alpha: 0.78)
             ctx.fillPath()
-
-            if state.scanlinesEnabled {
-                ctx.addPath(path)
-                ctx.clip()
-                ctx.setFillColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 0.16)
-                var y = 0
-                while y < barH {
-                    ctx.fill(CGRect(x: 0, y: y, width: barW, height: 1))
-                    y += 2
-                }
-            }
             ctx.restoreGState()
 
             ctx.saveGState()

@@ -290,7 +290,6 @@ struct MetalUYVYConverterTests {
             author: "AcidScope",
             audioSourceName: "Line In",
             playlistName: "Late Night",
-            scanlinesEnabled: true,
             isLocked: true,
             isMuted: false,
             isVisible: true

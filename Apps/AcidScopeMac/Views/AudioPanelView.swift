@@ -181,7 +181,7 @@ struct AudioPanelView: View {
                             Text("System Audio is Silent")
                                 .font(.system(size: 12, weight: .bold))
                                 .foregroundStyle(palette.primaryText)
-                            Text("macOS may be blocking System Audio for AcidScope. Allow access in Privacy & Security → Screen & System Audio Recording, then click Retry (or restart AcidScope if macOS requires relaunch).")
+                            Text("No applications are currently playing sound, or macOS may be blocking System Audio for AcidScope. If audio is playing, allow access in Privacy & Security → Screen & System Audio Recording, then click Retry (or restart AcidScope if macOS requires relaunch).")
                                 .font(.caption2)
                                 .foregroundStyle(palette.secondaryText)
                         }

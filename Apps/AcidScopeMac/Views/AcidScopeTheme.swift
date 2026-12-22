@@ -55,7 +55,6 @@ struct AcidScopePalette {
     let hudBorder: Color
     let hudText: Color
     let swatchColors: [Color]
-    let tagline: String
 }
 
 enum AcidScopeTheme {
@@ -110,8 +109,7 @@ enum AcidScopeTheme {
         hudBackground: Color(hex: 0x0F0E1A, alpha: 0.86),
         hudBorder: Color(hex: 0x18DCE2, alpha: 0.55),
         hudText: Color(hex: 0xF2F6FA),
-        swatchColors: [Color(hex: 0x18DCE2), Color(hex: 0xA970FF), Color(hex: 0xF472B6), Color(hex: 0x171628)],
-        tagline: "Midnight Jazz"
+        swatchColors: [Color(hex: 0x18DCE2), Color(hex: 0xA970FF), Color(hex: 0xF472B6), Color(hex: 0x171628)]
     )
 
     private static let jazzLight = AcidScopePalette(
@@ -140,8 +138,7 @@ enum AcidScopeTheme {
         hudBackground: Color(hex: 0xF7F8FA, alpha: 0.92),
         hudBorder: Color(hex: 0x009CA6, alpha: 0.55),
         hudText: Color(hex: 0x231942),
-        swatchColors: [Color(hex: 0x009CA6), Color(hex: 0x6D28D9), Color(hex: 0xC026D3), Color(hex: 0xECF2F5)],
-        tagline: "Classic Cup 1992"
+        swatchColors: [Color(hex: 0x009CA6), Color(hex: 0x6D28D9), Color(hex: 0xC026D3), Color(hex: 0xECF2F5)]
     )
 
     // MARK: - Outrun ("80s Synthwave Sunset")
@@ -172,8 +169,7 @@ enum AcidScopeTheme {
         hudBackground: Color(hex: 0x0B0516, alpha: 0.86),
         hudBorder: Color(hex: 0xFF2A85, alpha: 0.60),
         hudText: Color(hex: 0xFFF0F8),
-        swatchColors: [Color(hex: 0xFF2A85), Color(hex: 0xFF9E00), Color(hex: 0x00F0FF), Color(hex: 0x150A28)],
-        tagline: "Midnight Highway"
+        swatchColors: [Color(hex: 0xFF2A85), Color(hex: 0xFF9E00), Color(hex: 0x00F0FF), Color(hex: 0x150A28)]
     )
 
     private static let outrunLight = AcidScopePalette(
@@ -202,8 +198,7 @@ enum AcidScopeTheme {
         hudBackground: Color(hex: 0xFFF3F0, alpha: 0.92),
         hudBorder: Color(hex: 0xD91668, alpha: 0.55),
         hudText: Color(hex: 0x240B36),
-        swatchColors: [Color(hex: 0xD91668), Color(hex: 0xD96B00), Color(hex: 0x008FA3), Color(hex: 0xFCE4E8)],
-        tagline: "Sunset Boulevard"
+        swatchColors: [Color(hex: 0xD91668), Color(hex: 0xD96B00), Color(hex: 0x008FA3), Color(hex: 0xFCE4E8)]
     )
 
     // MARK: - Native macOS
@@ -235,8 +230,7 @@ enum AcidScopeTheme {
             hudBackground: isDark ? Color.black.opacity(0.76) : Color.white.opacity(0.88),
             hudBorder: Color.secondary.opacity(0.35),
             hudText: isDark ? .white : .black,
-            swatchColors: [.accentColor, .green, .orange, Color(nsColor: .controlBackgroundColor)],
-            tagline: "Adaptive System"
+            swatchColors: [.accentColor, .green, .orange, Color(nsColor: .controlBackgroundColor)]
         )
     }
 }

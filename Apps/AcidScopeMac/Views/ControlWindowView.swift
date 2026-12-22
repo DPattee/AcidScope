@@ -286,11 +286,6 @@ struct ControlWindowView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .controlSize(.small)
-
-            Text(palette.tagline)
-                .font(.system(size: 9, design: .monospaced))
-                .foregroundStyle(palette.secondaryText)
-                .lineLimit(1)
         }
         .padding(8)
         .background(palette.cardSurface.opacity(palette.usesNativeChrome ? 0.65 : 1.0))

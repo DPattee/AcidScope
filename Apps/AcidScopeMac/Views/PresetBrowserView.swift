@@ -30,6 +30,7 @@ struct PresetBrowserView: View {
 
     private nonisolated static let playlistCoordinateSpace = "presetPlaylistStack"
     private nonisolated static let sidebarPlaylistsCoordinateSpace = "sidebarPlaylistsStack"
+    private nonisolated static let addFolderPickerTag = "\u{0}add_folder"
 
     @Bindable var controller: AcidScopeAppController
     @Environment(\.colorScheme) private var systemColorScheme
@@ -176,7 +177,6 @@ struct PresetBrowserView: View {
                 TextPromptSheet(
                     controller: controller,
                     title: "Rename Tag",
-                    subtitle: "Updates #\(oldTag) across all matching presets.",
                     placeholder: "New tag name",
                     confirmLabel: "Rename",
                     initialValue: oldTag
@@ -600,20 +600,27 @@ struct PresetBrowserView: View {
             TextField("Search presets, authors, or tags...", text: $searchText)
                 .textFieldStyle(.roundedBorder)
 
-            Picker("Folder", selection: $selectedFolder) {
+            Picker("Folder", selection: Binding(
+                get: { selectedFolder },
+                set: { newValue in
+                    if newValue == Self.addFolderPickerTag {
+                        Task { @MainActor in
+                            controller.addPresetFolder()
+                        }
+                    } else {
+                        selectedFolder = newValue
+                    }
+                }
+            )) {
                 Text("All Folders").tag("")
                 ForEach(controller.folders, id: \.self) { folder in
                     Text(folder).tag(folder)
                 }
+                Divider()
+                Label("Add Folder…", systemImage: "folder.badge.plus")
+                    .tag(Self.addFolderPickerTag)
             }
-            .frame(width: 140)
-
-            Button {
-                controller.addPresetFolder()
-            } label: {
-                Label("Add Folder", systemImage: "folder.badge.plus")
-            }
-            .controlSize(.small)
+            .frame(width: 150)
 
             Button {
                 controller.rescanPresets()

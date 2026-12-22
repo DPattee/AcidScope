@@ -69,7 +69,6 @@ public struct PersistedAppSettings: Codable, Equatable, Sendable {
     public var localDisplayId: String?
     public var hudMode: HUDMode
     public var hudDurationSec: Double
-    public var hudScanlinesEnabled: Bool
     public var targetFPS: Int
     public var ndiDiscoveryGroups: String?
     public var ndiDiscoveryExtraIPs: String?
@@ -89,7 +88,6 @@ public struct PersistedAppSettings: Codable, Equatable, Sendable {
         localDisplayId: String? = nil,
         hudMode: HUDMode = .auto,
         hudDurationSec: Double = 4.0,
-        hudScanlinesEnabled: Bool = true,
         targetFPS: Int = 60,
         ndiDiscoveryGroups: String? = nil,
         ndiDiscoveryExtraIPs: String? = nil,
@@ -108,7 +106,6 @@ public struct PersistedAppSettings: Codable, Equatable, Sendable {
         self.localDisplayId = localDisplayId
         self.hudMode = hudMode
         self.hudDurationSec = hudDurationSec
-        self.hudScanlinesEnabled = hudScanlinesEnabled
         self.targetFPS = targetFPS
         self.ndiDiscoveryGroups = ndiDiscoveryGroups
         self.ndiDiscoveryExtraIPs = ndiDiscoveryExtraIPs
@@ -129,7 +126,6 @@ public struct PersistedAppSettings: Codable, Equatable, Sendable {
         case localDisplayId
         case hudMode
         case hudDurationSec
-        case hudScanlinesEnabled
         case targetFPS
         case ndiDiscoveryGroups
         case ndiDiscoveryExtraIPs
@@ -151,7 +147,6 @@ public struct PersistedAppSettings: Codable, Equatable, Sendable {
         self.localDisplayId = try container.decodeIfPresent(String.self, forKey: .localDisplayId)
         self.hudMode = try container.decode(HUDMode.self, forKey: .hudMode)
         self.hudDurationSec = try container.decodeIfPresent(Double.self, forKey: .hudDurationSec) ?? 4.0
-        self.hudScanlinesEnabled = try container.decodeIfPresent(Bool.self, forKey: .hudScanlinesEnabled) ?? true
         self.targetFPS = try container.decode(Int.self, forKey: .targetFPS)
         self.ndiDiscoveryGroups = try container.decodeIfPresent(String.self, forKey: .ndiDiscoveryGroups)
         self.ndiDiscoveryExtraIPs = try container.decodeIfPresent(String.self, forKey: .ndiDiscoveryExtraIPs)
@@ -255,7 +250,6 @@ public final class AcidScopeAppController {
     }
     public var hudVisible: Bool = false
     public var hudDurationSec: Double = 4.0
-    public var hudScanlinesEnabled: Bool = true
     public var lastError: String?
     public var presetToastID: Int = 0
 
@@ -339,7 +333,6 @@ public final class AcidScopeAppController {
                 fps: clampedFPS
             )
             self.hudDurationSec = min(max(saved.hudDurationSec, 1.0), 15.0)
-            self.hudScanlinesEnabled = saved.hudScanlinesEnabled
             self.ndiDiscoveryGroups = Self.normalizedOptionalString(saved.ndiDiscoveryGroups)
             self.ndiDiscoveryExtraIPs = Self.normalizedOptionalString(saved.ndiDiscoveryExtraIPs)
             self.ndiVideo = NDIVideoState(
@@ -1132,7 +1125,6 @@ public final class AcidScopeAppController {
             author: currentPreset?.author ?? "Unknown",
             audioSourceName: activeAudioSource.displayName,
             playlistName: activePlaylist?.name,
-            scanlinesEnabled: hudScanlinesEnabled,
             isLocked: playback.isPresetLocked,
             isMuted: audioSettings.isMuted,
             isVisible: ndiVideo.hudBurnIn && (hudVisible || ndiHUDToastVisible)
@@ -1289,12 +1281,6 @@ public final class AcidScopeAppController {
         }
     }
 
-    public func setHUDScanlinesEnabled(_ enabled: Bool) {
-        hudScanlinesEnabled = enabled
-        persistAppSettings()
-        syncNDIHUDBurnIn()
-    }
-
     public func setTargetFPS(_ fps: Int) {
         localVideo = LocalVideoState(
             enabled: localVideo.enabled,
@@ -1354,7 +1340,6 @@ public final class AcidScopeAppController {
             localDisplayId: localVideo.displayId,
             hudMode: localVideo.hudMode,
             hudDurationSec: hudDurationSec,
-            hudScanlinesEnabled: hudScanlinesEnabled,
             targetFPS: localVideo.fps,
             ndiDiscoveryGroups: ndiDiscoveryGroups,
             ndiDiscoveryExtraIPs: ndiDiscoveryExtraIPs,

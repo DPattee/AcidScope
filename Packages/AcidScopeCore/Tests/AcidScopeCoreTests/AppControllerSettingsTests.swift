@@ -38,7 +38,6 @@ struct AppControllerSettingsTests {
         controller1.aspectScalingMode = .aspectFit
         controller1.setHUDMode(.always)
         controller1.setHUDDuration(7.5)
-        controller1.setHUDScanlinesEnabled(false)
         controller1.setTargetFPS(120)
         controller1.updateNDIVideo { _ in
             NDIVideoState(
@@ -79,7 +78,6 @@ struct AppControllerSettingsTests {
         #expect(controller2.aspectScalingMode == .aspectFit)
         #expect(controller2.localVideo.hudMode == .always)
         #expect(controller2.hudDurationSec == 7.5)
-        #expect(controller2.hudScanlinesEnabled == false)
         #expect(controller2.localVideo.fps == 120)
         #expect(controller2.ndiVideo.enabled == true)
         #expect(controller2.ndiVideo.streamName == "Studio Visualizer")
@@ -124,7 +122,6 @@ struct AppControllerSettingsTests {
         """
         let decoded = try JSONDecoder().decode(PersistedAppSettings.self, from: Data(legacyJSON.utf8))
         #expect(decoded.hudDurationSec == 4.0)
-        #expect(decoded.hudScanlinesEnabled == true)
         #expect(decoded.ndiDiscoveryGroups == nil)
         #expect(decoded.ndiDiscoveryExtraIPs == nil)
         #expect(decoded.ndiVideo == NDIVideoState())
