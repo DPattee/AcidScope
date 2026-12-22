@@ -338,9 +338,22 @@ private struct TopDeckMetricsView: View {
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 2) {
-            Text(String(format: "%.0f FPS", controller.metrics.renderFps))
-                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                .foregroundStyle(palette.accent)
+            HStack(spacing: 6) {
+                if controller.ndiVideo.enabled {
+                    let isStandby = controller.ndiVideo.pauseWhenNoReceivers && controller.ndiVideo.receiverCount == 0
+                    let badgeColor = isStandby ? palette.warning : palette.accent
+                    Text(isStandby ? "NDI STANDBY" : "NDI · \(controller.ndiVideo.receiverCount) RX")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(badgeColor.opacity(0.18))
+                        .foregroundStyle(badgeColor)
+                        .clipShape(RoundedRectangle(cornerRadius: 3))
+                }
+                Text(String(format: "%.0f FPS", controller.metrics.renderFps))
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(palette.accent)
+            }
             Text("\(controller.renderWidth)×\(controller.renderHeight) · \(String(format: "%.1f ms", controller.metrics.gpuFrameMs))")
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(palette.secondaryText)

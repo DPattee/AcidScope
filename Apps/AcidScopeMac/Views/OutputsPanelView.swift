@@ -6,6 +6,64 @@ import SwiftUI
 struct OutputsPanelView: View {
     @Bindable var controller: AcidScopeAppController
     @Environment(\.colorScheme) private var systemColorScheme
+    @State private var streamNameDraft: String = ""
+    @State private var groupsDraft: String = ""
+
+    private var ndiStatusBadge: (label: String, color: Color) {
+        let palette = AcidScopeTheme.palette(
+            for: controller.themeMode,
+            appearance: controller.appearanceMode,
+            system: systemColorScheme
+        )
+        if !controller.ndiVideo.enabled {
+            return ("OFF", palette.secondaryText)
+        }
+        if controller.ndiVideo.pauseWhenNoReceivers && controller.ndiVideo.receiverCount == 0 {
+            return ("STANDBY", palette.warning)
+        }
+        return ("STREAMING", palette.accent)
+    }
+
+    private func applyNDIIdentityDrafts() {
+        let name = streamNameDraft
+        let groups = groupsDraft
+        controller.updateNDIVideo { current in
+            NDIVideoState(
+                enabled: current.enabled,
+                streamName: name,
+                groups: groups.isEmpty ? nil : groups,
+                width: current.width,
+                height: current.height,
+                fps: current.fps,
+                pixelFormat: current.pixelFormat,
+                includeAudio: current.includeAudio,
+                hudBurnIn: current.hudBurnIn,
+                pauseWhenNoReceivers: current.pauseWhenNoReceivers,
+                receiverCount: current.receiverCount
+            )
+        }
+        streamNameDraft = controller.ndiVideo.streamName
+        groupsDraft = controller.ndiVideo.groups ?? ""
+    }
+
+    private var ndiResolutionBinding: Binding<String> {
+        Binding(
+            get: { "\(controller.ndiVideo.width)x\(controller.ndiVideo.height)" },
+            set: { raw in
+                let parts = raw.split(separator: "x").compactMap { Int($0) }
+                guard parts.count == 2 else { return }
+                controller.updateNDIVideo { c in
+                    NDIVideoState(
+                        enabled: c.enabled, streamName: c.streamName, groups: c.groups,
+                        width: parts[0], height: parts[1], fps: c.fps,
+                        pixelFormat: c.pixelFormat, includeAudio: c.includeAudio,
+                        hudBurnIn: c.hudBurnIn, pauseWhenNoReceivers: c.pauseWhenNoReceivers,
+                        receiverCount: c.receiverCount
+                    )
+                }
+            }
+        )
+    }
 
     var body: some View {
         let palette = AcidScopeTheme.palette(
@@ -120,6 +178,169 @@ struct OutputsPanelView: View {
                             ))
                             .font(.caption)
                         }
+                    }
+                    .padding(6)
+                }
+
+                GroupBox("NDI Video Output") {
+                    let badge = ndiStatusBadge
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 12) {
+                            Toggle("Enable NDI Send", isOn: Binding(
+                                get: { controller.ndiVideo.enabled },
+                                set: { controller.setNDIVideoEnabled($0) }
+                            ))
+                            .font(.caption.weight(.semibold))
+
+                            Text(badge.label)
+                                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(badge.color.opacity(0.18))
+                                .foregroundStyle(badge.color)
+                                .clipShape(RoundedRectangle(cornerRadius: 3))
+
+                            if controller.ndiVideo.enabled {
+                                Text("\(controller.ndiVideo.receiverCount) RX")
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(palette.controlFill)
+                                    .foregroundStyle(palette.primaryText)
+                                    .clipShape(RoundedRectangle(cornerRadius: 3))
+                            }
+
+                            Spacer()
+
+                            Text(String(format: "~%.0f Mbps", controller.ndiEstimatedBandwidthMbps))
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(palette.secondaryText)
+                        }
+
+                        if let activeName = controller.ndiActiveSourceName, controller.ndiVideo.enabled {
+                            Text("Advertising as: \(activeName)")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(palette.secondaryText)
+                        }
+
+                        HStack(spacing: 10) {
+                            Text("Stream Name")
+                                .font(.caption)
+                                .frame(width: 90, alignment: .leading)
+                            TextField("AcidScope", text: $streamNameDraft)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.caption)
+                                .onSubmit { applyNDIIdentityDrafts() }
+
+                            Text("Groups")
+                                .font(.caption)
+                            TextField("Optional (e.g. Public)", text: $groupsDraft)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.caption)
+                                .frame(maxWidth: 160)
+                                .onSubmit { applyNDIIdentityDrafts() }
+
+                            Button("Apply") {
+                                applyNDIIdentityDrafts()
+                            }
+                            .controlSize(.small)
+                        }
+
+                        HStack(spacing: 14) {
+                            Picker("Resolution", selection: ndiResolutionBinding) {
+                                Text("1280×720").tag("1280x720")
+                                Text("1920×1080").tag("1920x1080")
+                                Text("2560×1440").tag("2560x1440")
+                                Text("3840×2160").tag("3840x2160")
+                            }
+                            .frame(width: 190)
+
+                            Picker("FPS", selection: Binding(
+                                get: { controller.ndiVideo.fps },
+                                set: { fps in
+                                    controller.updateNDIVideo { c in
+                                        NDIVideoState(
+                                            enabled: c.enabled, streamName: c.streamName, groups: c.groups,
+                                            width: c.width, height: c.height, fps: fps,
+                                            pixelFormat: c.pixelFormat, includeAudio: c.includeAudio,
+                                            hudBurnIn: c.hudBurnIn, pauseWhenNoReceivers: c.pauseWhenNoReceivers,
+                                            receiverCount: c.receiverCount
+                                        )
+                                    }
+                                }
+                            )) {
+                                Text("30").tag(30.0)
+                                Text("59.94").tag(59.94)
+                                Text("60").tag(60.0)
+                            }
+                            .frame(width: 120)
+
+                            Picker("Format", selection: Binding(
+                                get: { controller.ndiVideo.pixelFormat },
+                                set: { fmt in
+                                    controller.updateNDIVideo { c in
+                                        NDIVideoState(
+                                            enabled: c.enabled, streamName: c.streamName, groups: c.groups,
+                                            width: c.width, height: c.height, fps: c.fps,
+                                            pixelFormat: fmt, includeAudio: c.includeAudio,
+                                            hudBurnIn: c.hudBurnIn, pauseWhenNoReceivers: c.pauseWhenNoReceivers,
+                                            receiverCount: c.receiverCount
+                                        )
+                                    }
+                                }
+                            )) {
+                                Text("UYVY 4:2:2").tag(NDIPixelFormat.uyvy)
+                                Text("BGRA 4:4:4").tag(NDIPixelFormat.bgra)
+                            }
+                            .frame(width: 165)
+                        }
+                        .font(.caption)
+
+                        HStack(spacing: 16) {
+                            Toggle("Include Audio Passthrough", isOn: Binding(
+                                get: { controller.ndiVideo.includeAudio },
+                                set: { val in
+                                    controller.updateNDIVideo { c in
+                                        NDIVideoState(
+                                            enabled: c.enabled, streamName: c.streamName, groups: c.groups,
+                                            width: c.width, height: c.height, fps: c.fps,
+                                            pixelFormat: c.pixelFormat, includeAudio: val,
+                                            hudBurnIn: c.hudBurnIn, pauseWhenNoReceivers: c.pauseWhenNoReceivers,
+                                            receiverCount: c.receiverCount
+                                        )
+                                    }
+                                }
+                            ))
+                            Toggle("Burn-In Retro HUD", isOn: Binding(
+                                get: { controller.ndiVideo.hudBurnIn },
+                                set: { val in
+                                    controller.updateNDIVideo { c in
+                                        NDIVideoState(
+                                            enabled: c.enabled, streamName: c.streamName, groups: c.groups,
+                                            width: c.width, height: c.height, fps: c.fps,
+                                            pixelFormat: c.pixelFormat, includeAudio: c.includeAudio,
+                                            hudBurnIn: val, pauseWhenNoReceivers: c.pauseWhenNoReceivers,
+                                            receiverCount: c.receiverCount
+                                        )
+                                    }
+                                }
+                            ))
+                            Toggle("Pause Render When No Receivers", isOn: Binding(
+                                get: { controller.ndiVideo.pauseWhenNoReceivers },
+                                set: { val in
+                                    controller.updateNDIVideo { c in
+                                        NDIVideoState(
+                                            enabled: c.enabled, streamName: c.streamName, groups: c.groups,
+                                            width: c.width, height: c.height, fps: c.fps,
+                                            pixelFormat: c.pixelFormat, includeAudio: c.includeAudio,
+                                            hudBurnIn: c.hudBurnIn, pauseWhenNoReceivers: val,
+                                            receiverCount: c.receiverCount
+                                        )
+                                    }
+                                }
+                            ))
+                        }
+                        .font(.caption)
                     }
                     .padding(6)
                 }
@@ -265,7 +486,7 @@ struct OutputsPanelView: View {
                 }
 
                 GroupBox("Keyboard Shortcuts (Visualizer Window)") {
-                    Text("Space: Lock · ←/→: Prev/Next · R: Random · F: Borderless Fullscreen · H: Cycle HUD · L: Favorite · M: Mute · P: Pause · Esc: Exit Fullscreen")
+                    Text("Space: Lock · ←/→: Prev/Next · R: Random · F: Borderless Fullscreen · H: Cycle HUD · L: Favorite · M: Mute · P: Pause · N: Toggle NDI · Esc: Exit Fullscreen")
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(palette.secondaryText)
                         .padding(4)
@@ -275,6 +496,21 @@ struct OutputsPanelView: View {
         }
         .groupBoxStyle(AcidScopeGroupBoxStyle(palette: palette))
         .tint(palette.accent)
+        .onAppear {
+            streamNameDraft = controller.ndiVideo.streamName
+            groupsDraft = controller.ndiVideo.groups ?? ""
+        }
+        .onChange(of: controller.ndiVideo.streamName) { _, newValue in
+            if streamNameDraft != newValue {
+                streamNameDraft = newValue
+            }
+        }
+        .onChange(of: controller.ndiVideo.groups) { _, newValue in
+            let normalized = newValue ?? ""
+            if groupsDraft != normalized {
+                groupsDraft = normalized
+            }
+        }
     }
 
     private func sliderRow(

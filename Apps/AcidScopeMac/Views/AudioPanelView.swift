@@ -368,6 +368,7 @@ struct AudioPanelView: View {
                             ForEach(controller.ndiSources) { source in
                                 let isActive = controller.activeAudioSource.type == .ndi
                                     && controller.activeAudioSource.identifier == source.name
+                                let isSelf = controller.ndiActiveSourceName == source.name
                                 Button {
                                     let requestedOffset = isActive ? ndiChannelOffset : 0
                                     controller.selectNDIAudioSource(name: source.name, urlAddress: source.urlAddress, channelOffset: requestedOffset)
@@ -376,9 +377,16 @@ struct AudioPanelView: View {
                                         Image(systemName: isActive ? "checkmark.circle.fill" : "dot.radiowaves.left.and.right")
                                             .foregroundStyle(isActive ? palette.accent : palette.secondaryText)
                                         VStack(alignment: .leading, spacing: 1) {
-                                            Text(source.name)
-                                                .font(.system(size: 12, weight: isActive ? .semibold : .regular))
-                                                .foregroundStyle(palette.primaryText)
+                                            HStack(spacing: 4) {
+                                                Text(source.name)
+                                                    .font(.system(size: 12, weight: isActive ? .semibold : .regular))
+                                                    .foregroundStyle(palette.primaryText)
+                                                if isSelf {
+                                                    Text("(This Mac)")
+                                                        .font(.caption2)
+                                                        .foregroundStyle(palette.secondaryText)
+                                                }
+                                            }
                                             if isActive,
                                                let sr = controller.activeAudioSource.sampleRate,
                                                let ch = controller.activeAudioSource.channels {

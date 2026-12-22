@@ -42,6 +42,13 @@ struct RetroHUDOverlayView: View {
                                 Text("[MUTE]")
                                     .foregroundStyle(palette.danger)
                             }
+                            if controller.ndiVideo.enabled {
+                                let label = controller.ndiVideo.receiverCount > 0
+                                    ? "[NDI · \(controller.ndiVideo.receiverCount) RX]"
+                                    : "[NDI]"
+                                Text(label)
+                                    .foregroundStyle(palette.accent)
+                            }
                         }
                         .font(.system(size: 12, design: .monospaced))
                     }
@@ -464,6 +471,9 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
             return true
         case "p":
             controller.togglePause()
+            return true
+        case "n":
+            controller.toggleNDIVideo()
             return true
         default:
             return false

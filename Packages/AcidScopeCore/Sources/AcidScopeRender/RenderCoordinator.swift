@@ -11,7 +11,7 @@ public final class RenderCoordinator: @unchecked Sendable {
         case loadPreset(path: String, smooth: Bool)
         case setPlayback(PlaybackState)
         case resize(width: Int, height: Int)
-        case setTargetFPS(Int)
+        case setTargetFPS(Double)
         case setPaused(Bool)
         case setIdle(Bool)
         case stop
@@ -23,6 +23,9 @@ public final class RenderCoordinator: @unchecked Sendable {
         var onPresetSwitchFailed: (@Sendable (String, String) -> Void)?
         var onPresetSwitchRequested: (@Sendable (Bool) -> Void)?
         var onError: (@Sendable (String) -> Void)?
+        var onFramePublished: (@Sendable () -> Void)?
+        var onProcessedPCM: (@Sendable (UnsafePointer<Float>, Int, Double) -> Void)?
+        var ndiReceiverCountProvider: (@Sendable () -> Int)?
     }
 
     public let surfacePool: IOSurfacePool
@@ -48,7 +51,7 @@ public final class RenderCoordinator: @unchecked Sendable {
 
     private let initialWidth: Int
     private let initialHeight: Int
-    private let initialFPS: Int
+    private let initialFPS: Double
 
     public var onAudioLevels: (@Sendable (AudioLevels) -> Void)? {
         get { callbacksBox.withLock { $0.onAudioLevels } }
@@ -75,6 +78,21 @@ public final class RenderCoordinator: @unchecked Sendable {
         set { callbacksBox.withLock { $0.onError = newValue } }
     }
 
+    public var onFramePublished: (@Sendable () -> Void)? {
+        get { callbacksBox.withLock { $0.onFramePublished } }
+        set { callbacksBox.withLock { $0.onFramePublished = newValue } }
+    }
+
+    public var onProcessedPCM: (@Sendable (UnsafePointer<Float>, Int, Double) -> Void)? {
+        get { callbacksBox.withLock { $0.onProcessedPCM } }
+        set { callbacksBox.withLock { $0.onProcessedPCM = newValue } }
+    }
+
+    public var ndiReceiverCountProvider: (@Sendable () -> Int)? {
+        get { callbacksBox.withLock { $0.ndiReceiverCountProvider } }
+        set { callbacksBox.withLock { $0.ndiReceiverCountProvider = newValue } }
+    }
+
     public var isRunning: Bool {
         lifecycleLock.withLock { $0.isRunning }
     }
@@ -92,7 +110,7 @@ public final class RenderCoordinator: @unchecked Sendable {
         self.audioRouter = audioRouter
         self.initialWidth = max(16, width)
         self.initialHeight = max(16, height)
-        self.initialFPS = max(1, min(targetFPS, 120))
+        self.initialFPS = Double(max(1, min(targetFPS, 120)))
     }
 
     deinit {
@@ -161,7 +179,11 @@ public final class RenderCoordinator: @unchecked Sendable {
     }
 
     public func setTargetFPS(_ fps: Int) {
-        enqueue(.setTargetFPS(max(1, min(fps, 120))))
+        setTargetFPS(Double(fps))
+    }
+
+    public func setTargetFPS(_ fps: Double) {
+        enqueue(.setTargetFPS(max(1.0, min(fps, 120.0))))
     }
 
     public func setPaused(_ paused: Bool) {
@@ -220,7 +242,7 @@ public final class RenderCoordinator: @unchecked Sendable {
             return
         }
 
-        engine.setFPS(initialFPS)
+        engine.setFPS(max(1, Int(initialFPS.rounded())))
         engine.setPresetFailedHandler { [weak self] filename, message in
             self?.callbacksBox.withLock { $0.onPresetSwitchFailed }?(filename, message)
         }
@@ -270,7 +292,7 @@ public final class RenderCoordinator: @unchecked Sendable {
                     pendingResize = (width: max(16, w), height: max(16, h))
                 case .setTargetFPS(let fps):
                     targetFPS = fps
-                    engine.setFPS(fps)
+                    engine.setFPS(max(1, Int(fps.rounded())))
                 case .setPaused(let paused):
                     isPaused = paused
                 case .setIdle(let idle):
@@ -302,10 +324,11 @@ public final class RenderCoordinator: @unchecked Sendable {
 
             if isPaused || isIdle {
                 if isIdle && !emittedIdleMetrics {
+                    let receiverCount = callbacksBox.withLock { $0.ndiReceiverCountProvider }?() ?? 0
                     let idleMetrics = RenderMetrics(
                         renderFps: 0,
                         gpuFrameMs: 0,
-                        ndiReceiverCount: 0,
+                        ndiReceiverCount: receiverCount,
                         droppedFrames: droppedFrames
                     )
                     callbacksBox.withLock { $0.onMetrics }?(idleMetrics)
@@ -339,6 +362,7 @@ public final class RenderCoordinator: @unchecked Sendable {
                     }
                     let computed = audioRouter.process(samples: base, frameCount: readFrames, sampleRate: sr)
                     engine.addPCMStereo(base, frameCount: readFrames)
+                    callbacksBox.withLock { $0.onProcessedPCM }?(base, readFrames, sr)
                     return computed
                 }
             } else {
@@ -356,6 +380,7 @@ public final class RenderCoordinator: @unchecked Sendable {
                 do {
                     try engine.render(intoSlot: writeSlot)
                     surfacePool.publish(slot: writeSlot)
+                    callbacksBox.withLock { $0.onFramePublished }?()
                     let renderEnd = DispatchTime.now().uptimeNanoseconds
                     gpuMsAccum += Double(renderEnd &- renderStart) / 1_000_000.0
                     framesInWindow += 1
@@ -374,12 +399,13 @@ public final class RenderCoordinator: @unchecked Sendable {
                 let fps = Double(framesInWindow) / max(elapsedSec, 0.001)
                 let avgMs = gpuMsAccum / Double(max(framesInWindow, 1))
                 if framesInWindow > 0 {
-                    engine.setFPS(max(15, min(Int(fps.rounded()), targetFPS)))
+                    engine.setFPS(max(15, min(Int(fps.rounded()), max(1, Int(targetFPS.rounded())))))
                 }
+                let receiverCount = callbacksBox.withLock { $0.ndiReceiverCountProvider }?() ?? 0
                 let metrics = RenderMetrics(
                     renderFps: fps,
                     gpuFrameMs: avgMs,
-                    ndiReceiverCount: 0,
+                    ndiReceiverCount: receiverCount,
                     droppedFrames: droppedFrames
                 )
                 callbacksBox.withLock { $0.onMetrics }?(metrics)
@@ -390,7 +416,7 @@ public final class RenderCoordinator: @unchecked Sendable {
 
             // Frame pacing: couple to display VSync ticks when visualizer is visible,
             // or drift-free deadline pacing otherwise.
-            let frameBudgetNanos = UInt64(1_000_000_000 / max(1, targetFPS))
+            let frameBudgetNanos = UInt64(1_000_000_000.0 / max(1.0, targetFPS))
             wakeCondition.lock()
             if hasPendingCommands {
                 wakeCondition.unlock()

@@ -109,6 +109,53 @@ acidscope_ndi_capture_result_t acidscope_ndi_receiver_capture_audio(
 
 void acidscope_ndi_receiver_free_audio(acidscope_ndi_receiver_t receiver);
 
+// MARK: - NDI Sender (Async Video v2 + Planar Float32 Audio v3)
+
+typedef struct AcidScopeNDISender *acidscope_ndi_sender_t;
+
+typedef enum acidscope_ndi_pixel_format_t {
+    ACIDSCOPE_NDI_PIXEL_UYVY = 0,
+    ACIDSCOPE_NDI_PIXEL_BGRA = 1
+} acidscope_ndi_pixel_format_t;
+
+acidscope_ndi_sender_t acidscope_ndi_sender_create(
+    const char *stream_name,
+    const char *groups,
+    bool clock_video,
+    bool clock_audio
+);
+
+/// Flushes any in-flight async video buffer (`NULL` frame) before destroying the sender instance.
+void acidscope_ndi_sender_destroy(acidscope_ndi_sender_t sender);
+
+/// Returns the fully-qualified NDI source name (`HOST (Stream Name)`), or "" if unavailable.
+const char *acidscope_ndi_sender_get_source_name(acidscope_ndi_sender_t sender);
+
+int32_t acidscope_ndi_sender_get_connections(acidscope_ndi_sender_t sender, uint32_t timeout_ms);
+
+/// Submits a progressive video frame asynchronously. Passing `data == NULL` flushes any
+/// previously submitted async buffer so the caller may safely reuse or free it.
+bool acidscope_ndi_sender_send_video_async(
+    acidscope_ndi_sender_t sender,
+    const uint8_t *data,
+    int32_t width,
+    int32_t height,
+    int32_t line_stride_bytes,
+    acidscope_ndi_pixel_format_t pixel_format,
+    int32_t fps_num,
+    int32_t fps_den
+);
+
+/// Sends a planar Float32 (FLTP) audio frame via `NDIlib_send_send_audio_v3`.
+bool acidscope_ndi_sender_send_audio_planar_f32(
+    acidscope_ndi_sender_t sender,
+    const float *planar_data,
+    int32_t sample_rate,
+    int32_t channels,
+    int32_t sample_count,
+    int32_t channel_stride_bytes
+);
+
 #ifdef __cplusplus
 }
 #endif

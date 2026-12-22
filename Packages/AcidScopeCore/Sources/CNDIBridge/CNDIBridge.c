@@ -16,8 +16,12 @@
     ((int32_t)((uint32_t)(uint8_t)(c0) | ((uint32_t)(uint8_t)(c1) << 8) | \
                ((uint32_t)(uint8_t)(c2) << 16) | ((uint32_t)(uint8_t)(c3) << 24)))
 
+#define AS_NDI_FOURCC_VIDEO_UYVY AS_NDI_FOURCC('U', 'Y', 'V', 'Y')
+#define AS_NDI_FOURCC_VIDEO_BGRA AS_NDI_FOURCC('B', 'G', 'R', 'A')
 // CRITICAL: NDI planar float32 FourCC uses lowercase 'p'.
 #define AS_NDI_FOURCC_AUDIO_FLTP AS_NDI_FOURCC('F', 'L', 'T', 'p')
+
+static const int64_t AS_NDI_TIMECODE_SYNTHESIZE = INT64_MAX;
 
 enum {
     AS_NDI_FRAME_TYPE_NONE = 0,
@@ -42,6 +46,10 @@ enum {
     AS_NDI_RECV_COLOR_FASTEST = 100
 };
 
+enum {
+    AS_NDI_FRAME_FORMAT_PROGRESSIVE = 1
+};
+
 typedef struct ndi_source_t {
     const char *p_ndi_name;
     const char *p_url_address;
@@ -60,6 +68,13 @@ typedef struct ndi_recv_create_v3_t {
     bool allow_video_fields;
     const char *p_ndi_recv_name;
 } ndi_recv_create_v3_t;
+
+typedef struct ndi_send_create_t {
+    const char *p_ndi_name;
+    const char *p_groups;
+    bool clock_video;
+    bool clock_audio;
+} ndi_send_create_t;
 
 typedef struct ndi_video_frame_v2_t {
     int xres;
@@ -102,6 +117,7 @@ typedef struct ndi_metadata_frame_t {
 
 typedef void *ndi_find_instance_t;
 typedef void *ndi_recv_instance_t;
+typedef void *ndi_send_instance_t;
 
 // Function pointer typedefs
 typedef bool (*ndi_initialize_fn)(void);
@@ -123,6 +139,14 @@ typedef void (*ndi_recv_free_audio_v3_fn)(ndi_recv_instance_t, const ndi_audio_f
 typedef void (*ndi_recv_free_metadata_fn)(ndi_recv_instance_t, const ndi_metadata_frame_t *);
 typedef int (*ndi_recv_get_no_connections_fn)(ndi_recv_instance_t);
 
+typedef ndi_send_instance_t (*ndi_send_create_fn)(const ndi_send_create_t *);
+typedef void (*ndi_send_destroy_fn)(ndi_send_instance_t);
+typedef void (*ndi_send_send_video_async_v2_fn)(ndi_send_instance_t, const ndi_video_frame_v2_t *);
+typedef void (*ndi_send_send_video_v2_fn)(ndi_send_instance_t, const ndi_video_frame_v2_t *);
+typedef void (*ndi_send_send_audio_v3_fn)(ndi_send_instance_t, const ndi_audio_frame_v3_t *);
+typedef int (*ndi_send_get_no_connections_fn)(ndi_send_instance_t, uint32_t);
+typedef const ndi_source_t *(*ndi_send_get_source_name_fn)(ndi_send_instance_t);
+
 typedef struct ndi_api_t {
     ndi_initialize_fn initialize;
     ndi_destroy_fn destroy;
@@ -142,6 +166,14 @@ typedef struct ndi_api_t {
     ndi_recv_free_audio_v3_fn recv_free_audio_v3;
     ndi_recv_free_metadata_fn recv_free_metadata;
     ndi_recv_get_no_connections_fn recv_get_no_connections;
+
+    ndi_send_create_fn send_create;
+    ndi_send_destroy_fn send_destroy;
+    ndi_send_send_video_async_v2_fn send_send_video_async_v2;
+    ndi_send_send_video_v2_fn send_send_video_v2;
+    ndi_send_send_audio_v3_fn send_send_audio_v3;
+    ndi_send_get_no_connections_fn send_get_no_connections;
+    ndi_send_get_source_name_fn send_get_source_name;
 } ndi_api_t;
 
 // MARK: - Wrapper Handle Structs
@@ -158,6 +190,11 @@ struct AcidScopeNDIReceiver {
     ndi_recv_instance_t instance;
     ndi_audio_frame_v3_t held_audio;
     bool has_held_audio;
+};
+
+struct AcidScopeNDISender {
+    ndi_send_instance_t instance;
+    char source_name[512];
 };
 
 // MARK: - Global Runtime State
@@ -215,6 +252,14 @@ static bool try_open_path(const char *path) {
     api.recv_free_audio_v3 = (ndi_recv_free_audio_v3_fn)dlsym(handle, "NDIlib_recv_free_audio_v3");
     api.recv_free_metadata = (ndi_recv_free_metadata_fn)dlsym(handle, "NDIlib_recv_free_metadata");
     api.recv_get_no_connections = (ndi_recv_get_no_connections_fn)dlsym(handle, "NDIlib_recv_get_no_connections");
+
+    api.send_create = (ndi_send_create_fn)dlsym(handle, "NDIlib_send_create");
+    api.send_destroy = (ndi_send_destroy_fn)dlsym(handle, "NDIlib_send_destroy");
+    api.send_send_video_async_v2 = (ndi_send_send_video_async_v2_fn)dlsym(handle, "NDIlib_send_send_video_async_v2");
+    api.send_send_video_v2 = (ndi_send_send_video_v2_fn)dlsym(handle, "NDIlib_send_send_video_v2");
+    api.send_send_audio_v3 = (ndi_send_send_audio_v3_fn)dlsym(handle, "NDIlib_send_send_audio_v3");
+    api.send_get_no_connections = (ndi_send_get_no_connections_fn)dlsym(handle, "NDIlib_send_get_no_connections");
+    api.send_get_source_name = (ndi_send_get_source_name_fn)dlsym(handle, "NDIlib_send_get_source_name");
 
     g_ndi_handle = handle;
     g_api = api;
@@ -650,4 +695,161 @@ acidscope_ndi_capture_result_t acidscope_ndi_receiver_capture_audio(
         default:
             return (kind >= 100) ? ACIDSCOPE_NDI_CAPTURE_STATUS_CHANGE : ACIDSCOPE_NDI_CAPTURE_OTHER;
     }
+}
+
+// MARK: - NDI Sender API
+
+acidscope_ndi_sender_t acidscope_ndi_sender_create(
+    const char *stream_name,
+    const char *groups,
+    bool clock_video,
+    bool clock_audio
+) {
+    pthread_mutex_lock(&g_ndi_lock);
+    bool has_all = g_ndi_handle
+        && g_api.send_create
+        && g_api.send_destroy
+        && g_api.send_send_video_async_v2;
+    ndi_send_create_fn create_fn = g_api.send_create;
+    ndi_send_destroy_fn destroy_fn = g_api.send_destroy;
+    ndi_send_get_source_name_fn get_name_fn = g_api.send_get_source_name;
+    pthread_mutex_unlock(&g_ndi_lock);
+    if (!has_all) {
+        return NULL;
+    }
+
+    ndi_send_create_t settings = {0};
+    settings.p_ndi_name = (stream_name && stream_name[0] != '\0') ? stream_name : "AcidScope";
+    settings.p_groups = (groups && groups[0] != '\0') ? groups : NULL;
+    settings.clock_video = clock_video;
+    settings.clock_audio = clock_audio;
+
+    ndi_send_instance_t instance = create_fn(&settings);
+    if (!instance) {
+        return NULL;
+    }
+
+    struct AcidScopeNDISender *sender = (struct AcidScopeNDISender *)calloc(1, sizeof(struct AcidScopeNDISender));
+    if (!sender) {
+        destroy_fn(instance);
+        return NULL;
+    }
+    sender->instance = instance;
+
+    if (get_name_fn) {
+        const ndi_source_t *src = get_name_fn(instance);
+        if (src && src->p_ndi_name) {
+            snprintf(sender->source_name, sizeof(sender->source_name), "%s", src->p_ndi_name);
+        }
+    }
+    return sender;
+}
+
+void acidscope_ndi_sender_destroy(acidscope_ndi_sender_t sender) {
+    if (!sender) return;
+    pthread_mutex_lock(&g_ndi_lock);
+    ndi_send_send_video_async_v2_fn async_fn = g_api.send_send_video_async_v2;
+    ndi_send_destroy_fn destroy_fn = g_api.send_destroy;
+    pthread_mutex_unlock(&g_ndi_lock);
+
+    if (sender->instance) {
+        // Always flush any in-flight async video buffer before destroying.
+        if (async_fn) {
+            async_fn(sender->instance, NULL);
+        }
+        if (destroy_fn) {
+            destroy_fn(sender->instance);
+        }
+        sender->instance = NULL;
+    }
+    free(sender);
+}
+
+const char *acidscope_ndi_sender_get_source_name(acidscope_ndi_sender_t sender) {
+    if (!sender) return "";
+    return sender->source_name;
+}
+
+int32_t acidscope_ndi_sender_get_connections(acidscope_ndi_sender_t sender, uint32_t timeout_ms) {
+    if (!sender || !sender->instance) return 0;
+    pthread_mutex_lock(&g_ndi_lock);
+    ndi_send_get_no_connections_fn fn = g_api.send_get_no_connections;
+    pthread_mutex_unlock(&g_ndi_lock);
+    return fn ? (int32_t)fn(sender->instance, timeout_ms) : 0;
+}
+
+bool acidscope_ndi_sender_send_video_async(
+    acidscope_ndi_sender_t sender,
+    const uint8_t *data,
+    int32_t width,
+    int32_t height,
+    int32_t line_stride_bytes,
+    acidscope_ndi_pixel_format_t pixel_format,
+    int32_t fps_num,
+    int32_t fps_den
+) {
+    if (!sender || !sender->instance) return false;
+    pthread_mutex_lock(&g_ndi_lock);
+    ndi_send_send_video_async_v2_fn async_fn = g_api.send_send_video_async_v2;
+    pthread_mutex_unlock(&g_ndi_lock);
+    if (!async_fn) return false;
+
+    if (!data) {
+        async_fn(sender->instance, NULL);
+        return true;
+    }
+    if (width <= 0 || height <= 0 || line_stride_bytes <= 0 || fps_num <= 0 || fps_den <= 0) {
+        return false;
+    }
+
+    ndi_video_frame_v2_t frame = {0};
+    frame.xres = (int)width;
+    frame.yres = (int)height;
+    frame.FourCC = (pixel_format == ACIDSCOPE_NDI_PIXEL_BGRA)
+        ? AS_NDI_FOURCC_VIDEO_BGRA
+        : AS_NDI_FOURCC_VIDEO_UYVY;
+    frame.frame_rate_N = (int)fps_num;
+    frame.frame_rate_D = (int)fps_den;
+    frame.picture_aspect_ratio = (float)width / (float)height;
+    frame.frame_format_type = AS_NDI_FRAME_FORMAT_PROGRESSIVE;
+    frame.timecode = AS_NDI_TIMECODE_SYNTHESIZE;
+    frame.p_data = (uint8_t *)data;
+    frame.line_stride_in_bytes = (int)line_stride_bytes;
+    frame.p_metadata = NULL;
+    frame.timestamp = 0;
+
+    async_fn(sender->instance, &frame);
+    return true;
+}
+
+bool acidscope_ndi_sender_send_audio_planar_f32(
+    acidscope_ndi_sender_t sender,
+    const float *planar_data,
+    int32_t sample_rate,
+    int32_t channels,
+    int32_t sample_count,
+    int32_t channel_stride_bytes
+) {
+    if (!sender || !sender->instance || !planar_data) return false;
+    if (sample_rate <= 0 || channels <= 0 || sample_count <= 0) return false;
+    if (channel_stride_bytes < (int32_t)(sample_count * (int32_t)sizeof(float))) return false;
+
+    pthread_mutex_lock(&g_ndi_lock);
+    ndi_send_send_audio_v3_fn send_audio_fn = g_api.send_send_audio_v3;
+    pthread_mutex_unlock(&g_ndi_lock);
+    if (!send_audio_fn) return false;
+
+    ndi_audio_frame_v3_t frame = {0};
+    frame.sample_rate = (int)sample_rate;
+    frame.no_channels = (int)channels;
+    frame.no_samples = (int)sample_count;
+    frame.timecode = AS_NDI_TIMECODE_SYNTHESIZE;
+    frame.FourCC = AS_NDI_FOURCC_AUDIO_FLTP;
+    frame.p_data = (uint8_t *)planar_data;
+    frame.channel_stride_in_bytes = (int)channel_stride_bytes;
+    frame.p_metadata = NULL;
+    frame.timestamp = 0;
+
+    send_audio_fn(sender->instance, &frame);
+    return true;
 }

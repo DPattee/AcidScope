@@ -40,8 +40,25 @@ struct AppControllerSettingsTests {
         controller1.setHUDDuration(7.5)
         controller1.setHUDScanlinesEnabled(false)
         controller1.setTargetFPS(120)
+        controller1.updateNDIVideo { _ in
+            NDIVideoState(
+                enabled: true,
+                streamName: "Studio Visualizer",
+                groups: "Public,Stage",
+                width: 2560,
+                height: 1440,
+                fps: 59.94,
+                pixelFormat: .bgra,
+                includeAudio: true,
+                hudBurnIn: true,
+                pauseWhenNoReceivers: false,
+                receiverCount: 3
+            )
+        }
+        defer { controller1.shutdown() }
 
         let controller2 = AcidScopeAppController(userDefaults: defaults)
+        defer { controller2.shutdown() }
         #expect(controller2.themeMode == .outrun)
         #expect(controller2.appearanceMode == .light)
         // isPaused resets to false on launch so visualizer does not boot frozen
@@ -64,6 +81,18 @@ struct AppControllerSettingsTests {
         #expect(controller2.hudDurationSec == 7.5)
         #expect(controller2.hudScanlinesEnabled == false)
         #expect(controller2.localVideo.fps == 120)
+        #expect(controller2.ndiVideo.enabled == true)
+        #expect(controller2.ndiVideo.streamName == "Studio Visualizer")
+        #expect(controller2.ndiVideo.groups == "Public,Stage")
+        #expect(controller2.ndiVideo.width == 2560)
+        #expect(controller2.ndiVideo.height == 1440)
+        #expect(controller2.ndiVideo.fps == 59.94)
+        #expect(controller2.ndiVideo.pixelFormat == .bgra)
+        #expect(controller2.ndiVideo.includeAudio == true)
+        #expect(controller2.ndiVideo.hudBurnIn == true)
+        #expect(controller2.ndiVideo.pauseWhenNoReceivers == false)
+        // receiverCount always resets to 0 on restore
+        #expect(controller2.ndiVideo.receiverCount == 0)
     }
 
     @Test func legacyPersistedAppSettingsDecodeWithDefaultHUDSettings() throws {
@@ -98,6 +127,7 @@ struct AppControllerSettingsTests {
         #expect(decoded.hudScanlinesEnabled == true)
         #expect(decoded.ndiDiscoveryGroups == nil)
         #expect(decoded.ndiDiscoveryExtraIPs == nil)
+        #expect(decoded.ndiVideo == NDIVideoState())
     }
 
     @Test func ndiDiscoverySettingsPersistNormalizeAndPreservePermissionStatus() {

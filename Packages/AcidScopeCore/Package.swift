@@ -57,6 +57,7 @@ let package = Package(
                 .linkedFramework("IOSurface"),
                 .linkedFramework("OpenGL"),
                 .linkedFramework("CoreVideo"),
+                .linkedFramework("CoreText"),
                 .linkedFramework("Metal"),
                 .linkedFramework("MetalKit"),
                 .linkedFramework("IOKit"),
