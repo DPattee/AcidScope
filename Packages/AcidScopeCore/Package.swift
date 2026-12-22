@@ -41,7 +41,7 @@ let package = Package(
         ),
         .target(
             name: "AcidScopeAudio",
-            dependencies: ["AcidScopeProtocol"],
+            dependencies: ["AcidScopeProtocol", "CNDIBridge"],
             path: "Sources/AcidScopeAudio",
             linkerSettings: [
                 .linkedFramework("CoreAudio"),

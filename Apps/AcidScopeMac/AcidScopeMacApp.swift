@@ -156,6 +156,23 @@ private struct MenuBarMenuView: View {
                     }
                 }
             }
+            if !controller.ndiSources.isEmpty {
+                Section("NDI Sources") {
+                    ForEach(controller.ndiSources) { src in
+                        let isSelected = active.type == .ndi && active.identifier == src.name
+                        let suffix = (isSelected && active.ndiConnectionState != nil)
+                            ? " (\(active.ndiConnectionState!.rawValue.capitalized))"
+                            : ""
+                        Toggle(
+                            "\(src.name)\(suffix)",
+                            isOn: Binding(
+                                get: { isSelected },
+                                set: { _ in controller.selectNDIAudioSource(name: src.name, urlAddress: src.urlAddress) }
+                            )
+                        )
+                    }
+                }
+            }
         }
         Button(controller.audioSettings.isMuted ? "Unmute Audio" : "Mute Audio") {
             controller.toggleMute()

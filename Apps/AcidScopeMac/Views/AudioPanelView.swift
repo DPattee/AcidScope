@@ -312,6 +312,76 @@ struct AudioPanelView: View {
                 } label: {
                     Label("Input Devices", systemImage: "mic.fill")
                 }
+
+                // Section 4: NDI Audio Receive Sources
+                GroupBox {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Receive audio-only streams over LAN via NDI")
+                                .font(.caption2)
+                                .foregroundStyle(palette.secondaryText)
+                            Spacer()
+                            Button("Refresh") {
+                                controller.refreshNDISources()
+                            }
+                            .controlSize(.small)
+                        }
+                        .padding(.bottom, 2)
+
+                        if controller.ndiSources.isEmpty {
+                            Text("Searching for NDI sources on the local network…")
+                                .font(.caption)
+                                .foregroundStyle(palette.secondaryText)
+                                .padding(.vertical, 4)
+                        } else {
+                            ForEach(controller.ndiSources) { source in
+                                let isActive = controller.activeAudioSource.type == .ndi
+                                    && controller.activeAudioSource.identifier == source.name
+                                Button {
+                                    controller.selectNDIAudioSource(name: source.name, urlAddress: source.urlAddress)
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: isActive ? "checkmark.circle.fill" : "dot.radiowaves.left.and.right")
+                                            .foregroundStyle(isActive ? palette.accent : palette.secondaryText)
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(source.name)
+                                                .font(.system(size: 12, weight: isActive ? .semibold : .regular))
+                                                .foregroundStyle(palette.primaryText)
+                                            if isActive,
+                                               let sr = controller.activeAudioSource.sampleRate,
+                                               let ch = controller.activeAudioSource.channels {
+                                                Text("\(ch) ch · \(Int(sr.rounded())) Hz")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(palette.secondaryText)
+                                            } else if let url = source.urlAddress, !url.isEmpty {
+                                                Text(url)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(palette.secondaryText)
+                                            }
+                                        }
+                                        Spacer()
+                                        if isActive {
+                                            ndiStateBadgeView(
+                                                for: controller.activeAudioSource.ndiConnectionState ?? .connecting,
+                                                palette: palette
+                                            )
+                                        }
+                                    }
+                                    .padding(.vertical, 4)
+                                    .padding(.horizontal, 6)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 5)
+                                            .fill(isActive ? palette.accent.opacity(0.14) : Color.clear)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .padding(6)
+                } label: {
+                    Label("NDI Audio Sources", systemImage: "network")
+                }
             }
             .padding(14)
         }
@@ -366,5 +436,31 @@ struct AudioPanelView: View {
         case .unavailable: return "UNAVAILABLE"
         case .unknown: return "ACTIVE"
         }
+    }
+
+    private func ndiStateBadgeView(for state: NDIConnectionState, palette: AcidScopePalette) -> some View {
+        let color: Color
+        let label: String
+        switch state {
+        case .connected:
+            color = palette.accent
+            label = "CONNECTED"
+        case .connecting:
+            color = palette.secondaryAccent
+            label = "CONNECTING"
+        case .reconnecting:
+            color = palette.warning
+            label = "RECONNECTING"
+        case .disconnected:
+            color = palette.secondaryText
+            label = "DISCONNECTED"
+        }
+        return Text(label)
+            .font(.system(size: 9, weight: .bold, design: .monospaced))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.18))
+            .foregroundStyle(color)
+            .clipShape(RoundedRectangle(cornerRadius: 3))
     }
 }

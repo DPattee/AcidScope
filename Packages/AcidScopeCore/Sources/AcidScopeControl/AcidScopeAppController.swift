@@ -187,6 +187,7 @@ public final class AcidScopeAppController {
     public var currentPreset: PresetInfo?
     public var audioDevices: [AudioInputDevice] = []
     public var runningAudioApps: [RunningAudioApp] = []
+    public var ndiSources: [NDISourceDescriptor] = []
     public var audioPermissionStatus: AudioPermissionStatus = .unknown
     public var activeAudioSource: ActiveAudioSource = ActiveAudioSource(type: .inputDevice, displayName: "Stopped")
     public var audioSettings = AudioSettings()
@@ -320,6 +321,8 @@ public final class AcidScopeAppController {
         refreshDisplays()
         refreshAudioDevices()
         rescanPresets()
+        audioEngine.startNDIDiscovery()
+        ndiSources = audioEngine.availableNDISources()
 
         if let renderCoordinator {
             do {
@@ -365,7 +368,9 @@ public final class AcidScopeAppController {
                     selectInputDevice(uid: defaultDevice.uid, channelOffset: 0)
                 }
             case .ndi:
-                if let defaultDevice = audioDevices.first(where: { $0.isDefault }) ?? audioDevices.first {
+                if let id = saved.identifier, !id.isEmpty {
+                    selectNDIAudioSource(name: id, channelOffset: saved.channelOffset)
+                } else if let defaultDevice = audioDevices.first(where: { $0.isDefault }) ?? audioDevices.first {
                     selectInputDevice(uid: defaultDevice.uid, channelOffset: 0)
                 }
             }
@@ -390,6 +395,7 @@ public final class AcidScopeAppController {
         hudHideTask?.cancel()
         resizeDebounceTask?.cancel()
         resizeDebounceTask = nil
+        audioEngine.stopNDIDiscovery()
         audioEngine.stopAll()
         renderCoordinator?.stop()
         displaySleepManager.allowSleep()
@@ -667,10 +673,31 @@ public final class AcidScopeAppController {
     public func refreshAudioDevices() {
         audioDevices = audioEngine.availableInputDevices()
         runningAudioApps = audioEngine.availableRunningApps()
+        ndiSources = audioEngine.availableNDISources()
     }
 
     public func refreshAudioSources() {
         refreshAudioDevices()
+        audioEngine.refreshNDISources()
+    }
+
+    public func refreshNDISources() {
+        audioEngine.refreshNDISources()
+        ndiSources = audioEngine.availableNDISources()
+    }
+
+    public func selectNDIAudioSource(name: String, urlAddress: String? = nil, channelOffset: Int = 0) {
+        do {
+            let source = try audioEngine.selectNDISource(name: name, urlAddress: urlAddress, channelOffset: channelOffset)
+            activeAudioSource = source
+            audioPermissionStatus = .granted
+            lastError = nil
+            persistAppSettings()
+            triggerHUDToast()
+        } catch {
+            activeAudioSource = audioEngine.activeSource
+            lastError = "Failed to connect to NDI audio source (\(name)): \(error)"
+        }
     }
 
     public func selectSystemAudioTap() {
@@ -1091,6 +1118,19 @@ public final class AcidScopeAppController {
         audioEngine.onRunningAppsChanged = { [weak self] apps in
             Task { @MainActor [weak self] in
                 self?.runningAudioApps = apps
+            }
+        }
+
+        audioEngine.onNDISourcesChanged = { [weak self] sources in
+            Task { @MainActor [weak self] in
+                self?.ndiSources = sources
+            }
+        }
+
+        audioEngine.onNDIConnectionStateChanged = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.activeAudioSource = self.audioEngine.activeSource
             }
         }
 
