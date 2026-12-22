@@ -112,4 +112,28 @@ struct AppControllerSettingsTests {
         let controller2 = AcidScopeAppController(userDefaults: defaults)
         #expect(controller2.localVideo.mode == .windowed)
     }
+
+    @Test func isRenderIdleTracksControlPreviewAndVisualizerVisibility() {
+        let suiteName = "com.acidscope.tests.idle.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            Issue.record("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let controller = AcidScopeAppController(userDefaults: defaults)
+        #expect(controller.isRenderIdle == true)
+
+        controller.setControlPreviewVisible(true)
+        #expect(controller.isRenderIdle == false)
+
+        controller.setVisualizerVisible(true)
+        #expect(controller.isRenderIdle == false)
+
+        controller.setControlPreviewVisible(false)
+        #expect(controller.isRenderIdle == false)
+
+        controller.setVisualizerVisible(false)
+        #expect(controller.isRenderIdle == true)
+    }
 }

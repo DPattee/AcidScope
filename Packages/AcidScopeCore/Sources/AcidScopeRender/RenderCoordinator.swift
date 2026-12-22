@@ -255,6 +255,7 @@ public final class RenderCoordinator: @unchecked Sendable {
                 return copy
             }
 
+            let wasInactive = isPaused || isIdle
             var pendingResize: (width: Int, height: Int)?
             for cmd in commands {
                 switch cmd {
@@ -281,6 +282,10 @@ public final class RenderCoordinator: @unchecked Sendable {
             }
 
             if shouldStop { break }
+
+            if wasInactive && !(isPaused || isIdle) {
+                ringBuffer.requestReset()
+            }
 
             if let targetSize = pendingResize,
                (targetSize.width != engine.width || targetSize.height != engine.height) {
@@ -366,7 +371,9 @@ public final class RenderCoordinator: @unchecked Sendable {
                 let elapsedSec = Double(nowMetrics &- lastMetricsTime) / 1_000_000_000.0
                 let fps = Double(framesInWindow) / max(elapsedSec, 0.001)
                 let avgMs = gpuMsAccum / Double(max(framesInWindow, 1))
-                engine.setFPS(max(1, Int(fps.rounded())))
+                if framesInWindow > 0 {
+                    engine.setFPS(max(15, min(Int(fps.rounded()), targetFPS)))
+                }
                 let metrics = RenderMetrics(
                     renderFps: fps,
                     gpuFrameMs: avgMs,

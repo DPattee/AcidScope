@@ -268,6 +268,7 @@ public final class AcidScopeAppController {
                     renderCoordinator.loadPreset(at: first.url.path, transition: .hard)
                     triggerHUDToast()
                 }
+                updateRenderIdleState()
             } catch {
                 lastError = "Render engine failed to start: \(error)"
             }

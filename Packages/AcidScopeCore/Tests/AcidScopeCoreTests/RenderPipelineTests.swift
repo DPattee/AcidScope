@@ -332,9 +332,17 @@ struct RenderPipelineTests {
         try await Task.sleep(for: .milliseconds(150))
         #expect(pool.latestTexture()?.slot == slotAtIdle)
 
+        // Push stale audio while idle and confirm resuming drains it cleanly
+        let stalePCM = [Float](repeating: 0.42, count: 128 * 2)
+        stalePCM.withUnsafeBufferPointer {
+            ring.writeInterleavedStereo($0.baseAddress!, frameCount: 128)
+        }
+        #expect(ring.availableFrames == 128)
+
         // Resume rendering cleanly
         coordinator.setIdle(false)
         try await Task.sleep(for: .milliseconds(200))
+        #expect(ring.availableFrames == 0)
         guard let afterResume = pool.latestTexture() else {
             Issue.record("Expected published texture after resuming from idle mode")
             return
