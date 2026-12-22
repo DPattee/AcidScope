@@ -81,7 +81,7 @@ struct AcidScopeMacApp: App {
         MenuBarExtra {
             MenuBarMenuView(controller: appDelegate.controller)
         } label: {
-            Image(nsImage: MenuBarStatusIcon.image(for: appDelegate.controller))
+            Image(nsImage: MenuBarStatusIcon.image())
                 .renderingMode(.template)
         }
         .menuBarExtraStyle(.menu)
