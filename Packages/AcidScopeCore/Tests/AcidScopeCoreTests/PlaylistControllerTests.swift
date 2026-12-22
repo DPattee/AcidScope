@@ -207,12 +207,15 @@ struct PlaylistControllerTests {
 
         let loaded = PresetStore.load(from: storeURL)
         #expect(loaded.favoriteIds == ["fav-1"])
-        #expect(loaded.playCounts == ["fav-1": 4])
         #expect(loaded.quarantined == ["bad-1": "compile error"])
         #expect(loaded.userFolders == ["/tmp/custom"])
         #expect(loaded.tagsByPresetId.isEmpty)
         #expect(loaded.playlists.isEmpty)
         #expect(loaded.activePlaylistId == nil)
+
+        PresetStore.save(loaded, to: storeURL)
+        let savedJSON = try String(contentsOf: storeURL, encoding: .utf8)
+        #expect(!savedJSON.contains("\"playCounts\""))
     }
 
     @Test func movePresetsAdjustsDestinationIndexProperly() {

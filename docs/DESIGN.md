@@ -399,7 +399,7 @@ AcidScope decouples **rendering** from **window visibility**:
   - Setting an active playlist scopes `next()`, `previous()`, shuffled `next()`, and `random()` strictly to the playable (indexed, non-quarantined) presets in that playlist, preserving custom order and wrapping cleanly. Deleting the active playlist clears `activePlaylistId` back to All Presets.
 - **Quarantine / Resilience:**
   - If `libprojectM` triggers `preset_switch_failed` on a corrupt `.milk` file or incompatible shader, `PresetManager` marks it `quarantined = true` (with error reason), logs it, and immediately advances to the next valid preset without freezing playback.
-- **Persistence:** Lightweight JSON store (`~/Library/Application Support/AcidScope/preset-library.json`, ISO-8601 dates via `AcidScopeJSONCodec`, with backward-compatible `decodeIfPresent` defaults) storing user folders, favorites, play counts, quarantined preset records, per-preset tags (`tagsByPresetId`), custom playlists, and `activePlaylistId` (plus synced summary in App Group for widgets).
+- **Persistence:** Lightweight JSON store (`~/Library/Application Support/AcidScope/preset-library.json`, ISO-8601 dates via `AcidScopeJSONCodec`, with backward-compatible `decodeIfPresent` defaults) storing user folders, favorites, quarantined preset records, per-preset tags (`tagsByPresetId`), custom playlists, and `activePlaylistId` (plus synced summary in App Group for widgets).
 
 ---
 

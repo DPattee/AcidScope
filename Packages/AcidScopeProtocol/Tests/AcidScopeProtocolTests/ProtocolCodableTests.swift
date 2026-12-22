@@ -44,7 +44,6 @@ struct ProtocolCodableTests {
             fileName: "AcidScope - Neon Oscilloscope.milk",
             isFavorite: true,
             isQuarantined: false,
-            playCount: 7,
             tags: ["retro", "oscilloscope"]
         )
         let snapshot = AppStateSnapshot(
@@ -320,6 +319,8 @@ struct ProtocolCodableTests {
         )
         #expect(try roundTrip(explicitPreset) == explicitPreset)
         #expect(try roundTrip(explicitPreset).slug == "tunnel-2")
+        let encodedPresetJSON = String(decoding: try encoder.encode(explicitPreset), as: UTF8.self)
+        #expect(!encodedPresetJSON.contains("\"playCount\""))
 
         let explicitPlaylist = PresetPlaylist(
             id: "pl-12345678",

@@ -149,7 +149,6 @@ public final class PresetManager: @unchecked Sendable {
                     isFavorite: isFavorite,
                     isQuarantined: quarantineReason != nil,
                     quarantineReason: quarantineReason,
-                    playCount: storeSnapshot.playCounts[id] ?? 0,
                     tags: tags
                 )
                 discovered.append(Entry(info: info, fileURL: fileURL.standardizedFileURL))
@@ -621,12 +620,9 @@ public final class PresetManager: @unchecked Sendable {
 
     @discardableResult
     public func select(id: String, recordHistory: Bool = true) -> (info: PresetInfo, url: URL)? {
-        let result = stateBox.withLock { state -> ((PresetInfo, URL), PresetLibraryStoreData)? in
+        stateBox.withLock { state -> (PresetInfo, URL)? in
             guard let resolvedId = Self.resolvePresetIdLocked(id, in: state),
                   let idx = state.byId[resolvedId] else { return nil }
-            let updated = state.entries[idx].info.updating(playCount: state.entries[idx].info.playCount + 1)
-            state.entries[idx].info = updated
-            state.store.playCounts[resolvedId] = updated.playCount
             state.currentPresetId = resolvedId
             if recordHistory {
                 if state.historyIndex + 1 < state.history.count {
@@ -637,11 +633,9 @@ public final class PresetManager: @unchecked Sendable {
                 }
                 state.historyIndex = state.history.count - 1
             }
-            return ((updated, state.entries[idx].fileURL), state.store)
+            let entry = state.entries[idx]
+            return (entry.info, entry.fileURL)
         }
-        guard let result else { return nil }
-        PresetStore.save(result.1, to: storeURL)
-        return result.0
     }
 
     @discardableResult
@@ -1038,7 +1032,6 @@ private extension PresetInfo {
         isFavorite: Bool? = nil,
         isQuarantined: Bool? = nil,
         quarantineReason: String?? = nil,
-        playCount: Int? = nil,
         tags: [String]? = nil
     ) -> PresetInfo {
         PresetInfo(
@@ -1051,7 +1044,6 @@ private extension PresetInfo {
             isFavorite: isFavorite ?? self.isFavorite,
             isQuarantined: isQuarantined ?? self.isQuarantined,
             quarantineReason: quarantineReason ?? self.quarantineReason,
-            playCount: playCount ?? self.playCount,
             tags: tags ?? self.tags
         )
     }

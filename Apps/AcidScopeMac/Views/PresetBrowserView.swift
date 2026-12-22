@@ -1052,12 +1052,6 @@ struct PresetBrowserView: View {
             .buttonStyle(.plain)
             .help("Edit Tags")
 
-            if preset.playCount > 0 {
-                Text("\(preset.playCount)×")
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(palette.secondaryText)
-            }
-
             if let browsedPlaylist {
                 Button {
                     controller.removePresets([preset.id], fromPlaylist: browsedPlaylist.id)
