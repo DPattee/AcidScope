@@ -19,6 +19,7 @@ public final class PresetManager: @unchecked Sendable {
         var historyIndex: Int = -1
         var currentPresetId: String?
         var isShuffled: Bool = false
+        var activePersistentFolders: [String: URL] = [:]
         var store: PresetLibraryStoreData
     }
 
@@ -55,12 +56,20 @@ public final class PresetManager: @unchecked Sendable {
 
     deinit {
         watcher?.stop()
+        let active = stateBox.withLock { state -> [URL] in
+            let urls = Array(state.activePersistentFolders.values)
+            state.activePersistentFolders.removeAll()
+            return urls
+        }
+        for url in active {
+            accessProvider.endPersistentAccess(for: url)
+        }
     }
 
     // MARK: - Discovery & Rescan
 
     public var userFolders: [URL] {
-        stateBox.withLock { $0.store.userFolders.map { URL(fileURLWithPath: $0, isDirectory: true) } }
+        accessProvider.currentFolders()
     }
 
     public var totalCount: Int {
@@ -86,34 +95,25 @@ public final class PresetManager: @unchecked Sendable {
     @discardableResult
     public func rescan() -> PresetRescanResponse {
         let storeSnapshot = stateBox.withLock { $0.store }
-        var roots: [(label: String, url: URL)] = []
-        if let bundledFolder, FileManager.default.fileExists(atPath: bundledFolder.path) {
-            roots.append(("Starter", bundledFolder))
-        }
-        for folderPath in storeSnapshot.userFolders {
-            let url = URL(fileURLWithPath: folderPath, isDirectory: true).standardizedFileURL
-            if FileManager.default.fileExists(atPath: url.path) {
-                roots.append((url.lastPathComponent, url))
-            }
-        }
-
+        let configuredUserFolders = accessProvider.currentFolders()
         var discovered: [Entry] = []
         var seenIds = Set<String>()
         let fm = FileManager.default
 
-        for (rootLabel, rootURL) in roots {
+        func scanRoot(label rootLabel: String, url rootURL: URL) {
+            let standardizedRoot = rootURL.standardizedFileURL
             guard let enumerator = fm.enumerator(
-                at: rootURL,
+                at: standardizedRoot,
                 includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
                 options: [.skipsHiddenFiles]
-            ) else { continue }
+            ) else { return }
 
             for case let fileURL as URL in enumerator {
                 guard fileURL.pathExtension.lowercased() == "milk" else { continue }
                 guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
                       values.isRegularFile == true else { continue }
 
-                let canonicalRoot = rootURL.path
+                let canonicalRoot = standardizedRoot.path
                 let canonicalFile = fileURL.standardizedFileURL.path
                 let relativePath: String
                 if canonicalFile.hasPrefix(canonicalRoot) {
@@ -146,6 +146,18 @@ public final class PresetManager: @unchecked Sendable {
             }
         }
 
+        if let bundledFolder, fm.fileExists(atPath: bundledFolder.path) {
+            scanRoot(label: "Starter", url: bundledFolder)
+        }
+        for folderURL in configuredUserFolders {
+            try? accessProvider.withAccessSync(to: folderURL) { accessibleURL in
+                let standardized = accessibleURL.standardizedFileURL
+                if fm.fileExists(atPath: standardized.path) {
+                    scanRoot(label: standardized.lastPathComponent, url: standardized)
+                }
+            }
+        }
+
         discovered.sort { lhs, rhs in
             if lhs.info.folder != rhs.info.folder {
                 return lhs.info.folder.localizedCaseInsensitiveCompare(rhs.info.folder) == .orderedAscending
@@ -171,8 +183,45 @@ public final class PresetManager: @unchecked Sendable {
             return discovered.filter { !previousIds.contains($0.info.id) }.count
         }
 
-        watcher?.watch(directories: storeSnapshot.userFolders.map { URL(fileURLWithPath: $0, isDirectory: true) })
+        updateWatchedDirectories(for: configuredUserFolders)
         return PresetRescanResponse(totalCount: discovered.count, addedCount: addedCount)
+    }
+
+    private func updateWatchedDirectories(for folders: [URL]) {
+        guard let watcher else { return }
+        let desired = Dictionary(
+            uniqueKeysWithValues: folders.map { ($0.standardizedFileURL.path, $0.standardizedFileURL) }
+        )
+        let currentPaths = stateBox.withLock { Set($0.activePersistentFolders.keys) }
+        let desiredPaths = Set(desired.keys)
+
+        let toRemove = currentPaths.subtracting(desiredPaths)
+        var removedURLs: [URL] = []
+        if !toRemove.isEmpty {
+            removedURLs = stateBox.withLock { state in
+                toRemove.compactMap { state.activePersistentFolders.removeValue(forKey: $0) }
+            }
+        }
+        for url in removedURLs {
+            accessProvider.endPersistentAccess(for: url)
+        }
+
+        let toAdd = desiredPaths.subtracting(currentPaths)
+        var newlyAccessed: [String: URL] = [:]
+        for path in toAdd {
+            if let folder = desired[path],
+               let accessible = accessProvider.beginPersistentAccess(to: folder) {
+                newlyAccessed[path] = accessible
+            }
+        }
+
+        let watchedURLs = stateBox.withLock { state -> [URL] in
+            for (path, url) in newlyAccessed {
+                state.activePersistentFolders[path] = url
+            }
+            return state.activePersistentFolders.keys.sorted().compactMap { state.activePersistentFolders[$0] }
+        }
+        watcher.watch(directories: watchedURLs)
     }
 
     public func addUserFolder(_ url: URL) async throws -> PresetRescanResponse {

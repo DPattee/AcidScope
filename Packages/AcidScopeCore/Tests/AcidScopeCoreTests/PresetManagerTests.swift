@@ -150,4 +150,96 @@ struct PresetManagerTests {
         }
         #expect(updated.withLock { $0 }, "Expected live FSEvents rescan to discover LiveAdded.milk without deadlocking")
     }
+
+    @Test func presetManagerRoutesScanningAndWatchingThroughAccessProvider() async throws {
+        final class MockPresetFolderAccessProvider: PresetFolderAccessProvider, @unchecked Sendable {
+            struct State: Sendable {
+                var folders: [URL] = []
+                var addCount = 0
+                var removeCount = 0
+                var withAccessSyncCount = 0
+                var beginPersistentCount = 0
+                var endPersistentCount = 0
+            }
+            let stateBox = Mutex<State>(State())
+
+            func configuredFolders() async -> [URL] {
+                currentFolders()
+            }
+
+            func currentFolders() -> [URL] {
+                stateBox.withLock { $0.folders }
+            }
+
+            func addFolder(_ url: URL) async throws {
+                let std = url.standardizedFileURL
+                stateBox.withLock { state in
+                    state.addCount += 1
+                    if !state.folders.contains(std) {
+                        state.folders.append(std)
+                    }
+                }
+            }
+
+            func removeFolder(_ url: URL) async throws {
+                let std = url.standardizedFileURL
+                stateBox.withLock { state in
+                    state.removeCount += 1
+                    state.folders.removeAll { $0 == std }
+                }
+            }
+
+            func withAccess<T: Sendable>(to folder: URL, _ operation: @Sendable (URL) async throws -> T) async throws -> T {
+                try await operation(folder)
+            }
+
+            func withAccessSync<T>(to folder: URL, _ operation: (URL) throws -> T) throws -> T {
+                stateBox.withLock { $0.withAccessSyncCount += 1 }
+                return try operation(folder)
+            }
+
+            func beginPersistentAccess(to folder: URL) -> URL? {
+                stateBox.withLock { $0.beginPersistentCount += 1 }
+                return folder
+            }
+
+            func endPersistentAccess(for folder: URL) {
+                stateBox.withLock { $0.endPersistentCount += 1 }
+            }
+        }
+
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("acidscope-provider-test-\(UUID().uuidString)", isDirectory: true)
+        let folder = tempRoot.appendingPathComponent("UserPack", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let sampleMilk = try Data(contentsOf: Self.repoPresetsDir().appendingPathComponent("AcidScope - Neon Oscilloscope.milk"))
+        try sampleMilk.write(to: folder.appendingPathComponent("Custom - ProviderTest.milk"))
+        let storeURL = tempRoot.appendingPathComponent("store.json")
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let mock = MockPresetFolderAccessProvider()
+        do {
+            let manager = PresetManager(
+                bundledFolder: nil,
+                storeURL: storeURL,
+                accessProvider: mock,
+                enableFileWatcher: true
+            )
+            _ = try await manager.addUserFolder(folder)
+            #expect(manager.list().contains { $0.fileName == "Custom - ProviderTest.milk" })
+            #expect(manager.userFolders == [folder.standardizedFileURL])
+
+            let afterAdd = mock.stateBox.withLock { $0 }
+            #expect(afterAdd.addCount == 1)
+            #expect(afterAdd.withAccessSyncCount >= 1)
+            #expect(afterAdd.beginPersistentCount == 1)
+            #expect(afterAdd.endPersistentCount == 0)
+
+            _ = try await manager.removeUserFolder(folder)
+            #expect(manager.list().isEmpty)
+            let afterRemove = mock.stateBox.withLock { $0 }
+            #expect(afterRemove.removeCount == 1)
+            #expect(afterRemove.endPersistentCount == 1)
+        }
+    }
 }
