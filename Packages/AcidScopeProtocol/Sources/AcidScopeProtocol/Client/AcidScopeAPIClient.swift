@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 public enum AcidScopeClientError: Error, Equatable, Sendable {
     case unauthorized(APIErrorResponse?)
@@ -163,6 +166,7 @@ public struct AcidScopeAPIClient: Sendable {
 
     // MARK: - WebSocket
 
+    #if canImport(Darwin)
     public func makeWebSocketTask() throws -> URLSessionWebSocketTask {
         guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
             throw AcidScopeClientError.invalidURL(baseURL.absoluteString)
@@ -179,6 +183,7 @@ public struct AcidScopeAPIClient: Sendable {
         }
         return session.webSocketTask(with: request)
     }
+    #endif
 
     // MARK: - Internals
 

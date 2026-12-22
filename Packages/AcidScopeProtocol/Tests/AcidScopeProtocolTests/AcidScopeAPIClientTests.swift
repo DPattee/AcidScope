@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 import Testing
 @testable import AcidScopeProtocol
 
@@ -160,6 +163,7 @@ struct AcidScopeAPIClientTests {
         }
     }
 
+    #if canImport(Darwin)
     @Test func webSocketTaskUsesWSAndBearerHeader() throws {
         let client = makeClient(token: "ws-token")
         let task = try client.makeWebSocketTask()
@@ -168,4 +172,5 @@ struct AcidScopeAPIClientTests {
         #expect(task.originalRequest?.url?.path == "/api/v1/ws")
         #expect(task.originalRequest?.value(forHTTPHeaderField: "Authorization") == "Bearer ws-token")
     }
+    #endif
 }
