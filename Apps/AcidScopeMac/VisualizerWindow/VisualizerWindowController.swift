@@ -73,6 +73,7 @@ private struct VisualizerRootView: View {
     @Bindable var controller: AcidScopeAppController
     let onDrawableSizeChanged: @MainActor @Sendable (CGSize, NSScreen?) -> Void
     let onDidPresentFrame: @Sendable () -> Void
+    let onVisibilityChanged: @MainActor @Sendable (Bool) -> Void
 
     var body: some View {
         ZStack {
@@ -81,7 +82,8 @@ private struct VisualizerRootView: View {
                 scalingMode: controller.aspectScalingMode,
                 targetFPS: controller.localVideo.fps,
                 onDrawableSizeChanged: onDrawableSizeChanged,
-                onDidPresentFrame: onDidPresentFrame
+                onDidPresentFrame: onDidPresentFrame,
+                onVisibilityChanged: onVisibilityChanged
             )
             RetroHUDOverlayView(controller: controller)
         }
@@ -126,6 +128,9 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
             },
             onDidPresentFrame: {
                 renderCoordinator?.notifyDisplayVSync()
+            },
+            onVisibilityChanged: { [weak controller] visible in
+                controller?.setVisualizerVisible(visible)
             }
         )
 
@@ -144,6 +149,7 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
         window?.makeKeyAndOrderFront(nil)
         installEventMonitors()
         controller.setVisualizerDisplaySyncActive(true)
+        controller.setVisualizerVisible(true)
         syncCurrentViewport(immediate: true)
     }
 
@@ -152,6 +158,7 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
         showCursorIfNeeded()
         removeEventMonitors()
         controller.setVisualizerDisplaySyncActive(false)
+        controller.setVisualizerVisible(false)
         window?.orderOut(nil)
     }
 
@@ -250,7 +257,9 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
         guard let window else { return }
-        controller.setVisualizerDisplaySyncActive(window.isVisible && window.occlusionState.contains(.visible))
+        let visible = window.isVisible && window.occlusionState.contains(.visible)
+        controller.setVisualizerDisplaySyncActive(visible)
+        controller.setVisualizerVisible(visible)
     }
 
     func windowDidChangeScreen(_ notification: Notification) {

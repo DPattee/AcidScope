@@ -13,6 +13,7 @@ public final class RenderCoordinator: @unchecked Sendable {
         case resize(width: Int, height: Int)
         case setTargetFPS(Int)
         case setPaused(Bool)
+        case setIdle(Bool)
         case stop
     }
 
@@ -167,6 +168,10 @@ public final class RenderCoordinator: @unchecked Sendable {
         enqueue(.setPaused(paused))
     }
 
+    public func setIdle(_ idle: Bool) {
+        enqueue(.setIdle(idle))
+    }
+
     public func setDisplaySyncActive(_ active: Bool) {
         wakeCondition.lock()
         displaySyncActive = active
@@ -225,6 +230,8 @@ public final class RenderCoordinator: @unchecked Sendable {
 
         var targetFPS = initialFPS
         var isPaused = false
+        var isIdle = false
+        var emittedIdleMetrics = false
         var shouldStop = false
         var scratchPCM = [Float](repeating: 0, count: 2_048 * 2)
 
@@ -263,6 +270,11 @@ public final class RenderCoordinator: @unchecked Sendable {
                     engine.setFPS(fps)
                 case .setPaused(let paused):
                     isPaused = paused
+                case .setIdle(let idle):
+                    isIdle = idle
+                    if !idle {
+                        emittedIdleMetrics = false
+                    }
                 case .stop:
                     shouldStop = true
                 }
@@ -281,13 +293,26 @@ public final class RenderCoordinator: @unchecked Sendable {
                 }
             }
 
-            if isPaused {
+            if isPaused || isIdle {
+                if isIdle && !emittedIdleMetrics {
+                    let idleMetrics = RenderMetrics(
+                        renderFps: 0,
+                        gpuFrameMs: 0,
+                        ndiReceiverCount: 0,
+                        droppedFrames: droppedFrames
+                    )
+                    callbacksBox.withLock { $0.onMetrics }?(idleMetrics)
+                    framesInWindow = 0
+                    gpuMsAccum = 0
+                    emittedIdleMetrics = true
+                }
                 wakeCondition.lock()
-                if !hasPendingCommands {
-                    wakeCondition.wait(until: Date(timeIntervalSinceNow: 0.05))
+                while !hasPendingCommands {
+                    wakeCondition.wait()
                 }
                 wakeCondition.unlock()
                 nextFrameDeadline = DispatchTime.now().uptimeNanoseconds
+                lastMetricsTime = nextFrameDeadline
                 continue
             }
 
@@ -305,9 +330,10 @@ public final class RenderCoordinator: @unchecked Sendable {
                     guard let base = buf.baseAddress else {
                         return AudioLevels(rmsL: 0, rmsR: 0, peakL: 0, peakR: 0, bass: 0, mid: 0, treble: 0, isSilent: true)
                     }
-                    return audioRouter.process(samples: base, frameCount: readFrames, sampleRate: sr)
+                    let computed = audioRouter.process(samples: base, frameCount: readFrames, sampleRate: sr)
+                    engine.addPCMStereo(base, frameCount: readFrames)
+                    return computed
                 }
-                engine.addPCMStereo(Array(scratchPCM.prefix(readFrames * 2)))
             } else {
                 levels = AudioLevels(rmsL: 0, rmsR: 0, peakL: 0, peakR: 0, bass: 0, mid: 0, treble: 0, isSilent: true)
             }

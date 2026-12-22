@@ -98,6 +98,9 @@ public final class AcidScopeAppController {
     public private(set) var renderHeight: Int = 720
     public var aspectScalingMode: AspectScalingMode = .aspectFill
     public var isVisualizerOpen: Bool = false
+    public private(set) var isControlPreviewVisible: Bool = false
+    public private(set) var isVisualizerVisible: Bool = false
+    public var isRenderIdle: Bool { !isControlPreviewVisible && !isVisualizerVisible }
     public var hudVisible: Bool = false
     public var lastError: String?
     public var presetToastID: Int = 0
@@ -460,11 +463,29 @@ public final class AcidScopeAppController {
             fps: localVideo.fps
         )
         if !open {
+            isVisualizerVisible = false
             renderCoordinator?.setDisplaySyncActive(false)
             applyResolvedRenderSize(immediate: true)
+            updateRenderIdleState()
         }
         updateDisplaySleepAssertion()
         onToggleVisualizerWindow?(open)
+    }
+
+    public func setControlPreviewVisible(_ visible: Bool) {
+        guard isControlPreviewVisible != visible else { return }
+        isControlPreviewVisible = visible
+        updateRenderIdleState()
+    }
+
+    public func setVisualizerVisible(_ visible: Bool) {
+        guard isVisualizerVisible != visible else { return }
+        isVisualizerVisible = visible
+        updateRenderIdleState()
+    }
+
+    private func updateRenderIdleState() {
+        renderCoordinator?.setIdle(isRenderIdle)
     }
 
     public func setDisplayMode(_ mode: LocalDisplayMode, displayId: String? = nil) {

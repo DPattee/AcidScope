@@ -27,7 +27,9 @@ final class DisplaySyncedMTKView: MTKView {
         }
     }
     var onViewportChanged: ((CGSize, NSScreen?) -> Void)?
+    var onVisibilityChanged: (@MainActor @Sendable (Bool) -> Void)?
 
+    private var lastReportedVisibility: Bool?
     nonisolated(unsafe) private var displayLink: CADisplayLink?
     nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
     private lazy var proxy = DisplayLinkProxy(view: self)
@@ -82,6 +84,7 @@ final class DisplaySyncedMTKView: MTKView {
         } else {
             invalidateDisplayLink()
         }
+        reportVisibilityIfChanged()
     }
 
     override func viewDidChangeBackingProperties() {
@@ -165,6 +168,15 @@ final class DisplaySyncedMTKView: MTKView {
     private func updateDisplayLinkPauseState() {
         let visible = window?.occlusionState.contains(.visible) ?? false
         displayLink?.isPaused = !visible
+        reportVisibilityIfChanged()
+    }
+
+    private func reportVisibilityIfChanged() {
+        let visible = (window != nil) && (window?.occlusionState.contains(.visible) == true)
+        if lastReportedVisibility != visible {
+            lastReportedVisibility = visible
+            onVisibilityChanged?(visible)
+        }
     }
 
     private func rebuildDisplayLink() {
@@ -192,6 +204,7 @@ struct MetalPreviewView: NSViewRepresentable {
     let targetFPS: Int
     var onDrawableSizeChanged: (@MainActor @Sendable (CGSize, NSScreen?) -> Void)? = nil
     var onDidPresentFrame: (@Sendable () -> Void)? = nil
+    var onVisibilityChanged: (@MainActor @Sendable (Bool) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
@@ -209,6 +222,7 @@ struct MetalPreviewView: NSViewRepresentable {
         )
         view.targetFPS = targetFPS
         view.onViewportChanged = onDrawableSizeChanged
+        view.onVisibilityChanged = onVisibilityChanged
         view.delegate = context.coordinator.renderer
         return view
     }
@@ -216,6 +230,7 @@ struct MetalPreviewView: NSViewRepresentable {
     func updateNSView(_ nsView: DisplaySyncedMTKView, context: Context) {
         nsView.targetFPS = targetFPS
         nsView.onViewportChanged = onDrawableSizeChanged
+        nsView.onVisibilityChanged = onVisibilityChanged
         context.coordinator.renderer?.scalingMode = scalingMode
     }
 

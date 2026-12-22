@@ -289,4 +289,57 @@ struct RenderPipelineTests {
         #expect(errorBox.withLock { $0 } == nil)
         #expect(saw4K, "Expected published IOSurface texture resized cleanly to 3840x2160")
     }
+
+    @Test func idleModeHaltsRenderingAndResumesCleanly() async throws {
+        guard let pool = IOSurfacePool() else {
+            Issue.record("No Metal device available")
+            return
+        }
+        let ring = LockFreeAudioRingBuffer(capacityFrames: 4_096)
+        let router = AudioRouter()
+        let coordinator = RenderCoordinator(
+            surfacePool: pool,
+            ringBuffer: ring,
+            audioRouter: router,
+            width: 256,
+            height: 256,
+            targetFPS: 60
+        )
+
+        let metricsBox = Mutex<RenderMetrics?>(nil)
+        coordinator.onMetrics = { m in
+            metricsBox.withLock { $0 = m }
+        }
+
+        try coordinator.start()
+        defer { coordinator.stop() }
+
+        let presetURL = Self.repoPresetsDir().appendingPathComponent("AcidScope - Neon Oscilloscope.milk")
+        coordinator.loadPreset(at: presetURL.path, transition: .hard)
+        try await Task.sleep(for: .milliseconds(150))
+
+        guard let beforeIdle = pool.latestTexture() else {
+            Issue.record("Expected published texture before entering idle mode")
+            return
+        }
+
+        coordinator.setIdle(true)
+        try await Task.sleep(for: .milliseconds(150))
+        let idleMetrics = metricsBox.withLock { $0 }
+        #expect(idleMetrics?.renderFps == 0)
+
+        let slotAtIdle = pool.latestTexture()?.slot
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(pool.latestTexture()?.slot == slotAtIdle)
+
+        // Resume rendering cleanly
+        coordinator.setIdle(false)
+        try await Task.sleep(for: .milliseconds(200))
+        guard let afterResume = pool.latestTexture() else {
+            Issue.record("Expected published texture after resuming from idle mode")
+            return
+        }
+        #expect(afterResume.generation >= beforeIdle.generation)
+        #expect(afterResume.slot != slotAtIdle)
+    }
 }

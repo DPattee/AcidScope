@@ -35,7 +35,10 @@ struct ControlWindowView: View {
                 MetalPreviewView(
                     surfacePool: controller.surfacePool,
                     scalingMode: controller.aspectScalingMode,
-                    targetFPS: 30
+                    targetFPS: 30,
+                    onVisibilityChanged: { visible in
+                        controller.setControlPreviewVisible(visible)
+                    }
                 )
                 .frame(width: 240, height: 135)
                 .clipShape(RoundedRectangle(cornerRadius: 6))

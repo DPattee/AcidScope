@@ -119,6 +119,11 @@ public final class ProjectMOffscreenEngine: @unchecked Sendable {
         }
     }
 
+    public func addPCMStereo(_ samples: UnsafePointer<Float>, frameCount: Int) {
+        guard frameCount > 0 else { return }
+        acidscope_pm_add_pcm_float_stereo(ctx, samples, UInt32(frameCount))
+    }
+
     public func setFPS(_ fps: Int) {
         acidscope_pm_set_fps(ctx, Int32(fps))
     }
