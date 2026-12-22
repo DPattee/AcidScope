@@ -612,14 +612,28 @@ public final class AcidScopeAppController {
             hudMode: localVideo.hudMode,
             fps: localVideo.fps
         )
-        if !open {
+        if open {
+            if localVideo.mode == .fullscreen || localVideo.mode == .borderlessFullscreen,
+               let target = screen(for: localVideo.displayId) {
+                let scale = target.backingScaleFactor
+                lastVisualizerDrawableSize = CGSize(
+                    width: target.frame.width * scale,
+                    height: target.frame.height * scale
+                )
+                lastVisualizerNativeDisplaySize = RenderResolutionResolver.nativePixelSize(for: target)
+                applyResolvedRenderSize(immediate: true)
+            }
+            updateDisplaySleepAssertion()
+            onToggleVisualizerWindow?(true)
+            onApplyVisualizerMode?(localVideo.mode, localVideo.displayId)
+        } else {
             isVisualizerVisible = false
             renderCoordinator?.setDisplaySyncActive(false)
             applyResolvedRenderSize(immediate: true)
             updateRenderIdleState()
+            updateDisplaySleepAssertion()
+            onToggleVisualizerWindow?(false)
         }
-        updateDisplaySleepAssertion()
-        onToggleVisualizerWindow?(open)
     }
 
     public func setControlPreviewVisible(_ visible: Bool) {
@@ -664,6 +678,18 @@ public final class AcidScopeAppController {
         updateDisplaySleepAssertion()
         persistAppSettings()
         onApplyVisualizerMode?(mode, targetDisplay)
+    }
+
+    public func recordLocalDisplayMode(_ mode: LocalDisplayMode) {
+        guard localVideo.mode != mode else { return }
+        localVideo = LocalVideoState(
+            enabled: isVisualizerOpen,
+            mode: mode,
+            displayId: localVideo.displayId,
+            hudMode: localVideo.hudMode,
+            fps: localVideo.fps
+        )
+        persistAppSettings()
     }
 
     public func setRenderResolutionPreset(_ preset: RenderResolutionPreset) {

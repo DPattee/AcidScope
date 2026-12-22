@@ -92,9 +92,16 @@ private struct VisualizerRootView: View {
 }
 
 @MainActor
+private final class VisualizerWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
+@MainActor
 final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
     private let controller: AcidScopeAppController
     private var borderlessActive = false
+    private var pendingModeAfterExitFullScreen: (mode: LocalDisplayMode, displayId: String?)?
     private var savedWindowFrame: NSRect?
     private var savedStyleMask: NSWindow.StyleMask?
     private var savedLevel: NSWindow.Level?
@@ -106,7 +113,7 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
     init(controller: AcidScopeAppController) {
         self.controller = controller
 
-        let window = NSWindow(
+        let window = VisualizerWindow(
             contentRect: NSRect(x: 160, y: 120, width: 1280, height: 720),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
@@ -117,6 +124,7 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
         window.isReleasedWhenClosed = false
         window.collectionBehavior = [.fullScreenPrimary]
         window.minSize = NSSize(width: 480, height: 270)
+        window.acceptsMouseMovedEvents = true
 
         let renderCoordinator = controller.renderCoordinator
         let rootView = VisualizerRootView(
@@ -154,6 +162,7 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func closeVisualizer() {
+        pendingModeAfterExitFullScreen = nil
         exitBorderlessFullscreenIfNeeded()
         showCursorIfNeeded()
         removeEventMonitors()
@@ -171,10 +180,13 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
         switch mode {
         case .windowed:
             if window.styleMask.contains(.fullScreen) {
+                pendingModeAfterExitFullScreen = (mode: .windowed, displayId: displayId)
                 window.toggleFullScreen(nil)
+                return
             }
+            pendingModeAfterExitFullScreen = nil
             exitBorderlessFullscreenIfNeeded()
-            if let target = controller.screen(for: displayId) {
+            if let target = controller.screen(for: displayId), window.screen != target {
                 let frame = target.visibleFrame
                 let w = min(1280.0, frame.width * 0.8)
                 let h = min(720.0, frame.height * 0.8)
@@ -187,12 +199,19 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
                     ),
                     display: true
                 )
+                syncCurrentViewport(immediate: true)
             }
             showCursorIfNeeded()
 
         case .fullscreen:
+            pendingModeAfterExitFullScreen = nil
             exitBorderlessFullscreenIfNeeded()
             if let target = controller.screen(for: displayId), window.screen != target {
+                if window.styleMask.contains(.fullScreen) {
+                    pendingModeAfterExitFullScreen = (mode: .fullscreen, displayId: displayId)
+                    window.toggleFullScreen(nil)
+                    return
+                }
                 let frame = target.visibleFrame
                 let w = min(window.frame.width, frame.width * 0.9)
                 let h = min(window.frame.height, frame.height * 0.9)
@@ -213,13 +232,17 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
 
         case .borderlessFullscreen:
             if window.styleMask.contains(.fullScreen) {
+                pendingModeAfterExitFullScreen = (mode: .borderlessFullscreen, displayId: displayId)
                 window.toggleFullScreen(nil)
+                return
             }
+            pendingModeAfterExitFullScreen = nil
             enterBorderlessFullscreen(on: controller.screen(for: displayId))
         }
     }
 
     func windowWillClose(_ notification: Notification) {
+        pendingModeAfterExitFullScreen = nil
         exitBorderlessFullscreenIfNeeded()
         showCursorIfNeeded()
         removeEventMonitors()
@@ -228,31 +251,26 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowDidEnterFullScreen(_ notification: Notification) {
-        if controller.localVideo.mode != .fullscreen {
-            controller.localVideo = LocalVideoState(
-                enabled: true,
-                mode: .fullscreen,
-                displayId: controller.localVideo.displayId,
-                hudMode: controller.localVideo.hudMode,
-                fps: controller.localVideo.fps
-            )
-        }
+        controller.recordLocalDisplayMode(.fullscreen)
         syncCurrentViewport(immediate: true)
         scheduleCursorHide()
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
-        if !borderlessActive && controller.localVideo.mode == .fullscreen {
-            controller.localVideo = LocalVideoState(
-                enabled: controller.isVisualizerOpen,
-                mode: .windowed,
-                displayId: controller.localVideo.displayId,
-                hudMode: controller.localVideo.hudMode,
-                fps: controller.localVideo.fps
-            )
+        if let pending = pendingModeAfterExitFullScreen {
+            pendingModeAfterExitFullScreen = nil
+            apply(mode: pending.mode, displayId: pending.displayId)
+            return
+        }
+        if !borderlessActive {
+            controller.recordLocalDisplayMode(.windowed)
         }
         syncCurrentViewport(immediate: true)
         showCursorIfNeeded()
+    }
+
+    func windowDidFailToExitFullScreen(_ window: NSWindow, error: any Error) {
+        pendingModeAfterExitFullScreen = nil
     }
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
@@ -292,6 +310,7 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
         window.level = .screenSaver
         window.setFrame(target.frame, display: true)
         window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(window.contentView)
         syncCurrentViewport(immediate: true)
         scheduleCursorHide()
     }
@@ -304,6 +323,7 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
         if let savedWindowFrame {
             window.setFrame(savedWindowFrame, display: true)
         }
+        syncCurrentViewport(immediate: true)
         showCursorIfNeeded()
     }
 
@@ -314,7 +334,12 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
         guard borderlessActive || (window?.styleMask.contains(.fullScreen) == true) else { return }
         cursorHideTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.borderlessActive || (self.window?.styleMask.contains(.fullScreen) == true) else { return }
+                guard let self,
+                      let window = self.window,
+                      self.borderlessActive || window.styleMask.contains(.fullScreen),
+                      NSMouseInRect(NSEvent.mouseLocation, window.frame, false) else {
+                    return
+                }
                 if !self.isCursorHidden {
                     NSCursor.hide()
                     self.isCursorHidden = true
@@ -346,10 +371,14 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
         }
         if localMouseMonitor == nil {
             localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown]) { [weak self] event in
-                guard let self, event.window === self.window else { return event }
-                self.showCursorIfNeeded()
-                if self.borderlessActive || (self.window?.styleMask.contains(.fullScreen) == true) {
-                    self.scheduleCursorHide()
+                guard let self else { return event }
+                if event.window === self.window {
+                    self.showCursorIfNeeded()
+                    if self.borderlessActive || (self.window?.styleMask.contains(.fullScreen) == true) {
+                        self.scheduleCursorHide()
+                    }
+                } else if self.isCursorHidden {
+                    self.showCursorIfNeeded()
                 }
                 return event
             }
@@ -381,10 +410,7 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
         case 53: // Esc
             if borderlessActive {
                 exitBorderlessFullscreenIfNeeded()
-                controller.localVideo = LocalVideoState(
-                    enabled: true, mode: .windowed, displayId: controller.localVideo.displayId,
-                    hudMode: controller.localVideo.hudMode, fps: controller.localVideo.fps
-                )
+                controller.recordLocalDisplayMode(.windowed)
                 return true
             }
             if window?.styleMask.contains(.fullScreen) == true {

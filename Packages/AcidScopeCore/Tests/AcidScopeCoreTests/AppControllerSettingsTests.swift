@@ -56,4 +56,60 @@ struct AppControllerSettingsTests {
         #expect(controller2.localVideo.hudMode == .always)
         #expect(controller2.localVideo.fps == 120)
     }
+
+    @Test func setVisualizerOpenReappliesPersistedDisplayMode() {
+        let suiteName = "com.acidscope.tests.vizmode.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            Issue.record("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let expectedDisplayId = "test-display-uuid-42"
+        let controller1 = AcidScopeAppController(userDefaults: defaults)
+        controller1.setDisplayMode(.borderlessFullscreen, displayId: expectedDisplayId)
+
+        let controller2 = AcidScopeAppController(userDefaults: defaults)
+        var toggleCalls: [Bool] = []
+        var applyCalls: [(LocalDisplayMode, String?)] = []
+        controller2.onToggleVisualizerWindow = { toggleCalls.append($0) }
+        controller2.onApplyVisualizerMode = { mode, displayId in
+            applyCalls.append((mode, displayId))
+        }
+
+        controller2.setVisualizerOpen(true)
+        #expect(toggleCalls == [true])
+        #expect(applyCalls.count == 1)
+        #expect(applyCalls.first?.0 == .borderlessFullscreen)
+        #expect(applyCalls.first?.1 == expectedDisplayId)
+
+        controller2.setVisualizerOpen(false)
+        #expect(toggleCalls == [true, false])
+        #expect(applyCalls.count == 1)
+        #expect(controller2.localVideo.mode == .borderlessFullscreen)
+    }
+
+    @Test func recordLocalDisplayModeUpdatesAndPersistsWithoutReapplying() {
+        let suiteName = "com.acidscope.tests.recordmode.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            Issue.record("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let controller1 = AcidScopeAppController(userDefaults: defaults)
+        controller1.setDisplayMode(.borderlessFullscreen, displayId: "display-1")
+
+        var applyCalled = false
+        controller1.onApplyVisualizerMode = { _, _ in
+            applyCalled = true
+        }
+
+        controller1.recordLocalDisplayMode(.windowed)
+        #expect(applyCalled == false)
+        #expect(controller1.localVideo.mode == .windowed)
+
+        let controller2 = AcidScopeAppController(userDefaults: defaults)
+        #expect(controller2.localVideo.mode == .windowed)
+    }
 }
