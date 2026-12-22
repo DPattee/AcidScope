@@ -92,6 +92,18 @@ targets:
             echo "warning: ThirdParty/NDI/libndi.dylib not found; run Scripts/stage-ndi-sdk.sh"
           fi
         basedOnDependencyAnalysis: false
+      - name: Copy Third-Party Licenses
+        script: |
+          set -euo pipefail
+          LICENSES_DIR="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Licenses"
+          mkdir -p "$LICENSES_DIR"
+          PM_LICENSE="${SRCROOT}/ThirdParty/projectM/LICENSE.txt"
+          NDI_NOTICE="${SRCROOT}/ThirdParty/NDI/NOTICE.txt"
+          [ -f "$PM_LICENSE" ] || { echo "error: Missing $PM_LICENSE" >&2; exit 1; }
+          [ -f "$NDI_NOTICE" ] || { echo "error: Missing $NDI_NOTICE" >&2; exit 1; }
+          cp -f "$PM_LICENSE" "$LICENSES_DIR/libprojectM-LGPL-2.1.txt"
+          cp -f "$NDI_NOTICE" "$LICENSES_DIR/NDI-NOTICE.txt"
+        basedOnDependencyAnalysis: false
       - name: Stamp Build Version
         script: |
           "${SRCROOT}/Scripts/stamp-build-version.sh"
