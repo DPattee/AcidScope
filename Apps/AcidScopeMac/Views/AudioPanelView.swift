@@ -105,13 +105,16 @@ struct AudioPanelView: View {
                                 value: Binding(
                                     get: { controller.audioSettings.gainDb },
                                     set: { val in
-                                        controller.updateAudioSettings(
+                                        controller.updateAudioSettings { current in
                                             AudioSettings(
                                                 gainDb: val,
-                                                agcEnabled: controller.audioSettings.agcEnabled,
-                                                isMuted: controller.audioSettings.isMuted
+                                                agcEnabled: current.agcEnabled,
+                                                isMuted: current.isMuted,
+                                                bassSensitivity: current.bassSensitivity,
+                                                midSensitivity: current.midSensitivity,
+                                                trebleSensitivity: current.trebleSensitivity
                                             )
-                                        )
+                                        }
                                     }
                                 ),
                                 in: -24...24
@@ -126,32 +129,124 @@ struct AudioPanelView: View {
                             Toggle("Auto-Gain Control (AGC)", isOn: Binding(
                                 get: { controller.audioSettings.agcEnabled },
                                 set: { val in
-                                    controller.updateAudioSettings(
+                                    controller.updateAudioSettings { current in
                                         AudioSettings(
-                                            gainDb: controller.audioSettings.gainDb,
+                                            gainDb: current.gainDb,
                                             agcEnabled: val,
-                                            isMuted: controller.audioSettings.isMuted
+                                            isMuted: current.isMuted,
+                                            bassSensitivity: current.bassSensitivity,
+                                            midSensitivity: current.midSensitivity,
+                                            trebleSensitivity: current.trebleSensitivity
                                         )
-                                    )
+                                    }
                                 }
                             ))
                             Toggle("Mute", isOn: Binding(
                                 get: { controller.audioSettings.isMuted },
                                 set: { val in
-                                    controller.updateAudioSettings(
+                                    controller.updateAudioSettings { current in
                                         AudioSettings(
-                                            gainDb: controller.audioSettings.gainDb,
-                                            agcEnabled: controller.audioSettings.agcEnabled,
-                                            isMuted: val
+                                            gainDb: current.gainDb,
+                                            agcEnabled: current.agcEnabled,
+                                            isMuted: val,
+                                            bassSensitivity: current.bassSensitivity,
+                                            midSensitivity: current.midSensitivity,
+                                            trebleSensitivity: current.trebleSensitivity
                                         )
-                                    )
+                                    }
                                 }
                             ))
+
+                            Spacer()
+
+                            if hasCustomBandSensitivities {
+                                Button("Reset Bands") {
+                                    controller.updateAudioSettings { current in
+                                        AudioSettings(
+                                            gainDb: current.gainDb,
+                                            agcEnabled: current.agcEnabled,
+                                            isMuted: current.isMuted,
+                                            bassSensitivity: 1.0,
+                                            midSensitivity: 1.0,
+                                            trebleSensitivity: 1.0
+                                        )
+                                    }
+                                }
+                                .controlSize(.mini)
+                                .buttonStyle(.bordered)
+                            }
                         }
                         .font(.caption)
 
-                        VUMeterView(levels: controller.audioLevels, palette: palette)
+                        VUMeterView(levels: controller.audioLevels, palette: palette, showBandMonitors: false)
                             .padding(.top, 4)
+
+                        HStack(spacing: 12) {
+                            bandMonitorControl(
+                                label: "Bass",
+                                level: controller.audioLevels.bass,
+                                color: palette.vuLow,
+                                sensitivity: Binding(
+                                    get: { controller.audioSettings.bassSensitivity },
+                                    set: { val in
+                                        controller.updateAudioSettings { current in
+                                            AudioSettings(
+                                                gainDb: current.gainDb,
+                                                agcEnabled: current.agcEnabled,
+                                                isMuted: current.isMuted,
+                                                bassSensitivity: val,
+                                                midSensitivity: current.midSensitivity,
+                                                trebleSensitivity: current.trebleSensitivity
+                                            )
+                                        }
+                                    }
+                                ),
+                                palette: palette
+                            )
+                            bandMonitorControl(
+                                label: "Mid",
+                                level: controller.audioLevels.mid,
+                                color: palette.vuMid,
+                                sensitivity: Binding(
+                                    get: { controller.audioSettings.midSensitivity },
+                                    set: { val in
+                                        controller.updateAudioSettings { current in
+                                            AudioSettings(
+                                                gainDb: current.gainDb,
+                                                agcEnabled: current.agcEnabled,
+                                                isMuted: current.isMuted,
+                                                bassSensitivity: current.bassSensitivity,
+                                                midSensitivity: val,
+                                                trebleSensitivity: current.trebleSensitivity
+                                            )
+                                        }
+                                    }
+                                ),
+                                palette: palette
+                            )
+                            bandMonitorControl(
+                                label: "Treble",
+                                level: controller.audioLevels.treble,
+                                color: palette.tertiaryAccent,
+                                sensitivity: Binding(
+                                    get: { controller.audioSettings.trebleSensitivity },
+                                    set: { val in
+                                        controller.updateAudioSettings { current in
+                                            AudioSettings(
+                                                gainDb: current.gainDb,
+                                                agcEnabled: current.agcEnabled,
+                                                isMuted: current.isMuted,
+                                                bassSensitivity: current.bassSensitivity,
+                                                midSensitivity: current.midSensitivity,
+                                                trebleSensitivity: val
+                                            )
+                                        }
+                                    }
+                                ),
+                                palette: palette
+                            )
+                        }
+                        .padding(.top, 2)
                     }
                     .padding(6)
                 }
@@ -280,6 +375,54 @@ struct AudioPanelView: View {
                 ndiExtraIPsDraft = next
             }
         }
+    }
+
+    private var hasCustomBandSensitivities: Bool {
+        abs(controller.audioSettings.bassSensitivity - 1.0) > 0.01
+            || abs(controller.audioSettings.midSensitivity - 1.0) > 0.01
+            || abs(controller.audioSettings.trebleSensitivity - 1.0) > 0.01
+    }
+
+    private func bandMonitorControl(
+        label: String,
+        level: Double,
+        color: Color,
+        sensitivity: Binding<Double>,
+        palette: AcidScopePalette
+    ) -> some View {
+        let isCustom = abs(sensitivity.wrappedValue - 1.0) > 0.01
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                Text(label)
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(palette.secondaryText)
+                Spacer()
+                Text(String(format: "%.1f×", sensitivity.wrappedValue))
+                    .font(.system(size: 10, weight: isCustom ? .semibold : .regular, design: .monospaced))
+                    .foregroundStyle(isCustom ? color : palette.secondaryText)
+                    .onTapGesture(count: 2) {
+                        sensitivity.wrappedValue = 1.0
+                    }
+                    .help("Double-click to reset to 1.0×")
+            }
+
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 1.5)
+                        .fill(palette.meterTrack)
+                    RoundedRectangle(cornerRadius: 1.5)
+                        .fill(color.opacity(0.9))
+                        .frame(width: max(0, geo.size.width * min(max(level, 0), 1)))
+                }
+            }
+            .frame(height: 6)
+
+            Slider(value: sensitivity, in: 0.0...3.0, step: 0.1)
+                .controlSize(.small)
+                .tint(color)
+                .accessibilityLabel("\(label) Sensitivity")
+        }
+        .frame(maxWidth: .infinity)
     }
 
     private func sourceTabBar(palette: AcidScopePalette) -> some View {

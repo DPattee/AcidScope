@@ -66,4 +66,62 @@ struct AudioRouterTests {
         #expect(trebLevels.treble > trebLevels.bass)
         #expect(trebLevels.treble > trebLevels.mid)
     }
+
+    @Test func bandSensitivityScalesBandMetersAndPCMAndClamps() {
+        // Bass boost (2.0x) vs unity (1.0x) vs mute (0.0x)
+        let unityBassRouter = AudioRouter(initialSettings: AudioSettings(gainDb: 0, agcEnabled: false, isMuted: false, bassSensitivity: 1.0))
+        var unityBass = Self.sineStereo(freq: 80, amp: 0.2, frames: 4096)
+        let unityBassLevels = unityBass.withUnsafeMutableBufferPointer {
+            unityBassRouter.process(samples: $0.baseAddress!, frameCount: 4096)
+        }
+
+        let boostBassRouter = AudioRouter(initialSettings: AudioSettings(gainDb: 0, agcEnabled: false, isMuted: false, bassSensitivity: 2.0))
+        var boostBass = Self.sineStereo(freq: 80, amp: 0.2, frames: 4096)
+        let boostBassLevels = boostBass.withUnsafeMutableBufferPointer {
+            boostBassRouter.process(samples: $0.baseAddress!, frameCount: 4096)
+        }
+        #expect(boostBassLevels.bass > unityBassLevels.bass * 1.8)
+        #expect(boostBassLevels.rmsL > unityBassLevels.rmsL * 1.5)
+
+        let zeroBassRouter = AudioRouter(initialSettings: AudioSettings(gainDb: 0, agcEnabled: false, isMuted: false, bassSensitivity: 0.0))
+        var zeroBass = Self.sineStereo(freq: 80, amp: 0.2, frames: 4096)
+        let zeroBassLevels = zeroBass.withUnsafeMutableBufferPointer {
+            zeroBassRouter.process(samples: $0.baseAddress!, frameCount: 4096)
+        }
+        #expect(zeroBassLevels.bass == 0)
+
+        // Independent mid scaling (800 Hz)
+        let unityMidRouter = AudioRouter(initialSettings: AudioSettings(gainDb: 0, agcEnabled: false, isMuted: false, midSensitivity: 1.0))
+        var unityMid = Self.sineStereo(freq: 800, amp: 0.2, frames: 4096)
+        let unityMidLevels = unityMid.withUnsafeMutableBufferPointer {
+            unityMidRouter.process(samples: $0.baseAddress!, frameCount: 4096)
+        }
+
+        let boostMidRouter = AudioRouter(initialSettings: AudioSettings(gainDb: 0, agcEnabled: false, isMuted: false, midSensitivity: 2.0))
+        var boostMid = Self.sineStereo(freq: 800, amp: 0.2, frames: 4096)
+        let boostMidLevels = boostMid.withUnsafeMutableBufferPointer {
+            boostMidRouter.process(samples: $0.baseAddress!, frameCount: 4096)
+        }
+        #expect(boostMidLevels.mid > unityMidLevels.mid * 1.8)
+
+        // Independent treble scaling (6000 Hz)
+        let unityTrebRouter = AudioRouter(initialSettings: AudioSettings(gainDb: 0, agcEnabled: false, isMuted: false, trebleSensitivity: 1.0))
+        var unityTreb = Self.sineStereo(freq: 6_000, amp: 0.2, frames: 4096)
+        let unityTrebLevels = unityTreb.withUnsafeMutableBufferPointer {
+            unityTrebRouter.process(samples: $0.baseAddress!, frameCount: 4096)
+        }
+
+        let boostTrebRouter = AudioRouter(initialSettings: AudioSettings(gainDb: 0, agcEnabled: false, isMuted: false, trebleSensitivity: 2.0))
+        var boostTreb = Self.sineStereo(freq: 6_000, amp: 0.2, frames: 4096)
+        let boostTrebLevels = boostTreb.withUnsafeMutableBufferPointer {
+            boostTrebRouter.process(samples: $0.baseAddress!, frameCount: 4096)
+        }
+        #expect(boostTrebLevels.treble > unityTrebLevels.treble * 1.8)
+
+        // Out-of-range sensitivities clamp to [0.0, 3.0]
+        let clampedRouter = AudioRouter(initialSettings: AudioSettings(gainDb: 0, agcEnabled: false, isMuted: false, bassSensitivity: -1.0, midSensitivity: 10.0, trebleSensitivity: .nan))
+        #expect(clampedRouter.settings.bassSensitivity == 0.0)
+        #expect(clampedRouter.settings.midSensitivity == 3.0)
+        #expect(clampedRouter.settings.trebleSensitivity == 1.0)
+    }
 }

@@ -307,9 +307,12 @@ public final class AcidScopeAppController {
             self.playback = restoredPlayback
             self.presetManager.isShuffled = restoredPlayback.isShuffled
             let restoredAudioSettings = AudioSettings(
-                gainDb: min(max(saved.audioSettings.gainDb, -24.0), 24.0),
+                gainDb: saved.audioSettings.gainDb.isFinite ? min(max(saved.audioSettings.gainDb, -24.0), 24.0) : 0.0,
                 agcEnabled: saved.audioSettings.agcEnabled,
-                isMuted: saved.audioSettings.isMuted
+                isMuted: saved.audioSettings.isMuted,
+                bassSensitivity: saved.audioSettings.bassSensitivity.isFinite ? min(max(saved.audioSettings.bassSensitivity, 0.0), 3.0) : 1.0,
+                midSensitivity: saved.audioSettings.midSensitivity.isFinite ? min(max(saved.audioSettings.midSensitivity, 0.0), 3.0) : 1.0,
+                trebleSensitivity: saved.audioSettings.trebleSensitivity.isFinite ? min(max(saved.audioSettings.trebleSensitivity, 0.0), 3.0) : 1.0
             )
             self.audioSettings = restoredAudioSettings
             self.audioEngine.updateSettings(restoredAudioSettings)
@@ -841,23 +844,33 @@ public final class AcidScopeAppController {
 
     public func updateAudioSettings(_ settings: AudioSettings) {
         let clamped = AudioSettings(
-            gainDb: min(max(settings.gainDb, -24.0), 24.0),
+            gainDb: settings.gainDb.isFinite ? min(max(settings.gainDb, -24.0), 24.0) : 0.0,
             agcEnabled: settings.agcEnabled,
-            isMuted: settings.isMuted
+            isMuted: settings.isMuted,
+            bassSensitivity: settings.bassSensitivity.isFinite ? min(max(settings.bassSensitivity, 0.0), 3.0) : 1.0,
+            midSensitivity: settings.midSensitivity.isFinite ? min(max(settings.midSensitivity, 0.0), 3.0) : 1.0,
+            trebleSensitivity: settings.trebleSensitivity.isFinite ? min(max(settings.trebleSensitivity, 0.0), 3.0) : 1.0
         )
         audioSettings = clamped
         audioEngine.updateSettings(clamped)
         persistAppSettings()
     }
 
+    public func updateAudioSettings(_ transform: (AudioSettings) -> AudioSettings) {
+        updateAudioSettings(transform(audioSettings))
+    }
+
     public func toggleMute() {
-        updateAudioSettings(
+        updateAudioSettings { current in
             AudioSettings(
-                gainDb: audioSettings.gainDb,
-                agcEnabled: audioSettings.agcEnabled,
-                isMuted: !audioSettings.isMuted
+                gainDb: current.gainDb,
+                agcEnabled: current.agcEnabled,
+                isMuted: !current.isMuted,
+                bassSensitivity: current.bassSensitivity,
+                midSensitivity: current.midSensitivity,
+                trebleSensitivity: current.trebleSensitivity
             )
-        )
+        }
         triggerHUDToast()
     }
 

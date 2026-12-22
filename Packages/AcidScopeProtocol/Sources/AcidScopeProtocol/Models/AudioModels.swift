@@ -53,11 +53,43 @@ public struct AudioSettings: Codable, Equatable, Sendable {
     public let gainDb: Double
     public let agcEnabled: Bool
     public let isMuted: Bool
+    public let bassSensitivity: Double
+    public let midSensitivity: Double
+    public let trebleSensitivity: Double
 
-    public init(gainDb: Double = 0.0, agcEnabled: Bool = true, isMuted: Bool = false) {
+    public init(
+        gainDb: Double = 0.0,
+        agcEnabled: Bool = true,
+        isMuted: Bool = false,
+        bassSensitivity: Double = 1.0,
+        midSensitivity: Double = 1.0,
+        trebleSensitivity: Double = 1.0
+    ) {
         self.gainDb = gainDb
         self.agcEnabled = agcEnabled
         self.isMuted = isMuted
+        self.bassSensitivity = bassSensitivity
+        self.midSensitivity = midSensitivity
+        self.trebleSensitivity = trebleSensitivity
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case gainDb
+        case agcEnabled
+        case isMuted
+        case bassSensitivity
+        case midSensitivity
+        case trebleSensitivity
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.gainDb = try container.decode(Double.self, forKey: .gainDb)
+        self.agcEnabled = try container.decode(Bool.self, forKey: .agcEnabled)
+        self.isMuted = try container.decode(Bool.self, forKey: .isMuted)
+        self.bassSensitivity = try container.decodeIfPresent(Double.self, forKey: .bassSensitivity) ?? 1.0
+        self.midSensitivity = try container.decodeIfPresent(Double.self, forKey: .midSensitivity) ?? 1.0
+        self.trebleSensitivity = try container.decodeIfPresent(Double.self, forKey: .trebleSensitivity) ?? 1.0
     }
 }
 
@@ -162,11 +194,24 @@ public struct AudioSettingsPatchRequest: Codable, Equatable, Sendable {
     public let gainDb: Double?
     public let agcEnabled: Bool?
     public let isMuted: Bool?
+    public let bassSensitivity: Double?
+    public let midSensitivity: Double?
+    public let trebleSensitivity: Double?
 
-    public init(gainDb: Double? = nil, agcEnabled: Bool? = nil, isMuted: Bool? = nil) {
+    public init(
+        gainDb: Double? = nil,
+        agcEnabled: Bool? = nil,
+        isMuted: Bool? = nil,
+        bassSensitivity: Double? = nil,
+        midSensitivity: Double? = nil,
+        trebleSensitivity: Double? = nil
+    ) {
         self.gainDb = gainDb
         self.agcEnabled = agcEnabled
         self.isMuted = isMuted
+        self.bassSensitivity = bassSensitivity
+        self.midSensitivity = midSensitivity
+        self.trebleSensitivity = trebleSensitivity
     }
 }
 

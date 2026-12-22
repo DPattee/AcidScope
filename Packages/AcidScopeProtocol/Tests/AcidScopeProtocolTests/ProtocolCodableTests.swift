@@ -121,6 +121,33 @@ struct ProtocolCodableTests {
         #expect(try roundTrip(PlaybackPatchRequest(isPresetLocked: true, hardCutSensitivity: 2.8, hardCutDurationSec: 15.0, meshWidth: 48)) == PlaybackPatchRequest(isPresetLocked: true, hardCutSensitivity: 2.8, hardCutDurationSec: 15.0, meshWidth: 48))
         #expect(try roundTrip(AudioSourceSelectRequest(type: .appTap, identifier: "com.apple.Music", channelOffset: 0)) == AudioSourceSelectRequest(type: .appTap, identifier: "com.apple.Music", channelOffset: 0))
         #expect(try roundTrip(AudioSettingsPatchRequest(gainDb: -3.5, agcEnabled: false, isMuted: true)) == AudioSettingsPatchRequest(gainDb: -3.5, agcEnabled: false, isMuted: true))
+        let bandSettings = AudioSettings(
+            gainDb: 2.0,
+            agcEnabled: true,
+            isMuted: false,
+            bassSensitivity: 1.8,
+            midSensitivity: 0.7,
+            trebleSensitivity: 2.4
+        )
+        #expect(try roundTrip(bandSettings) == bandSettings)
+        let bandPatch = AudioSettingsPatchRequest(
+            gainDb: -1.5,
+            agcEnabled: true,
+            isMuted: false,
+            bassSensitivity: 1.5,
+            midSensitivity: 0.9,
+            trebleSensitivity: 2.1
+        )
+        #expect(try roundTrip(bandPatch) == bandPatch)
+        let legacyAudioSettingsJSON = """
+        {
+          "gainDb": 1.5,
+          "agcEnabled": false,
+          "isMuted": true
+        }
+        """
+        let decodedLegacyAudio = try decoder.decode(AudioSettings.self, from: Data(legacyAudioSettingsJSON.utf8))
+        #expect(decodedLegacyAudio == AudioSettings(gainDb: 1.5, agcEnabled: false, isMuted: true, bassSensitivity: 1.0, midSensitivity: 1.0, trebleSensitivity: 1.0))
         #expect(try roundTrip(LocalVideoPatchRequest(enabled: true, mode: .fullscreen, displayId: "1", hudMode: .always, fps: 120)) == LocalVideoPatchRequest(enabled: true, mode: .fullscreen, displayId: "1", hudMode: .always, fps: 120))
         #expect(try roundTrip(NDIVideoPatchRequest(enabled: true, streamName: "Stage", width: 1920, height: 1080, fps: 60, pixelFormat: .bgra, includeAudio: false)) == NDIVideoPatchRequest(enabled: true, streamName: "Stage", width: 1920, height: 1080, fps: 60, pixelFormat: .bgra, includeAudio: false))
         #expect(try roundTrip(PairingRequest(pin: "123456", clientName: "iPhone", clientType: .ios)) == PairingRequest(pin: "123456", clientName: "iPhone", clientType: .ios))

@@ -33,7 +33,7 @@ struct AppControllerSettingsTests {
                 meshHeight: 72
             )
         }
-        controller1.updateAudioSettings(AudioSettings(gainDb: 5.5, agcEnabled: false, isMuted: true))
+        controller1.updateAudioSettings(AudioSettings(gainDb: 5.5, agcEnabled: false, isMuted: true, bassSensitivity: 1.6, midSensitivity: 0.8, trebleSensitivity: 2.2))
         controller1.setRenderResolutionPreset(.qhd1440)
         controller1.aspectScalingMode = .aspectFit
         controller1.setHUDMode(.always)
@@ -73,7 +73,12 @@ struct AppControllerSettingsTests {
         #expect(controller2.playback.meshWidth == 96)
         #expect(controller2.playback.meshHeight == 72)
         #expect(controller2.presetManager.isShuffled == true)
-        #expect(controller2.audioSettings == AudioSettings(gainDb: 5.5, agcEnabled: false, isMuted: true))
+        #expect(controller2.audioSettings == AudioSettings(gainDb: 5.5, agcEnabled: false, isMuted: true, bassSensitivity: 1.6, midSensitivity: 0.8, trebleSensitivity: 2.2))
+        controller2.toggleMute()
+        #expect(controller2.audioSettings.isMuted == false)
+        #expect(controller2.audioSettings.bassSensitivity == 1.6)
+        #expect(controller2.audioSettings.midSensitivity == 0.8)
+        #expect(controller2.audioSettings.trebleSensitivity == 2.2)
         #expect(controller2.renderResolutionPreset == .qhd1440)
         #expect(controller2.aspectScalingMode == .aspectFit)
         #expect(controller2.localVideo.hudMode == .always)
@@ -122,6 +127,9 @@ struct AppControllerSettingsTests {
         """
         let decoded = try JSONDecoder().decode(PersistedAppSettings.self, from: Data(legacyJSON.utf8))
         #expect(decoded.hudDurationSec == 4.0)
+        #expect(decoded.audioSettings.bassSensitivity == 1.0)
+        #expect(decoded.audioSettings.midSensitivity == 1.0)
+        #expect(decoded.audioSettings.trebleSensitivity == 1.0)
         #expect(decoded.ndiDiscoveryGroups == nil)
         #expect(decoded.ndiDiscoveryExtraIPs == nil)
         #expect(decoded.ndiVideo == NDIVideoState())
