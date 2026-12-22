@@ -258,6 +258,7 @@ public final class RenderCoordinator: @unchecked Sendable {
         var emittedIdleMetrics = false
         var shouldStop = false
         var scratchPCM = [Float](repeating: 0, count: 2_048 * 2)
+        let scratchSilence = [Float](repeating: 0, count: 2_048 * 2)
 
         // Metrics tracking
         var framesInWindow = 0
@@ -346,28 +347,45 @@ public final class RenderCoordinator: @unchecked Sendable {
                 continue
             }
 
-            // Drain PCM from lock-free ring buffer and run AudioRouter conditioning
+            // Drain PCM from lock-free ring buffer (up to 4 chunks = 8,192 frames/tick for 96–192 kHz streams).
+            // Deliver clean pre-AGC audio (or silence when muted) to `onProcessedPCM` before running `AudioRouter`.
             let sr = sampleRateBox.withLock { $0 }
             let maxFrames = scratchPCM.count / 2
-            let readFrames = scratchPCM.withUnsafeMutableBufferPointer { buf -> Int in
-                guard let base = buf.baseAddress else { return 0 }
-                return ringBuffer.readInterleavedStereo(into: base, maxFrames: maxFrames)
-            }
+            let isMuted = audioRouter.settings.isMuted
+            let pcmCallback = callbacksBox.withLock { $0.onProcessedPCM }
+            var lastLevels: AudioLevels?
+            for _ in 0..<4 {
+                let readFrames = scratchPCM.withUnsafeMutableBufferPointer { buf -> Int in
+                    guard let base = buf.baseAddress else { return 0 }
+                    return ringBuffer.readInterleavedStereo(into: base, maxFrames: maxFrames)
+                }
+                guard readFrames > 0 else { break }
 
-            let levels: AudioLevels
-            if readFrames > 0 {
-                levels = scratchPCM.withUnsafeMutableBufferPointer { buf -> AudioLevels in
+                let computedLevels = scratchPCM.withUnsafeMutableBufferPointer { buf -> AudioLevels in
                     guard let base = buf.baseAddress else {
                         return AudioLevels(rmsL: 0, rmsR: 0, peakL: 0, peakR: 0, bass: 0, mid: 0, treble: 0, isSilent: true)
                     }
+                    if let pcmCallback {
+                        if isMuted {
+                            scratchSilence.withUnsafeBufferPointer { silBuf in
+                                guard let silBase = silBuf.baseAddress else { return }
+                                pcmCallback(silBase, readFrames, sr)
+                            }
+                        } else {
+                            pcmCallback(base, readFrames, sr)
+                        }
+                    }
                     let computed = audioRouter.process(samples: base, frameCount: readFrames, sampleRate: sr)
                     engine.addPCMStereo(base, frameCount: readFrames)
-                    callbacksBox.withLock { $0.onProcessedPCM }?(base, readFrames, sr)
                     return computed
                 }
-            } else {
-                levels = AudioLevels(rmsL: 0, rmsR: 0, peakL: 0, peakR: 0, bass: 0, mid: 0, treble: 0, isSilent: true)
+                lastLevels = computedLevels
+                if readFrames < maxFrames {
+                    break
+                }
             }
+
+            let levels = lastLevels ?? AudioLevels(rmsL: 0, rmsR: 0, peakL: 0, peakR: 0, bass: 0, mid: 0, treble: 0, isSilent: true)
 
             let nowForLevels = DispatchTime.now().uptimeNanoseconds
             if audioRouter.shouldEmitLevels(nowNanos: nowForLevels) {

@@ -48,10 +48,20 @@ struct OutputsPanelView: View {
 
     private var ndiResolutionBinding: Binding<String> {
         Binding(
-            get: { "\(controller.ndiVideo.width)x\(controller.ndiVideo.height)" },
+            get: {
+                if controller.ndiMatchCanvasResolution {
+                    return "matchCanvas"
+                }
+                return "\(controller.ndiVideo.width)x\(controller.ndiVideo.height)"
+            },
             set: { raw in
+                if raw == "matchCanvas" {
+                    controller.setNDIMatchCanvasResolution(true)
+                    return
+                }
                 let parts = raw.split(separator: "x").compactMap { Int($0) }
                 guard parts.count == 2 else { return }
+                controller.setNDIMatchCanvasResolution(false)
                 controller.updateNDIVideo { c in
                     NDIVideoState(
                         enabled: c.enabled, streamName: c.streamName, groups: c.groups,
@@ -64,6 +74,8 @@ struct OutputsPanelView: View {
             }
         )
     }
+
+    private static let ndiStandardResolutions = ["1280x720", "1920x1080", "2560x1440", "3840x2160"]
 
     var body: some View {
         let palette = AcidScopeTheme.palette(
@@ -248,12 +260,18 @@ struct OutputsPanelView: View {
 
                         HStack(spacing: 14) {
                             Picker("Resolution", selection: ndiResolutionBinding) {
+                                Text("Match Canvas (\(controller.renderWidth)×\(controller.renderHeight))").tag("matchCanvas")
+                                Divider()
                                 Text("1280×720").tag("1280x720")
                                 Text("1920×1080").tag("1920x1080")
                                 Text("2560×1440").tag("2560x1440")
                                 Text("3840×2160").tag("3840x2160")
+                                let currentKey = "\(controller.ndiVideo.width)x\(controller.ndiVideo.height)"
+                                if !controller.ndiMatchCanvasResolution && !Self.ndiStandardResolutions.contains(currentKey) {
+                                    Text("\(controller.ndiVideo.width)×\(controller.ndiVideo.height) (Custom)").tag(currentKey)
+                                }
                             }
-                            .frame(width: 190)
+                            .frame(width: 220)
 
                             Picker("FPS", selection: Binding(
                                 get: { controller.ndiVideo.fps },
@@ -519,14 +537,16 @@ struct OutputsPanelView: View {
         range: ClosedRange<Double>,
         unit: String,
         palette: AcidScopePalette,
-        onChange: @escaping (Double) -> Void
+        onChange: @escaping @MainActor (Double) -> Void
     ) -> some View {
         HStack {
             Text(label)
                 .font(.caption)
                 .foregroundStyle(palette.primaryText)
                 .frame(width: 120, alignment: .leading)
-            Slider(value: Binding(get: { value }, set: onChange), in: range)
+            Slider(value: Binding(get: { value }, set: { val in
+                MainActor.assumeIsolated { onChange(val) }
+            }), in: range)
             Text(String(format: "%.1f%@", value, unit))
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(palette.primaryText)

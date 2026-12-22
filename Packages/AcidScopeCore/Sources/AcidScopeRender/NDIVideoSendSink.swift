@@ -19,6 +19,7 @@ public final class NDIVideoSendSink: @unchecked Sendable {
     private struct ConfigState: Sendable {
         var config: NDIVideoState = NDIVideoState()
         var hudState: NDIHUDBurnInState?
+        var scalingMode: AspectScalingMode = .aspectFill
         var activeSourceName: String?
         var isRunning: Bool = false
         var lastSubmittedNanos: UInt64 = 0
@@ -115,6 +116,10 @@ public final class NDIVideoSendSink: @unchecked Sendable {
         configBox.withLock { $0.hudState = state }
     }
 
+    public func updateScalingMode(_ mode: AspectScalingMode) {
+        configBox.withLock { $0.scalingMode = mode }
+    }
+
     public func updateConfiguration(_ newConfig: NDIVideoState) {
         let sanitized = NDIVideoState(
             enabled: newConfig.enabled,
@@ -185,7 +190,7 @@ public final class NDIVideoSendSink: @unchecked Sendable {
         guard isAcceptingFramesAtomic.load(ordering: .acquiring) else { return }
 
         let now = DispatchTime.now().uptimeNanoseconds
-        let snapshot = configBox.withLock { state -> (NDIVideoState, NDIHUDBurnInState?, Bool)? in
+        let snapshot = configBox.withLock { state -> (NDIVideoState, NDIHUDBurnInState?, AspectScalingMode, Bool)? in
             guard state.isRunning, state.config.enabled else { return nil }
             let receivers = receiverCountAtomic.load(ordering: .acquiring)
             let isInitial = !state.sentInitialFrame
@@ -199,9 +204,9 @@ public final class NDIVideoSendSink: @unchecked Sendable {
             state.lastSubmittedNanos = now
             state.sentInitialFrame = true
             let hud = state.config.hudBurnIn ? state.hudState : nil
-            return (state.config, hud, isInitial)
+            return (state.config, hud, state.scalingMode, isInitial)
         }
-        guard let (config, hudState, _) = snapshot else { return }
+        guard let (config, hudState, scalingMode, _) = snapshot else { return }
 
         // Only 1 GPU conversion in flight at a time so we never overwrite a buffer owned by NDI async.
         guard isEncoding.compareExchange(expected: false, desired: true, ordering: .acquiringAndReleasing).exchanged else {
@@ -218,7 +223,7 @@ public final class NDIVideoSendSink: @unchecked Sendable {
                 lease.release()
                 return
             }
-            self.encodeAndSendOnQueue(lease: lease, config: config, hudState: hudState)
+            self.encodeAndSendOnQueue(lease: lease, config: config, hudState: hudState, scalingMode: scalingMode)
         }
     }
 
@@ -370,7 +375,8 @@ public final class NDIVideoSendSink: @unchecked Sendable {
     private func encodeAndSendOnQueue(
         lease: IOSurfacePool.TextureLease,
         config: NDIVideoState,
-        hudState: NDIHUDBurnInState?
+        hudState: NDIHUDBurnInState?,
+        scalingMode: AspectScalingMode
     ) {
         guard let _ = sender, outputBuffers.count == 2 else {
             lease.release()
@@ -400,6 +406,7 @@ public final class NDIVideoSendSink: @unchecked Sendable {
                 outWidth: targetW,
                 outHeight: targetH,
                 flipY: true,
+                scalingMode: scalingMode,
                 hudState: hudState
             )
         case .bgra:
@@ -410,6 +417,7 @@ public final class NDIVideoSendSink: @unchecked Sendable {
                 outWidth: targetW,
                 outHeight: targetH,
                 flipY: true,
+                scalingMode: scalingMode,
                 hudState: hudState
             )
         }

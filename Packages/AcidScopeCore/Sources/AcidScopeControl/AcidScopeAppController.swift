@@ -74,6 +74,7 @@ public struct PersistedAppSettings: Codable, Equatable, Sendable {
     public var ndiDiscoveryGroups: String?
     public var ndiDiscoveryExtraIPs: String?
     public var ndiVideo: NDIVideoState
+    public var ndiMatchCanvasResolution: Bool
 
     public init(
         playback: PlaybackState = PlaybackState(),
@@ -92,7 +93,8 @@ public struct PersistedAppSettings: Codable, Equatable, Sendable {
         targetFPS: Int = 60,
         ndiDiscoveryGroups: String? = nil,
         ndiDiscoveryExtraIPs: String? = nil,
-        ndiVideo: NDIVideoState = NDIVideoState()
+        ndiVideo: NDIVideoState = NDIVideoState(),
+        ndiMatchCanvasResolution: Bool = false
     ) {
         self.playback = playback
         self.audioSettings = audioSettings
@@ -111,6 +113,7 @@ public struct PersistedAppSettings: Codable, Equatable, Sendable {
         self.ndiDiscoveryGroups = ndiDiscoveryGroups
         self.ndiDiscoveryExtraIPs = ndiDiscoveryExtraIPs
         self.ndiVideo = ndiVideo
+        self.ndiMatchCanvasResolution = ndiMatchCanvasResolution
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -131,6 +134,7 @@ public struct PersistedAppSettings: Codable, Equatable, Sendable {
         case ndiDiscoveryGroups
         case ndiDiscoveryExtraIPs
         case ndiVideo
+        case ndiMatchCanvasResolution
     }
 
     public init(from decoder: Decoder) throws {
@@ -152,6 +156,7 @@ public struct PersistedAppSettings: Codable, Equatable, Sendable {
         self.ndiDiscoveryGroups = try container.decodeIfPresent(String.self, forKey: .ndiDiscoveryGroups)
         self.ndiDiscoveryExtraIPs = try container.decodeIfPresent(String.self, forKey: .ndiDiscoveryExtraIPs)
         self.ndiVideo = try container.decodeIfPresent(NDIVideoState.self, forKey: .ndiVideo) ?? NDIVideoState()
+        self.ndiMatchCanvasResolution = try container.decodeIfPresent(Bool.self, forKey: .ndiMatchCanvasResolution) ?? false
     }
 }
 
@@ -214,6 +219,7 @@ public final class AcidScopeAppController {
     public var displays: [DisplayDescriptor] = []
     public var localVideo = LocalVideoState(enabled: false, mode: .windowed, hudMode: .auto, fps: 60)
     public var ndiVideo = NDIVideoState()
+    public var ndiMatchCanvasResolution: Bool = false
     public private(set) var ndiActiveSourceName: String?
     public var ndiEstimatedBandwidthMbps: Double {
         NDIVideoSendSink.estimatedBandwidthMbps(for: ndiVideo)
@@ -223,6 +229,7 @@ public final class AcidScopeAppController {
     public private(set) var renderHeight: Int = 720
     public var aspectScalingMode: AspectScalingMode = .aspectFill {
         didSet {
+            ndiVideoSink?.updateScalingMode(aspectScalingMode)
             guard !isRestoringSettings else { return }
             persistAppSettings()
         }
@@ -238,6 +245,8 @@ public final class AcidScopeAppController {
     public var presetToastID: Int = 0
 
     private var hudHideTask: Task<Void, Never>?
+    private var ndiHUDToastVisible: Bool = false
+    private var ndiHUDHideTask: Task<Void, Never>?
     private var resizeDebounceTask: Task<Void, Never>?
     private var lastVisualizerDrawableSize: CGSize = .zero
     private var lastVisualizerNativeDisplaySize: CGSize?
@@ -331,6 +340,7 @@ public final class AcidScopeAppController {
                 pauseWhenNoReceivers: saved.ndiVideo.pauseWhenNoReceivers,
                 receiverCount: 0
             )
+            self.ndiMatchCanvasResolution = saved.ndiMatchCanvasResolution
         }
 
         let pool = IOSurfacePool()
@@ -419,6 +429,7 @@ public final class AcidScopeAppController {
             selectInputDevice(uid: defaultDevice.uid, channelOffset: 0)
         }
 
+        ndiVideoSink?.updateScalingMode(aspectScalingMode)
         if ndiVideo.enabled {
             applyNDIVideoConfiguration()
         }
@@ -438,6 +449,7 @@ public final class AcidScopeAppController {
 
     public func shutdown() {
         hudHideTask?.cancel()
+        ndiHUDHideTask?.cancel()
         resizeDebounceTask?.cancel()
         resizeDebounceTask = nil
         ndiVideoSink?.stop()
@@ -995,15 +1007,53 @@ public final class AcidScopeAppController {
         }
     }
 
+    public func setNDIMatchCanvasResolution(_ enabled: Bool) {
+        guard ndiMatchCanvasResolution != enabled || (enabled && (ndiVideo.width != (renderWidth & ~1) || ndiVideo.height != (renderHeight & ~1))) else {
+            return
+        }
+        ndiMatchCanvasResolution = enabled
+        if enabled {
+            syncNDIVideoToCanvasResolution()
+        } else {
+            persistAppSettings()
+        }
+    }
+
+    private func syncNDIVideoToCanvasResolution() {
+        let targetW = max(16, renderWidth & ~1)
+        let targetH = max(16, renderHeight & ~1)
+        guard ndiVideo.width != targetW || ndiVideo.height != targetH else {
+            persistAppSettings()
+            return
+        }
+        updateNDIVideo { current in
+            NDIVideoState(
+                enabled: current.enabled,
+                streamName: current.streamName,
+                groups: current.groups,
+                width: targetW,
+                height: targetH,
+                fps: current.fps,
+                pixelFormat: current.pixelFormat,
+                includeAudio: current.includeAudio,
+                hudBurnIn: current.hudBurnIn,
+                pauseWhenNoReceivers: current.pauseWhenNoReceivers,
+                receiverCount: current.receiverCount
+            )
+        }
+    }
+
     private func syncNDIHUDBurnIn() {
         guard let ndiVideoSink else { return }
         let burnState = NDIHUDBurnInState(
             title: currentPreset?.title ?? "AcidScope",
             author: currentPreset?.author ?? "Unknown",
             audioSourceName: activeAudioSource.displayName,
+            playlistName: activePlaylist?.name,
+            scanlinesEnabled: hudScanlinesEnabled,
             isLocked: playback.isPresetLocked,
             isMuted: audioSettings.isMuted,
-            isVisible: ndiVideo.hudBurnIn && hudVisible
+            isVisible: ndiVideo.hudBurnIn && (hudVisible || ndiHUDToastVisible)
         )
         ndiVideoSink.updateHUDState(burnState)
     }
@@ -1090,6 +1140,9 @@ public final class AcidScopeAppController {
             renderWidth = resolved.width
             renderHeight = resolved.height
             renderCoordinator?.resize(width: resolved.width, height: resolved.height)
+            if ndiMatchCanvasResolution {
+                syncNDIVideoToCanvasResolution()
+            }
         } else {
             resizeDebounceTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(150))
@@ -1104,6 +1157,9 @@ public final class AcidScopeAppController {
                 self.renderWidth = latest.width
                 self.renderHeight = latest.height
                 self.renderCoordinator?.resize(width: latest.width, height: latest.height)
+                if self.ndiMatchCanvasResolution {
+                    self.syncNDIVideoToCanvasResolution()
+                }
             }
         }
     }
@@ -1149,6 +1205,7 @@ public final class AcidScopeAppController {
     public func setHUDScanlinesEnabled(_ enabled: Bool) {
         hudScanlinesEnabled = enabled
         persistAppSettings()
+        syncNDIHUDBurnIn()
     }
 
     public func setTargetFPS(_ fps: Int) {
@@ -1225,7 +1282,8 @@ public final class AcidScopeAppController {
                 hudBurnIn: ndiVideo.hudBurnIn,
                 pauseWhenNoReceivers: ndiVideo.pauseWhenNoReceivers,
                 receiverCount: 0
-            )
+            ),
+            ndiMatchCanvasResolution: ndiMatchCanvasResolution
         )
         if let encoded = try? JSONEncoder().encode(payload) {
             userDefaults.set(encoded, forKey: Self.appSettingsDefaultsKey)
@@ -1243,6 +1301,26 @@ public final class AcidScopeAppController {
     private func triggerHUDToast() {
         presetToastID &+= 1
         applyHUDVisibility()
+        applyNDIHUDToast()
+    }
+
+    private func applyNDIHUDToast() {
+        ndiHUDHideTask?.cancel()
+        if localVideo.hudMode == .always {
+            ndiHUDToastVisible = true
+            syncNDIHUDBurnIn()
+            return
+        }
+        // Pulse the NDI burn-in toast independently even when the local HUD mode is `.off`.
+        ndiHUDToastVisible = true
+        syncNDIHUDBurnIn()
+        let duration = hudDurationSec
+        ndiHUDHideTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(duration))
+            guard !Task.isCancelled, let self else { return }
+            self.ndiHUDToastVisible = false
+            self.syncNDIHUDBurnIn()
+        }
     }
 
     private func applyHUDVisibility() {
@@ -1380,6 +1458,7 @@ public final class AcidScopeAppController {
         }
 
         if let ndiVideoSink {
+            ndiVideoSink.updateScalingMode(aspectScalingMode)
             renderCoordinator?.onFramePublished = { [weak ndiVideoSink] in
                 ndiVideoSink?.submitLatestFrame()
             }
