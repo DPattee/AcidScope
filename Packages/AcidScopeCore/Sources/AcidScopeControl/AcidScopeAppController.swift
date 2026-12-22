@@ -68,6 +68,8 @@ public struct PersistedAppSettings: Codable, Equatable, Sendable {
     public var localDisplayMode: LocalDisplayMode
     public var localDisplayId: String?
     public var hudMode: HUDMode
+    public var hudDurationSec: Double
+    public var hudScanlinesEnabled: Bool
     public var targetFPS: Int
 
     public init(
@@ -82,6 +84,8 @@ public struct PersistedAppSettings: Codable, Equatable, Sendable {
         localDisplayMode: LocalDisplayMode = .windowed,
         localDisplayId: String? = nil,
         hudMode: HUDMode = .auto,
+        hudDurationSec: Double = 4.0,
+        hudScanlinesEnabled: Bool = true,
         targetFPS: Int = 60
     ) {
         self.playback = playback
@@ -95,7 +99,44 @@ public struct PersistedAppSettings: Codable, Equatable, Sendable {
         self.localDisplayMode = localDisplayMode
         self.localDisplayId = localDisplayId
         self.hudMode = hudMode
+        self.hudDurationSec = hudDurationSec
+        self.hudScanlinesEnabled = hudScanlinesEnabled
         self.targetFPS = targetFPS
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case playback
+        case audioSettings
+        case audioSourceType
+        case audioSourceIdentifier
+        case audioSourceDisplayName
+        case audioChannelOffset
+        case renderResolutionPreset
+        case aspectScalingMode
+        case localDisplayMode
+        case localDisplayId
+        case hudMode
+        case hudDurationSec
+        case hudScanlinesEnabled
+        case targetFPS
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.playback = try container.decode(PlaybackState.self, forKey: .playback)
+        self.audioSettings = try container.decode(AudioSettings.self, forKey: .audioSettings)
+        self.audioSourceType = try container.decodeIfPresent(AudioSourceType.self, forKey: .audioSourceType)
+        self.audioSourceIdentifier = try container.decodeIfPresent(String.self, forKey: .audioSourceIdentifier)
+        self.audioSourceDisplayName = try container.decodeIfPresent(String.self, forKey: .audioSourceDisplayName)
+        self.audioChannelOffset = try container.decode(Int.self, forKey: .audioChannelOffset)
+        self.renderResolutionPreset = try container.decode(RenderResolutionPreset.self, forKey: .renderResolutionPreset)
+        self.aspectScalingMode = try container.decode(AspectScalingMode.self, forKey: .aspectScalingMode)
+        self.localDisplayMode = try container.decode(LocalDisplayMode.self, forKey: .localDisplayMode)
+        self.localDisplayId = try container.decodeIfPresent(String.self, forKey: .localDisplayId)
+        self.hudMode = try container.decode(HUDMode.self, forKey: .hudMode)
+        self.hudDurationSec = try container.decodeIfPresent(Double.self, forKey: .hudDurationSec) ?? 4.0
+        self.hudScanlinesEnabled = try container.decodeIfPresent(Bool.self, forKey: .hudScanlinesEnabled) ?? true
+        self.targetFPS = try container.decode(Int.self, forKey: .targetFPS)
     }
 }
 
@@ -160,6 +201,8 @@ public final class AcidScopeAppController {
     public private(set) var isVisualizerVisible: Bool = false
     public var isRenderIdle: Bool { !isControlPreviewVisible && !isVisualizerVisible }
     public var hudVisible: Bool = false
+    public var hudDurationSec: Double = 4.0
+    public var hudScanlinesEnabled: Bool = true
     public var lastError: String?
     public var presetToastID: Int = 0
 
@@ -234,6 +277,8 @@ public final class AcidScopeAppController {
                 hudMode: saved.hudMode,
                 fps: clampedFPS
             )
+            self.hudDurationSec = min(max(saved.hudDurationSec, 1.0), 15.0)
+            self.hudScanlinesEnabled = saved.hudScanlinesEnabled
         }
 
         let pool = IOSurfacePool()
@@ -789,6 +834,19 @@ public final class AcidScopeAppController {
         applyHUDVisibility()
     }
 
+    public func setHUDDuration(_ seconds: Double) {
+        hudDurationSec = min(max(seconds, 1.0), 15.0)
+        persistAppSettings()
+        if localVideo.hudMode == .auto && hudVisible {
+            applyHUDVisibility()
+        }
+    }
+
+    public func setHUDScanlinesEnabled(_ enabled: Bool) {
+        hudScanlinesEnabled = enabled
+        persistAppSettings()
+    }
+
     public func setTargetFPS(_ fps: Int) {
         localVideo = LocalVideoState(
             enabled: localVideo.enabled,
@@ -846,6 +904,8 @@ public final class AcidScopeAppController {
             localDisplayMode: localVideo.mode,
             localDisplayId: localVideo.displayId,
             hudMode: localVideo.hudMode,
+            hudDurationSec: hudDurationSec,
+            hudScanlinesEnabled: hudScanlinesEnabled,
             targetFPS: localVideo.fps
         )
         if let encoded = try? JSONEncoder().encode(payload) {
@@ -875,8 +935,9 @@ public final class AcidScopeAppController {
             hudVisible = false
         case .auto:
             hudVisible = true
+            let duration = hudDurationSec
             hudHideTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(4))
+                try? await Task.sleep(for: .seconds(duration))
                 guard !Task.isCancelled else { return }
                 if self?.localVideo.hudMode == .auto {
                     self?.hudVisible = false

@@ -36,6 +36,8 @@ struct AppControllerSettingsTests {
         controller1.setRenderResolutionPreset(.qhd1440)
         controller1.aspectScalingMode = .aspectFit
         controller1.setHUDMode(.always)
+        controller1.setHUDDuration(7.5)
+        controller1.setHUDScanlinesEnabled(false)
         controller1.setTargetFPS(120)
 
         let controller2 = AcidScopeAppController(userDefaults: defaults)
@@ -58,7 +60,41 @@ struct AppControllerSettingsTests {
         #expect(controller2.renderResolutionPreset == .qhd1440)
         #expect(controller2.aspectScalingMode == .aspectFit)
         #expect(controller2.localVideo.hudMode == .always)
+        #expect(controller2.hudDurationSec == 7.5)
+        #expect(controller2.hudScanlinesEnabled == false)
         #expect(controller2.localVideo.fps == 120)
+    }
+
+    @Test func legacyPersistedAppSettingsDecodeWithDefaultHUDSettings() throws {
+        let legacyJSON = """
+        {
+          "playback": {
+            "isPaused": false,
+            "isPresetLocked": false,
+            "isShuffled": false,
+            "presetDurationSec": 30.0,
+            "softCutDurationSec": 3.0,
+            "beatSensitivity": 1.0,
+            "hardCutEnabled": false,
+            "meshWidth": 48,
+            "meshHeight": 36
+          },
+          "audioSettings": {
+            "gainDb": 0.0,
+            "agcEnabled": true,
+            "isMuted": false
+          },
+          "audioChannelOffset": 0,
+          "renderResolutionPreset": "auto",
+          "aspectScalingMode": "aspectFill",
+          "localDisplayMode": "windowed",
+          "hudMode": "auto",
+          "targetFPS": 60
+        }
+        """
+        let decoded = try JSONDecoder().decode(PersistedAppSettings.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.hudDurationSec == 4.0)
+        #expect(decoded.hudScanlinesEnabled == true)
     }
 
     @Test func setVisualizerOpenReappliesPersistedDisplayMode() {

@@ -93,13 +93,33 @@ struct OutputsPanelView: View {
                                 get: { controller.localVideo.hudMode },
                                 set: { controller.setHUDMode($0) }
                             )) {
-                                Text("Auto (4s)").tag(HUDMode.auto)
+                                Text("Auto (\(Int(controller.hudDurationSec.rounded()))s)").tag(HUDMode.auto)
                                 Text("Always On").tag(HUDMode.always)
                                 Text("Off").tag(HUDMode.off)
                             }
                             .frame(width: 180)
                         }
                         .font(.caption)
+
+                        HStack(spacing: 16) {
+                            sliderRow(
+                                label: "HUD Auto-Hide",
+                                value: controller.hudDurationSec,
+                                range: 1.0...15.0,
+                                unit: "s",
+                                palette: palette
+                            ) { val in
+                                controller.setHUDDuration(val)
+                            }
+                            .disabled(controller.localVideo.hudMode != .auto)
+                            .opacity(controller.localVideo.hudMode == .auto ? 1.0 : 0.5)
+
+                            Toggle("HUD Scanlines", isOn: Binding(
+                                get: { controller.hudScanlinesEnabled },
+                                set: { controller.setHUDScanlinesEnabled($0) }
+                            ))
+                            .font(.caption)
+                        }
                     }
                     .padding(6)
                 }

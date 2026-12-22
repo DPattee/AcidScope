@@ -173,4 +173,21 @@ struct AcidScopeAPIClientTests {
         #expect(task.originalRequest?.value(forHTTPHeaderField: "Authorization") == "Bearer ws-token")
     }
     #endif
+
+    @Test func pathSegmentEncodingEscapesSlashesWithoutDoubleEncoding() async throws {
+        MockURLProtocol.handler = { req in
+            let encoded = req.url?.path(percentEncoded: true) ?? ""
+            if req.httpMethod == "PATCH" {
+                #expect(encoded == "/api/v1/presets/folder%2Fpreset%201")
+                let preset = PresetInfo(id: "folder/preset 1", title: "Test", folder: "Starter", fileName: "Test.milk", isFavorite: true)
+                return (self.response(url: req.url!, status: 200), try self.encoder.encode(preset))
+            }
+            #expect(encoded == "/api/v1/auth/clients/client%2F1")
+            return (self.response(url: req.url!, status: 204), Data())
+        }
+
+        let client = makeClient()
+        _ = try await client.patchPreset(id: "folder/preset 1", request: PresetPatchRequest(isFavorite: true))
+        try await client.revokeClient(id: "client/1")
+    }
 }

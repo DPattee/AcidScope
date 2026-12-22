@@ -187,8 +187,10 @@ public struct AcidScopeAPIClient: Sendable {
 
     // MARK: - Internals
 
+    private static let pathSegmentAllowedCharacters = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+
     private func encodePathSegment(_ segment: String) -> String {
-        segment.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? segment
+        segment.addingPercentEncoding(withAllowedCharacters: Self.pathSegmentAllowedCharacters) ?? segment
     }
 
     private func makeRequest(
@@ -201,8 +203,9 @@ public struct AcidScopeAPIClient: Sendable {
         guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
             throw AcidScopeClientError.invalidURL(baseURL.absoluteString)
         }
-        let prefix = components.path.hasSuffix("/") ? String(components.path.dropLast()) : components.path
-        components.path = prefix + path
+        let existingPath = components.percentEncodedPath
+        let prefix = existingPath.hasSuffix("/") ? String(existingPath.dropLast()) : existingPath
+        components.percentEncodedPath = prefix + path
         if !queryItems.isEmpty {
             components.queryItems = queryItems
         }

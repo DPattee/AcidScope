@@ -155,6 +155,11 @@ struct PresetBrowserView: View {
                     let hard = NSEvent.modifierFlags.contains(.option)
                     controller.selectPreset(id: preset.id, transition: hard ? .hard : .soft)
                 }
+                .onTapGesture(count: 1) {
+                    if NSEvent.modifierFlags.contains(.option) {
+                        controller.selectPreset(id: preset.id, transition: .hard)
+                    }
+                }
                 .contextMenu {
                     Button("Load (Soft Cut)") {
                         controller.selectPreset(id: preset.id, transition: .soft)
@@ -185,7 +190,7 @@ struct PresetBrowserView: View {
                     .font(.caption2)
                     .foregroundStyle(palette.secondaryText)
                 Spacer()
-                Text("Double-click: soft cut · Option+double-click: hard cut")
+                Text("Double-click: soft cut · Option+click: hard cut")
                     .font(.caption2)
                     .foregroundStyle(palette.secondaryText)
             }

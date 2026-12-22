@@ -385,7 +385,7 @@ AcidScope decouples **rendering** from **window visibility**:
 
 ### 5.4 Preset Library & Playlist Engine
 
-- **Bundled Starter Pack:** Ships with ~50–100 curated, permissively licensed `.milk` presets (classic geometric, tunnel, plasma, oscilloscope, and shader-rich presets) inside `Resources/Presets/`.
+- **Bundled Starter Pack:** Ships with 15 curated, self-contained, MIT-licensed `.milk` starter presets (classic geometric, tunnel, plasma, oscilloscope, and shader-rich presets) inside `ThirdParty/Presets/`, copied to `Resources/Presets/` (matching Phase 0's `10–20` target; expandable in later releases).
 - **User Directories:** Add any number of local folders containing `.milk` files (recursive scan + live filesystem watcher).
 - **Preset Identification & Metadata:**
   - Stable ID: SHA-256 prefix (16 hex chars) of canonical relative path + file size so favorites and playlists remain stable across restarts.
