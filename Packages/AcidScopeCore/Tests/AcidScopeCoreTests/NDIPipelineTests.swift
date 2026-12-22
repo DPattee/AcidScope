@@ -123,6 +123,74 @@ struct NDIPipelineTests {
         #expect(peakObserved > 0.1, "Expected non-zero 440 Hz audio amplitude (peak=\(peakObserved))")
     }
 
+    @Test func headlessDispatchSourceTimerPacerAndIdlePause() async throws {
+        guard let pool = IOSurfacePool() else {
+            Issue.record("No Metal device available")
+            return
+        }
+        let ring = LockFreeAudioRingBuffer(capacityFrames: 4_096)
+        let router = AudioRouter()
+        let coordinator = RenderCoordinator(
+            surfacePool: pool,
+            ringBuffer: ring,
+            audioRouter: router,
+            width: 256,
+            height: 144,
+            targetFPS: 60
+        )
+
+        let publishedCount = Atomic<Int>(0)
+        coordinator.onFramePublished = {
+            publishedCount.wrappingAdd(1, ordering: .relaxed)
+        }
+
+        try coordinator.start()
+        defer { coordinator.stop() }
+
+        coordinator.setDisplaySyncActive(false)
+        coordinator.setIdle(false)
+        try await Task.sleep(for: .milliseconds(500))
+
+        let countActive = publishedCount.load(ordering: .relaxed)
+        #expect(countActive >= 12, "Expected steady headless DispatchSourceTimer rendering (frames in 0.5s: \(countActive))")
+
+        coordinator.setIdle(true)
+        try await Task.sleep(for: .milliseconds(100))
+        let countIdleStart = publishedCount.load(ordering: .relaxed)
+        try await Task.sleep(for: .milliseconds(250))
+        let countIdleEnd = publishedCount.load(ordering: .relaxed)
+        #expect(countIdleEnd == countIdleStart, "Expected 0 rendered frames while idle")
+    }
+
+    @Test func resolutionResolverUsesHeadlessNDISizeWhenVisualizerClosed() {
+        let resolved = RenderResolutionResolver.resolve(
+            preset: .auto,
+            isVisualizerOpen: false,
+            drawableSize: CGSize(width: 800, height: 600),
+            nativeDisplaySize: nil,
+            headlessNDISize: (1920, 1080)
+        )
+        #expect(resolved == (1920, 1080))
+
+        let fallback = RenderResolutionResolver.resolve(
+            preset: .auto,
+            isVisualizerOpen: false,
+            drawableSize: CGSize(width: 800, height: 600),
+            nativeDisplaySize: nil,
+            headlessNDISize: nil
+        )
+        #expect(fallback == (1280, 720))
+
+        let oddNDI = RenderResolutionResolver.resolve(
+            preset: .auto,
+            isVisualizerOpen: false,
+            drawableSize: .zero,
+            nativeDisplaySize: nil,
+            headlessNDISize: (1921, 1081)
+        )
+        #expect(oddNDI == (1920, 1080))
+    }
+
     @Test func ndiBandwidthEstimateAndFPSFraction() {
         let uyvy1080 = NDIVideoState(width: 1920, height: 1080, fps: 60.0, pixelFormat: .uyvy)
         let bgra1080 = NDIVideoState(width: 1920, height: 1080, fps: 60.0, pixelFormat: .bgra)

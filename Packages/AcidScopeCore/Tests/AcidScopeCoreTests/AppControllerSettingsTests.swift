@@ -244,6 +244,18 @@ struct AppControllerSettingsTests {
 
         controller.setVisualizerVisible(false)
         #expect(controller.isRenderIdle == true)
+
+        // With windows closed, NDI enabled + pauseWhenNoReceivers=true & 0 RX stays idle.
+        controller.ndiVideo = NDIVideoState(enabled: true, pauseWhenNoReceivers: true, receiverCount: 0)
+        #expect(controller.isRenderIdle == true)
+
+        // When a receiver connects, render loop wakes even with all windows closed.
+        controller.ndiVideo = NDIVideoState(enabled: true, pauseWhenNoReceivers: true, receiverCount: 1)
+        #expect(controller.isRenderIdle == false)
+
+        // With pauseWhenNoReceivers=false, render loop stays active even with 0 receivers.
+        controller.ndiVideo = NDIVideoState(enabled: true, pauseWhenNoReceivers: false, receiverCount: 0)
+        #expect(controller.isRenderIdle == false)
     }
 
     @Test func controllerManagesPlaylistsAndTagsWithIsolatedStore() throws {

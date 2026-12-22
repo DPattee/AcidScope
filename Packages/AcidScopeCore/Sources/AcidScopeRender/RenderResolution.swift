@@ -41,12 +41,16 @@ public enum RenderResolutionResolver: Sendable {
         drawableSize: CGSize,
         nativeDisplaySize: CGSize?,
         previewFallbackSize: (width: Int, height: Int) = (1280, 720),
-        maxAutoDimension: Int = 5120
+        maxAutoDimension: Int = 5120,
+        headlessNDISize: (width: Int, height: Int)? = nil
     ) -> (width: Int, height: Int) {
         if let fixed = preset.fixedSize {
             return fixed
         }
         if !isVisualizerOpen {
+            if let headlessNDISize {
+                return (max(16, headlessNDISize.width & ~1), max(16, headlessNDISize.height & ~1))
+            }
             return previewFallbackSize
         }
 

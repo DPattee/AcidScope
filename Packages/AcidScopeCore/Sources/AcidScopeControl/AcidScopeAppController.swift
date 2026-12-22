@@ -175,6 +175,7 @@ public final class AcidScopeAppController {
     private let userDefaults: UserDefaults
     private var isRestoringSettings = false
     private var savedAudioSource: (type: AudioSourceType, identifier: String?, displayName: String?, channelOffset: Int)?
+    private var ndiActivityToken: NSObjectProtocol?
 
     nonisolated private static let logger = Logger(subsystem: "com.acidscope.mac", category: "controller")
     private static let themeModeDefaultsKey = "AcidScope.uiThemeMode"
@@ -221,6 +222,9 @@ public final class AcidScopeAppController {
     public var ndiVideo = NDIVideoState()
     public var ndiMatchCanvasResolution: Bool = false
     public private(set) var ndiActiveSourceName: String?
+    public var isNDIStreamingActive: Bool {
+        ndiVideo.enabled && (!ndiVideo.pauseWhenNoReceivers || ndiVideo.receiverCount > 0)
+    }
     public var ndiEstimatedBandwidthMbps: Double {
         NDIVideoSendSink.estimatedBandwidthMbps(for: ndiVideo)
     }
@@ -237,7 +241,7 @@ public final class AcidScopeAppController {
     public var isVisualizerOpen: Bool = false
     public private(set) var isControlPreviewVisible: Bool = false
     public private(set) var isVisualizerVisible: Bool = false
-    public var isRenderIdle: Bool { !isControlPreviewVisible && !isVisualizerVisible }
+    public var isRenderIdle: Bool { !isControlPreviewVisible && !isVisualizerVisible && !isNDIStreamingActive }
     public var hudVisible: Bool = false
     public var hudDurationSec: Double = 4.0
     public var hudScanlinesEnabled: Bool = true
@@ -379,6 +383,7 @@ public final class AcidScopeAppController {
             do {
                 try renderCoordinator.start()
                 renderCoordinator.applyPlaybackState(playback)
+                renderCoordinator.setTargetFPS(effectiveTargetFPS())
                 if let first = presetManager.next() {
                     currentPreset = first.info
                     renderCoordinator.loadPreset(at: first.url.path, transition: .hard)
@@ -392,6 +397,7 @@ public final class AcidScopeAppController {
                         triggerHUDToast()
                     }
                 }
+                applyResolvedRenderSize(immediate: true)
                 updateRenderIdleState()
             } catch {
                 lastError = "Render engine failed to start: \(error)"
@@ -434,6 +440,7 @@ public final class AcidScopeAppController {
             applyNDIVideoConfiguration()
         }
         syncNDIHUDBurnIn()
+        updateNDIActivityAssertion()
         updateDisplaySleepAssertion()
 
         NotificationCenter.default.addObserver(
@@ -453,6 +460,7 @@ public final class AcidScopeAppController {
         resizeDebounceTask?.cancel()
         resizeDebounceTask = nil
         ndiVideoSink?.stop()
+        releaseNDIActivityAssertion()
         audioEngine.stopNDIDiscovery()
         audioEngine.stopAll()
         renderCoordinator?.stop()
@@ -909,11 +917,13 @@ public final class AcidScopeAppController {
                 applyResolvedRenderSize(immediate: true)
             }
             updateDisplaySleepAssertion()
+            renderCoordinator?.setTargetFPS(effectiveTargetFPS())
             onToggleVisualizerWindow?(true)
             onApplyVisualizerMode?(localVideo.mode, localVideo.displayId)
         } else {
             isVisualizerVisible = false
             renderCoordinator?.setDisplaySyncActive(false)
+            renderCoordinator?.setTargetFPS(effectiveTargetFPS())
             applyResolvedRenderSize(immediate: true)
             updateRenderIdleState()
             updateDisplaySleepAssertion()
@@ -976,6 +986,10 @@ public final class AcidScopeAppController {
         )
         ndiVideo = updated
         applyNDIVideoConfiguration()
+        applyResolvedRenderSize(immediate: true)
+        renderCoordinator?.setTargetFPS(effectiveTargetFPS())
+        updateRenderIdleState()
+        updateNDIActivityAssertion()
         syncNDIHUDBurnIn()
         persistAppSettings()
     }
@@ -1041,6 +1055,36 @@ public final class AcidScopeAppController {
                 pauseWhenNoReceivers: current.pauseWhenNoReceivers,
                 receiverCount: current.receiverCount
             )
+        }
+    }
+
+    private func effectiveTargetFPS() -> Double {
+        if isVisualizerOpen {
+            return ndiVideo.enabled ? max(Double(localVideo.fps), ndiVideo.fps) : Double(localVideo.fps)
+        }
+        if ndiVideo.enabled {
+            return ndiVideo.fps
+        }
+        return Double(localVideo.fps)
+    }
+
+    private func updateNDIActivityAssertion() {
+        if ndiVideo.enabled {
+            if ndiActivityToken == nil {
+                ndiActivityToken = ProcessInfo.processInfo.beginActivity(
+                    options: [.userInitiated, .latencyCritical],
+                    reason: "AcidScope NDI streaming"
+                )
+            }
+        } else {
+            releaseNDIActivityAssertion()
+        }
+    }
+
+    private func releaseNDIActivityAssertion() {
+        if let token = ndiActivityToken {
+            ProcessInfo.processInfo.endActivity(token)
+            ndiActivityToken = nil
         }
     }
 
@@ -1124,11 +1168,13 @@ public final class AcidScopeAppController {
     }
 
     private func applyResolvedRenderSize(immediate: Bool) {
+        let headlessNDISize = ndiVideo.enabled ? (ndiVideo.width, ndiVideo.height) : nil
         let resolved = RenderResolutionResolver.resolve(
             preset: renderResolutionPreset,
             isVisualizerOpen: isVisualizerOpen,
             drawableSize: lastVisualizerDrawableSize,
-            nativeDisplaySize: lastVisualizerNativeDisplaySize
+            nativeDisplaySize: lastVisualizerNativeDisplaySize,
+            headlessNDISize: headlessNDISize
         )
         guard resolved.width != renderWidth || resolved.height != renderHeight else {
             resizeDebounceTask?.cancel()
@@ -1148,11 +1194,13 @@ public final class AcidScopeAppController {
             resizeDebounceTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(150))
                 guard !Task.isCancelled, let self else { return }
+                let latestNDISize = self.ndiVideo.enabled ? (self.ndiVideo.width, self.ndiVideo.height) : nil
                 let latest = RenderResolutionResolver.resolve(
                     preset: self.renderResolutionPreset,
                     isVisualizerOpen: self.isVisualizerOpen,
                     drawableSize: self.lastVisualizerDrawableSize,
-                    nativeDisplaySize: self.lastVisualizerNativeDisplaySize
+                    nativeDisplaySize: self.lastVisualizerNativeDisplaySize,
+                    headlessNDISize: latestNDISize
                 )
                 guard latest.width != self.renderWidth || latest.height != self.renderHeight else { return }
                 self.renderWidth = latest.width
@@ -1218,7 +1266,7 @@ public final class AcidScopeAppController {
             fps: fps
         )
         persistAppSettings()
-        renderCoordinator?.setTargetFPS(fps)
+        renderCoordinator?.setTargetFPS(effectiveTargetFPS())
     }
 
     public func screen(for displayId: String?) -> NSScreen? {
@@ -1514,6 +1562,8 @@ public final class AcidScopeAppController {
                         ndiReceiverCount: count,
                         droppedFrames: self.metrics.droppedFrames
                     )
+                    self.updateRenderIdleState()
+                    self.updateNDIActivityAssertion()
                 }
             }
         }

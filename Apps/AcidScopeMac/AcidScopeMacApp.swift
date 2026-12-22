@@ -27,6 +27,10 @@ final class AcidScopeAppDelegate: NSObject, NSApplicationDelegate {
         controller.bootstrap()
     }
 
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         visualizerController?.closeVisualizer()
         controller.shutdown()
@@ -74,9 +78,22 @@ struct AcidScopeMacApp: App {
             }
         }
 
-        MenuBarExtra("AcidScope", systemImage: appDelegate.controller.isVisualizerOpen ? "waveform.circle.fill" : "waveform") {
+        MenuBarExtra(
+            "AcidScope",
+            systemImage: menuBarSystemImage
+        ) {
             MenuBarMenuView(controller: appDelegate.controller)
         }
+    }
+
+    private var menuBarSystemImage: String {
+        if appDelegate.controller.ndiVideo.enabled {
+            return "dot.radiowaves.left.and.right"
+        }
+        if appDelegate.controller.isVisualizerOpen {
+            return "waveform.circle.fill"
+        }
+        return "waveform"
     }
 }
 
@@ -85,12 +102,36 @@ private struct MenuBarMenuView: View {
     @Bindable var controller: AcidScopeAppController
     @Environment(\.openWindow) private var openWindow
 
+    private var statusLine: String {
+        let localOpen = controller.isVisualizerOpen
+        let ndi = controller.ndiVideo
+        if ndi.enabled {
+            if ndi.pauseWhenNoReceivers && ndi.receiverCount == 0 {
+                return localOpen ? "Local Display · NDI Standby (0 RX)" : "NDI Standby (0 RX)"
+            }
+            return localOpen
+                ? "Local + NDI · \(ndi.receiverCount) RX"
+                : "Headless NDI · \(ndi.receiverCount) RX"
+        }
+        if localOpen {
+            return "Local Display"
+        }
+        if controller.isControlPreviewVisible {
+            return "Control Preview"
+        }
+        return "Idle (0% GPU)"
+    }
+
     var body: some View {
+        Text(statusLine)
         Text(controller.currentPreset?.title ?? "No Preset")
         if let playlist = controller.activePlaylist {
             Text("Playlist: \(playlist.name)")
         }
         Text("Audio: \(controller.activeAudioSource.displayName)")
+        if controller.ndiVideo.enabled {
+            Text("NDI: \(controller.ndiVideo.width)×\(controller.ndiVideo.height) @ \(Int(controller.ndiVideo.fps.rounded())) · \(controller.ndiVideo.streamName)")
+        }
         Divider()
         Button("Previous Preset") { controller.previousPreset() }
         Button("Next Preset") { controller.nextPreset() }
@@ -209,6 +250,13 @@ private struct MenuBarMenuView: View {
         Button(controller.isVisualizerOpen ? "Hide Visualizer" : "Show Visualizer") {
             controller.setVisualizerOpen(!controller.isVisualizerOpen)
         }
+        Toggle(
+            "NDI Output: \(controller.ndiVideo.streamName)",
+            isOn: Binding(
+                get: { controller.ndiVideo.enabled },
+                set: { controller.setNDIVideoEnabled($0) }
+            )
+        )
         Divider()
         Button("Quit AcidScope") {
             NSApplication.shared.terminate(nil)

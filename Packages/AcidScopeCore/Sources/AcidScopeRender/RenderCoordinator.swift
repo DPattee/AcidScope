@@ -37,8 +37,12 @@ public final class RenderCoordinator: @unchecked Sendable {
     private let lifecycleLock = Mutex<ThreadState>(ThreadState())
     private let sampleRateBox = Mutex<Double>(48_000.0)
     private let wakeCondition = NSCondition()
+    private let pacerQueue = DispatchQueue(label: "com.acidscope.render.pacer", qos: .userInteractive)
+    private var pacerTimer: DispatchSourceTimer?
+    private var pacerArmedFPS: Double = 0
     private var displaySyncActive = false
     private var hasPendingDisplayTick = false
+    private var hasPendingTimerTick = false
     private var hasPendingCommands = false
     private let initSemaphore = DispatchSemaphore(value: 0)
     private let exitSemaphore = DispatchSemaphore(value: 0)
@@ -230,8 +234,47 @@ public final class RenderCoordinator: @unchecked Sendable {
         engine.setMeshSize(width: state.meshWidth, height: state.meshHeight)
     }
 
+    private func armHeadlessPacer(fps: Double) {
+        let clamped = max(1.0, min(fps, 120.0))
+        if pacerTimer != nil && abs(pacerArmedFPS - clamped) < 0.01 {
+            return
+        }
+        disarmHeadlessPacer()
+        let intervalNanos = max(1_000_000, Int((1_000_000_000.0 / clamped).rounded()))
+        let timer = DispatchSource.makeTimerSource(flags: .strict, queue: pacerQueue)
+        timer.schedule(
+            deadline: .now() + .nanoseconds(intervalNanos),
+            repeating: .nanoseconds(intervalNanos),
+            leeway: .nanoseconds(500_000)
+        )
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.wakeCondition.lock()
+            self.hasPendingTimerTick = true
+            self.wakeCondition.signal()
+            self.wakeCondition.unlock()
+        }
+        timer.resume()
+        pacerTimer = timer
+        pacerArmedFPS = clamped
+    }
+
+    private func disarmHeadlessPacer() {
+        if let timer = pacerTimer {
+            timer.cancel()
+            pacerTimer = nil
+            pacerArmedFPS = 0
+        }
+        wakeCondition.lock()
+        hasPendingTimerTick = false
+        wakeCondition.unlock()
+    }
+
     private func renderThreadMain() {
-        defer { exitSemaphore.signal() }
+        defer {
+            disarmHeadlessPacer()
+            exitSemaphore.signal()
+        }
 
         let engine: ProjectMOffscreenEngine
         do {
@@ -252,7 +295,7 @@ public final class RenderCoordinator: @unchecked Sendable {
         surfacePool.updateSurfaces(from: engine)
         initSemaphore.signal()
 
-        var targetFPS = initialFPS
+        var targetFPS: Double = initialFPS
         var isPaused = false
         var isIdle = false
         var emittedIdleMetrics = false
@@ -265,7 +308,6 @@ public final class RenderCoordinator: @unchecked Sendable {
         var droppedFrames = 0
         var gpuMsAccum: Double = 0
         var lastMetricsTime = DispatchTime.now().uptimeNanoseconds
-        var nextFrameDeadline = DispatchTime.now().uptimeNanoseconds
 
         while !shouldStop {
             // Drain queued control commands and clear wake flag
@@ -324,6 +366,7 @@ public final class RenderCoordinator: @unchecked Sendable {
             }
 
             if isPaused || isIdle {
+                disarmHeadlessPacer()
                 if isIdle && !emittedIdleMetrics {
                     let receiverCount = callbacksBox.withLock { $0.ndiReceiverCountProvider }?() ?? 0
                     let idleMetrics = RenderMetrics(
@@ -342,8 +385,7 @@ public final class RenderCoordinator: @unchecked Sendable {
                     wakeCondition.wait()
                 }
                 wakeCondition.unlock()
-                nextFrameDeadline = DispatchTime.now().uptimeNanoseconds
-                lastMetricsTime = nextFrameDeadline
+                lastMetricsTime = DispatchTime.now().uptimeNanoseconds
                 continue
             }
 
@@ -433,14 +475,19 @@ public final class RenderCoordinator: @unchecked Sendable {
             }
 
             // Frame pacing: couple to display VSync ticks when visualizer is visible,
-            // or drift-free deadline pacing otherwise.
+            // or a strict DispatchSourceTimer in headless / NDI-only mode.
             let frameBudgetNanos = UInt64(1_000_000_000.0 / max(1.0, targetFPS))
             wakeCondition.lock()
+            let syncActive = displaySyncActive
             if hasPendingCommands {
                 wakeCondition.unlock()
                 continue
             }
-            if displaySyncActive {
+            wakeCondition.unlock()
+
+            if syncActive {
+                disarmHeadlessPacer()
+                wakeCondition.lock()
                 let fallbackTimeout = max(Double(frameBudgetNanos) * 2.0 / 1_000_000_000.0, 0.045)
                 let deadline = Date(timeIntervalSinceNow: fallbackTimeout)
                 while !hasPendingDisplayTick && !hasPendingCommands && displaySyncActive {
@@ -450,23 +497,19 @@ public final class RenderCoordinator: @unchecked Sendable {
                     wakeCondition.wait(until: deadline)
                 }
                 hasPendingDisplayTick = false
-                nextFrameDeadline = DispatchTime.now().uptimeNanoseconds
                 wakeCondition.unlock()
             } else {
-                nextFrameDeadline &+= frameBudgetNanos
-                let now = DispatchTime.now().uptimeNanoseconds
-                if now > nextFrameDeadline &+ frameBudgetNanos * 2 {
-                    droppedFrames += 1
-                    nextFrameDeadline = now
-                }
-                while !hasPendingCommands && !displaySyncActive {
-                    let current = DispatchTime.now().uptimeNanoseconds
-                    if current >= nextFrameDeadline {
+                armHeadlessPacer(fps: targetFPS)
+                wakeCondition.lock()
+                let fallbackTimeout = max(Double(frameBudgetNanos) * 3.0 / 1_000_000_000.0, 0.05)
+                let deadline = Date(timeIntervalSinceNow: fallbackTimeout)
+                while !hasPendingTimerTick && !hasPendingCommands && !displaySyncActive {
+                    if Date() >= deadline {
                         break
                     }
-                    let remainingSec = Double(nextFrameDeadline - current) / 1_000_000_000.0
-                    wakeCondition.wait(until: Date(timeIntervalSinceNow: remainingSec))
+                    wakeCondition.wait(until: deadline)
                 }
+                hasPendingTimerTick = false
                 wakeCondition.unlock()
             }
         }
