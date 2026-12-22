@@ -1,5 +1,6 @@
 import AcidScopeAudio
 import AcidScopeProtocol
+import CNDIBridge
 import Foundation
 import Metal
 import Synchronization
@@ -45,6 +46,7 @@ struct NDIPipelineTests {
             receiverCount: 0
         )
         sink.updateConfiguration(cfg)
+        sink.waitUntilIdle()
         discovery.start()
 
         defer {
@@ -131,5 +133,219 @@ struct NDIPipelineTests {
         #expect(ntsc60.num == 60_000 && ntsc60.den == 1_001)
         let exact60 = NDIVideoSendSink.fpsFraction(for: 60.0)
         #expect(exact60.num == 60_000 && exact60.den == 1_000)
+    }
+
+    @Test func localLoopbackVideoSendHotReconfigAndPauseWake() async throws {
+        guard let pool = IOSurfacePool(),
+              let sink = NDIVideoSendSink(surfacePool: pool) else {
+            Issue.record("Metal device unavailable")
+            return
+        }
+
+        let engine = try ProjectMOffscreenEngine(width: 320, height: 180)
+        for _ in 0..<4 {
+            try engine.render(intoSlot: 0)
+        }
+        pool.updateSurfaces(from: engine, initialPublishedSlot: 0)
+
+        let streamName = "AcidScope-VidTest-\(UUID().uuidString.prefix(8))"
+        let discovery = NDIDiscoveryService()
+
+        let initialConfig = NDIVideoState(
+            enabled: true,
+            streamName: streamName,
+            groups: nil,
+            width: 320,
+            height: 180,
+            fps: 30.0,
+            pixelFormat: .uyvy,
+            includeAudio: false,
+            hudBurnIn: false,
+            pauseWhenNoReceivers: true,
+            receiverCount: 0
+        )
+        sink.updateConfiguration(initialConfig)
+        sink.waitUntilIdle()
+        discovery.start()
+
+        var videoReceiver: acidscope_ndi_receiver_t?
+        defer {
+            if let videoReceiver {
+                acidscope_ndi_receiver_destroy(videoReceiver)
+            }
+            discovery.stop()
+            sink.stop()
+        }
+
+        var foundSource: NDISourceDescriptor?
+        for _ in 0..<50 {
+            if let match = discovery.discoveredSources.first(where: { $0.name.contains(streamName) }) {
+                foundSource = match
+                break
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        guard let source = foundSource else {
+            Issue.record("NDIDiscoveryService failed to discover video loopback stream '\(streamName)' within 5s")
+            return
+        }
+
+        videoReceiver = source.name.withCString { namePtr in
+            if let url = source.urlAddress, !url.isEmpty {
+                return url.withCString { urlPtr in
+                    acidscope_ndi_receiver_create_video(namePtr, urlPtr, "AcidScope-VidTest-RX", true)
+                }
+            }
+            return acidscope_ndi_receiver_create_video(namePtr, nil, "AcidScope-VidTest-RX", true)
+        }
+        guard let rx = videoReceiver else {
+            Issue.record("Failed to create NDI video test receiver")
+            return
+        }
+
+        // Wait for sender to wake from standby (`receiverCount >= 1`) and receive a 320x180 frame.
+        var got320x180 = false
+        var sawWake = false
+        var nonZeroBytes320 = false
+        var frame = acidscope_ndi_video_frame_t()
+        for _ in 0..<60 {
+            if sink.receiverCount >= 1 {
+                sawWake = true
+                sink.submitLatestFrame()
+            }
+            let status = acidscope_ndi_receiver_capture_video(rx, 80, &frame)
+            if status == ACIDSCOPE_NDI_CAPTURE_VIDEO {
+                if frame.width == 320 && frame.height == 180 {
+                    got320x180 = true
+                    if let data = frame.data {
+                        let byteCount = min(Int(frame.height) * Int(frame.line_stride_bytes), 4_096)
+                        for i in 0..<byteCount where data[i] != 0 {
+                            nonZeroBytes320 = true
+                            break
+                        }
+                    }
+                }
+                acidscope_ndi_receiver_free_video(rx)
+                if got320x180 && sawWake && nonZeroBytes320 { break }
+            }
+            try await Task.sleep(for: .milliseconds(35))
+        }
+        #expect(sawWake, "Expected pauseWhenNoReceivers sender to wake with receiverCount >= 1")
+        #expect(got320x180, "Expected 320x180 video frame from loopback sender")
+        #expect(nonZeroBytes320, "Expected non-zero pixel data in 320x180 frame")
+
+        // Hot-reconfigure to 640x360 BGRA while receiver stays connected.
+        let hotConfig = NDIVideoState(
+            enabled: true,
+            streamName: streamName,
+            groups: nil,
+            width: 640,
+            height: 360,
+            fps: 30.0,
+            pixelFormat: .bgra,
+            includeAudio: false,
+            hudBurnIn: false,
+            pauseWhenNoReceivers: true,
+            receiverCount: sink.receiverCount
+        )
+        sink.updateConfiguration(hotConfig)
+        sink.waitUntilIdle()
+
+        var got640x360 = false
+        for _ in 0..<60 {
+            sink.submitLatestFrame()
+            let status = acidscope_ndi_receiver_capture_video(rx, 80, &frame)
+            if status == ACIDSCOPE_NDI_CAPTURE_VIDEO {
+                if frame.width == 640 && frame.height == 360 {
+                    got640x360 = true
+                }
+                acidscope_ndi_receiver_free_video(rx)
+                if got640x360 { break }
+            }
+            try await Task.sleep(for: .milliseconds(35))
+        }
+        #expect(got640x360, "Expected hot-reconfigured 640x360 BGRA frame on connected receiver")
+    }
+
+    @Test func renderCoordinatorDeliversCleanPreAGCAudioToNDIAndSilenceWhenMuted() async throws {
+        guard let pool = IOSurfacePool() else {
+            Issue.record("Metal device unavailable")
+            return
+        }
+        let ring = LockFreeAudioRingBuffer(capacityFrames: 16_384)
+        let router = AudioRouter(initialSettings: AudioSettings(gainDb: 12.0, agcEnabled: true, isMuted: false))
+        let coordinator = RenderCoordinator(
+            surfacePool: pool,
+            ringBuffer: ring,
+            audioRouter: router,
+            width: 320,
+            height: 180,
+            targetFPS: 60
+        )
+
+        struct ObservedPCM: Sendable {
+            var unmutedFrames = 0
+            var unmutedPeak: Float = 0
+            var mutedFrames = 0
+            var mutedPeak: Float = 0
+            var checkMuted = false
+        }
+        let observed = Mutex<ObservedPCM>(ObservedPCM())
+        coordinator.onProcessedPCM = { ptr, frames, _ in
+            var peak: Float = 0
+            for i in 0..<(frames * 2) {
+                let v = abs(ptr[i])
+                if v > peak { peak = v }
+            }
+            observed.withLock { state in
+                if state.checkMuted {
+                    state.mutedFrames += frames
+                    if peak > state.mutedPeak { state.mutedPeak = peak }
+                } else {
+                    state.unmutedFrames += frames
+                    if peak > state.unmutedPeak { state.unmutedPeak = peak }
+                }
+            }
+        }
+
+        try coordinator.start()
+        defer { coordinator.stop() }
+
+        let frames = 1_024
+        var sine = [Float](repeating: 0, count: frames * 2)
+        for i in 0..<frames {
+            let s = Float(sin(2.0 * Double.pi * 440.0 * Double(i) / 48_000.0)) * 0.05
+            sine[i * 2] = s
+            sine[i * 2 + 1] = s
+        }
+        for _ in 0..<4 {
+            sine.withUnsafeBufferPointer { ptr in
+                ring.writeInterleavedStereo(ptr.baseAddress!, frameCount: frames)
+            }
+        }
+
+        for _ in 0..<40 {
+            if observed.withLock({ $0.unmutedFrames }) >= frames * 4 { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let unmuted = observed.withLock { $0 }
+        #expect(unmuted.unmutedFrames >= frames, "Expected pre-AGC audio delivered to onProcessedPCM")
+        #expect(unmuted.unmutedPeak > 0.04 && unmuted.unmutedPeak < 0.06, "Expected clean pre-AGC amplitude ~0.05, got \(unmuted.unmutedPeak)")
+
+        // Now mute and verify onProcessedPCM receives zeros.
+        router.settings = AudioSettings(gainDb: 12.0, agcEnabled: true, isMuted: true)
+        observed.withLock { $0.checkMuted = true }
+        for _ in 0..<3 {
+            sine.withUnsafeBufferPointer { ptr in
+                ring.writeInterleavedStereo(ptr.baseAddress!, frameCount: frames)
+            }
+        }
+        for _ in 0..<40 {
+            if observed.withLock({ $0.mutedFrames }) >= frames * 3 { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let muted = observed.withLock { $0 }
+        #expect(muted.mutedFrames >= frames, "Expected muted chunks delivered to onProcessedPCM")
+        #expect(muted.mutedPeak == 0.0, "Expected silence when muted, got peak \(muted.mutedPeak)")
     }
 }

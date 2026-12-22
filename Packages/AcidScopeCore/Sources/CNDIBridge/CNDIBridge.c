@@ -18,6 +18,7 @@
 
 #define AS_NDI_FOURCC_VIDEO_UYVY AS_NDI_FOURCC('U', 'Y', 'V', 'Y')
 #define AS_NDI_FOURCC_VIDEO_BGRA AS_NDI_FOURCC('B', 'G', 'R', 'A')
+#define AS_NDI_FOURCC_VIDEO_BGRX AS_NDI_FOURCC('B', 'G', 'R', 'X')
 // CRITICAL: NDI planar float32 FourCC uses lowercase 'p'.
 #define AS_NDI_FOURCC_AUDIO_FLTP AS_NDI_FOURCC('F', 'L', 'T', 'p')
 
@@ -190,6 +191,8 @@ struct AcidScopeNDIReceiver {
     ndi_recv_instance_t instance;
     ndi_audio_frame_v3_t held_audio;
     bool has_held_audio;
+    ndi_video_frame_v2_t held_video;
+    bool has_held_video;
 };
 
 struct AcidScopeNDISender {
@@ -564,6 +567,47 @@ acidscope_ndi_receiver_t acidscope_ndi_receiver_create_audio_only(
     return receiver;
 }
 
+acidscope_ndi_receiver_t acidscope_ndi_receiver_create_video(
+    const char *source_name,
+    const char *source_url,
+    const char *receiver_name,
+    bool prefer_bgra
+) {
+    pthread_mutex_lock(&g_ndi_lock);
+    bool has_all = g_ndi_handle
+        && g_api.recv_create_v3
+        && g_api.recv_destroy
+        && g_api.recv_capture_v3
+        && g_api.recv_free_video_v2;
+    ndi_recv_create_v3_fn create_fn = g_api.recv_create_v3;
+    ndi_recv_destroy_fn destroy_fn = g_api.recv_destroy;
+    pthread_mutex_unlock(&g_ndi_lock);
+    if (!has_all) {
+        return NULL;
+    }
+
+    ndi_recv_create_v3_t settings = {0};
+    settings.source_to_connect_to.p_ndi_name = (source_name && source_name[0] != '\0') ? source_name : NULL;
+    settings.source_to_connect_to.p_url_address = (source_url && source_url[0] != '\0') ? source_url : NULL;
+    settings.color_format = prefer_bgra ? AS_NDI_RECV_COLOR_BGRX_BGRA : AS_NDI_RECV_COLOR_UYVY_BGRA;
+    settings.bandwidth = AS_NDI_RECV_BANDWIDTH_HIGHEST;
+    settings.allow_video_fields = false;
+    settings.p_ndi_recv_name = (receiver_name && receiver_name[0] != '\0') ? receiver_name : "AcidScope Video";
+
+    ndi_recv_instance_t instance = create_fn(&settings);
+    if (!instance) {
+        return NULL;
+    }
+
+    struct AcidScopeNDIReceiver *receiver = (struct AcidScopeNDIReceiver *)calloc(1, sizeof(struct AcidScopeNDIReceiver));
+    if (!receiver) {
+        destroy_fn(instance);
+        return NULL;
+    }
+    receiver->instance = instance;
+    return receiver;
+}
+
 void acidscope_ndi_receiver_connect(
     acidscope_ndi_receiver_t receiver,
     const char *source_name,
@@ -597,10 +641,25 @@ void acidscope_ndi_receiver_free_audio(acidscope_ndi_receiver_t receiver) {
     receiver->has_held_audio = false;
 }
 
+void acidscope_ndi_receiver_free_video(acidscope_ndi_receiver_t receiver) {
+    if (!receiver || !receiver->instance || !receiver->has_held_video) return;
+    pthread_mutex_lock(&g_ndi_lock);
+    ndi_recv_free_video_v2_fn free_video_fn = g_api.recv_free_video_v2;
+    pthread_mutex_unlock(&g_ndi_lock);
+    if (free_video_fn) {
+        free_video_fn(receiver->instance, &receiver->held_video);
+    }
+    memset(&receiver->held_video, 0, sizeof(receiver->held_video));
+    receiver->has_held_video = false;
+}
+
 void acidscope_ndi_receiver_destroy(acidscope_ndi_receiver_t receiver) {
     if (!receiver) return;
     if (receiver->has_held_audio) {
         acidscope_ndi_receiver_free_audio(receiver);
+    }
+    if (receiver->has_held_video) {
+        acidscope_ndi_receiver_free_video(receiver);
     }
     pthread_mutex_lock(&g_ndi_lock);
     ndi_recv_destroy_fn destroy_fn = g_api.recv_destroy;
@@ -676,6 +735,90 @@ acidscope_ndi_capture_result_t acidscope_ndi_receiver_capture_audio(
         case AS_NDI_FRAME_TYPE_VIDEO:
             if (free_video_fn) {
                 free_video_fn(receiver->instance, &video_frame);
+            }
+            return ACIDSCOPE_NDI_CAPTURE_OTHER;
+
+        case AS_NDI_FRAME_TYPE_METADATA:
+            if (free_meta_fn) {
+                free_meta_fn(receiver->instance, &meta_frame);
+            }
+            return ACIDSCOPE_NDI_CAPTURE_OTHER;
+
+        case AS_NDI_FRAME_TYPE_STATUS_CHANGE:
+        case AS_NDI_FRAME_TYPE_SOURCE_CHANGE:
+            return ACIDSCOPE_NDI_CAPTURE_STATUS_CHANGE;
+
+        case AS_NDI_FRAME_TYPE_ERROR:
+            return ACIDSCOPE_NDI_CAPTURE_ERROR;
+
+        default:
+            return (kind >= 100) ? ACIDSCOPE_NDI_CAPTURE_STATUS_CHANGE : ACIDSCOPE_NDI_CAPTURE_OTHER;
+    }
+}
+
+acidscope_ndi_capture_result_t acidscope_ndi_receiver_capture_video(
+    acidscope_ndi_receiver_t receiver,
+    uint32_t timeout_ms,
+    acidscope_ndi_video_frame_t *out_frame
+) {
+    if (out_frame) {
+        memset(out_frame, 0, sizeof(*out_frame));
+    }
+    if (!receiver || !receiver->instance) return ACIDSCOPE_NDI_CAPTURE_ERROR;
+
+    if (receiver->has_held_video) {
+        acidscope_ndi_receiver_free_video(receiver);
+    }
+
+    pthread_mutex_lock(&g_ndi_lock);
+    ndi_recv_capture_v3_fn capture_fn = g_api.recv_capture_v3;
+    ndi_recv_free_video_v2_fn free_video_fn = g_api.recv_free_video_v2;
+    ndi_recv_free_audio_v3_fn free_audio_fn = g_api.recv_free_audio_v3;
+    ndi_recv_free_metadata_fn free_meta_fn = g_api.recv_free_metadata;
+    pthread_mutex_unlock(&g_ndi_lock);
+
+    if (!capture_fn || !free_video_fn) return ACIDSCOPE_NDI_CAPTURE_ERROR;
+
+    ndi_video_frame_v2_t video_frame = {0};
+    ndi_audio_frame_v3_t audio_frame = {0};
+    ndi_metadata_frame_t meta_frame = {0};
+
+    int32_t kind = capture_fn(receiver->instance, &video_frame, &audio_frame, &meta_frame, timeout_ms);
+    switch (kind) {
+        case AS_NDI_FRAME_TYPE_NONE:
+            return ACIDSCOPE_NDI_CAPTURE_NONE;
+
+        case AS_NDI_FRAME_TYPE_VIDEO: {
+            bool supported_fmt = (video_frame.FourCC == AS_NDI_FOURCC_VIDEO_UYVY
+                || video_frame.FourCC == AS_NDI_FOURCC_VIDEO_BGRA
+                || video_frame.FourCC == AS_NDI_FOURCC_VIDEO_BGRX);
+            if (supported_fmt
+                && video_frame.p_data != NULL
+                && video_frame.xres > 0
+                && video_frame.yres > 0
+                && video_frame.line_stride_in_bytes > 0) {
+                receiver->held_video = video_frame;
+                receiver->has_held_video = true;
+                if (out_frame) {
+                    out_frame->width = (int32_t)video_frame.xres;
+                    out_frame->height = (int32_t)video_frame.yres;
+                    out_frame->line_stride_bytes = (int32_t)video_frame.line_stride_in_bytes;
+                    out_frame->fps_num = (int32_t)video_frame.frame_rate_N;
+                    out_frame->fps_den = (int32_t)video_frame.frame_rate_D;
+                    out_frame->pixel_format = (video_frame.FourCC == AS_NDI_FOURCC_VIDEO_UYVY)
+                        ? ACIDSCOPE_NDI_PIXEL_UYVY
+                        : ACIDSCOPE_NDI_PIXEL_BGRA;
+                    out_frame->data = (const uint8_t *)video_frame.p_data;
+                }
+                return ACIDSCOPE_NDI_CAPTURE_VIDEO;
+            }
+            free_video_fn(receiver->instance, &video_frame);
+            return ACIDSCOPE_NDI_CAPTURE_OTHER;
+        }
+
+        case AS_NDI_FRAME_TYPE_AUDIO:
+            if (free_audio_fn) {
+                free_audio_fn(receiver->instance, &audio_frame);
             }
             return ACIDSCOPE_NDI_CAPTURE_OTHER;
 

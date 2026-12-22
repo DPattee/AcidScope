@@ -63,16 +63,22 @@ const acidscope_ndi_source_t *acidscope_ndi_finder_get_sources(
     uint32_t *out_count
 );
 
-// MARK: - NDI Receiver (Audio-Only)
+// MARK: - NDI Receiver (Audio-Only & Video Test Helpers)
 
 typedef struct AcidScopeNDIReceiver *acidscope_ndi_receiver_t;
+
+typedef enum acidscope_ndi_pixel_format_t {
+    ACIDSCOPE_NDI_PIXEL_UYVY = 0,
+    ACIDSCOPE_NDI_PIXEL_BGRA = 1
+} acidscope_ndi_pixel_format_t;
 
 typedef enum acidscope_ndi_capture_result_t {
     ACIDSCOPE_NDI_CAPTURE_NONE = 0,
     ACIDSCOPE_NDI_CAPTURE_AUDIO = 1,
     ACIDSCOPE_NDI_CAPTURE_STATUS_CHANGE = 2,
     ACIDSCOPE_NDI_CAPTURE_ERROR = 3,
-    ACIDSCOPE_NDI_CAPTURE_OTHER = 4
+    ACIDSCOPE_NDI_CAPTURE_OTHER = 4,
+    ACIDSCOPE_NDI_CAPTURE_VIDEO = 5
 } acidscope_ndi_capture_result_t;
 
 typedef struct acidscope_ndi_audio_frame_t {
@@ -83,10 +89,27 @@ typedef struct acidscope_ndi_audio_frame_t {
     const float *planar_data;
 } acidscope_ndi_audio_frame_t;
 
+typedef struct acidscope_ndi_video_frame_t {
+    int32_t width;
+    int32_t height;
+    int32_t line_stride_bytes;
+    int32_t fps_num;
+    int32_t fps_den;
+    acidscope_ndi_pixel_format_t pixel_format;
+    const uint8_t *data;
+} acidscope_ndi_video_frame_t;
+
 acidscope_ndi_receiver_t acidscope_ndi_receiver_create_audio_only(
     const char *source_name,
     const char *source_url,
     const char *receiver_name
+);
+
+acidscope_ndi_receiver_t acidscope_ndi_receiver_create_video(
+    const char *source_name,
+    const char *source_url,
+    const char *receiver_name,
+    bool prefer_bgra
 );
 
 void acidscope_ndi_receiver_connect(
@@ -109,14 +132,19 @@ acidscope_ndi_capture_result_t acidscope_ndi_receiver_capture_audio(
 
 void acidscope_ndi_receiver_free_audio(acidscope_ndi_receiver_t receiver);
 
+/// Captures a video frame (UYVY, BGRA, or BGRX mapped to BGRA). When returning `ACIDSCOPE_NDI_CAPTURE_VIDEO`,
+/// caller MUST invoke `acidscope_ndi_receiver_free_video(receiver)` before the next capture or destroy.
+acidscope_ndi_capture_result_t acidscope_ndi_receiver_capture_video(
+    acidscope_ndi_receiver_t receiver,
+    uint32_t timeout_ms,
+    acidscope_ndi_video_frame_t *out_frame
+);
+
+void acidscope_ndi_receiver_free_video(acidscope_ndi_receiver_t receiver);
+
 // MARK: - NDI Sender (Async Video v2 + Planar Float32 Audio v3)
 
 typedef struct AcidScopeNDISender *acidscope_ndi_sender_t;
-
-typedef enum acidscope_ndi_pixel_format_t {
-    ACIDSCOPE_NDI_PIXEL_UYVY = 0,
-    ACIDSCOPE_NDI_PIXEL_BGRA = 1
-} acidscope_ndi_pixel_format_t;
 
 acidscope_ndi_sender_t acidscope_ndi_sender_create(
     const char *stream_name,

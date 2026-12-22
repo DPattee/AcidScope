@@ -34,6 +34,7 @@ public final class NDIVideoSendSink: @unchecked Sendable {
     private let audioDrainScheduled = Atomic<Bool>(false)
     private let audioSampleRateAtomic = Atomic<UInt64>(48_000)
     private let onReceiverCountChangedBox = Mutex<(@Sendable (Int) -> Void)?>(nil)
+    private let onConfigurationAppliedBox = Mutex<(@Sendable (String?, Int) -> Void)?>(nil)
 
     // Exclusively owned by `sendQueue`
     private var sender: acidscope_ndi_sender_t?
@@ -54,6 +55,11 @@ public final class NDIVideoSendSink: @unchecked Sendable {
     public var onReceiverCountChanged: (@Sendable (Int) -> Void)? {
         get { onReceiverCountChangedBox.withLock { $0 } }
         set { onReceiverCountChangedBox.withLock { $0 = newValue } }
+    }
+
+    public var onConfigurationApplied: (@Sendable (String?, Int) -> Void)? {
+        get { onConfigurationAppliedBox.withLock { $0 } }
+        set { onConfigurationAppliedBox.withLock { $0 = newValue } }
     }
 
     public var activeSourceName: String? {
@@ -151,9 +157,15 @@ public final class NDIVideoSendSink: @unchecked Sendable {
             audioRingBuffer.requestReset()
         }
 
-        sendQueue.sync {
-            applyConfigurationOnQueue(sanitized)
+        sendQueue.async { [weak self] in
+            self?.applyConfigurationOnQueue(sanitized)
         }
+    }
+
+    /// Blocks until previously enqueued configuration and frame-submission work completes.
+    public func waitUntilIdle() {
+        sendQueue.sync {}
+        submitQueue.sync {}
     }
 
     public func stop() {
@@ -257,6 +269,8 @@ public final class NDIVideoSendSink: @unchecked Sendable {
                 $0.activeSourceName = nil
             }
             updateReceiverCount(0)
+            let cb = onConfigurationAppliedBox.withLock { $0 }
+            cb?(nil, 0)
             return
         }
 
@@ -299,7 +313,9 @@ public final class NDIVideoSendSink: @unchecked Sendable {
             senderGeneration &+= 1
             senderStreamName = config.streamName
             senderGroups = config.groups
-            nextBufferIndex = 0
+            senderLock.withLock { _ in
+                nextBufferIndex = 0
+            }
 
             let fullName: String?
             if let cName = acidscope_ndi_sender_get_source_name(created) {
@@ -324,7 +340,12 @@ public final class NDIVideoSendSink: @unchecked Sendable {
         // Emit one initial frame immediately if a frame is already published so receivers negotiate quickly.
         if needsSenderRecreate {
             pollReceiversOnQueue()
+            submitLatestFrame()
         }
+        let appliedName = configBox.withLock { $0.activeSourceName }
+        let appliedRX = receiverCountAtomic.load(ordering: .acquiring)
+        let cb = onConfigurationAppliedBox.withLock { $0 }
+        cb?(appliedName, appliedRX)
     }
 
     private func ensureBuffersOnQueue(width: Int, height: Int, format: NDIPixelFormat) {
@@ -361,7 +382,9 @@ public final class NDIVideoSendSink: @unchecked Sendable {
         allocatedWidth = alignedW
         allocatedHeight = alignedH
         allocatedFormat = format
-        nextBufferIndex = 0
+        senderLock.withLock { _ in
+            nextBufferIndex = 0
+        }
     }
 
     private func waitForInFlightEncoding() {
@@ -387,7 +410,7 @@ public final class NDIVideoSendSink: @unchecked Sendable {
         let targetW = allocatedWidth
         let targetH = allocatedHeight
         let targetFmt = allocatedFormat
-        let bufferIndex = nextBufferIndex
+        let bufferIndex = senderLock.withLock { _ in nextBufferIndex }
         let buffer = outputBuffers[bufferIndex]
 
         guard let commandBuffer = commandQueue.makeCommandBuffer() else {

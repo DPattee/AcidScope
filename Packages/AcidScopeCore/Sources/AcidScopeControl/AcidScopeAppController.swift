@@ -988,22 +988,23 @@ public final class AcidScopeAppController {
             return
         }
         ndiVideoSink.updateConfiguration(ndiVideo)
-        ndiActiveSourceName = ndiVideoSink.activeSourceName
-        let rx = ndiVideoSink.receiverCount
-        if ndiVideo.receiverCount != rx {
-            ndiVideo = NDIVideoState(
-                enabled: ndiVideo.enabled,
-                streamName: ndiVideo.streamName,
-                groups: ndiVideo.groups,
-                width: ndiVideo.width,
-                height: ndiVideo.height,
-                fps: ndiVideo.fps,
-                pixelFormat: ndiVideo.pixelFormat,
-                includeAudio: ndiVideo.includeAudio,
-                hudBurnIn: ndiVideo.hudBurnIn,
-                pauseWhenNoReceivers: ndiVideo.pauseWhenNoReceivers,
-                receiverCount: rx
-            )
+        if !ndiVideo.enabled {
+            ndiActiveSourceName = nil
+            if ndiVideo.receiverCount != 0 {
+                ndiVideo = NDIVideoState(
+                    enabled: false,
+                    streamName: ndiVideo.streamName,
+                    groups: ndiVideo.groups,
+                    width: ndiVideo.width,
+                    height: ndiVideo.height,
+                    fps: ndiVideo.fps,
+                    pixelFormat: ndiVideo.pixelFormat,
+                    includeAudio: ndiVideo.includeAudio,
+                    hudBurnIn: ndiVideo.hudBurnIn,
+                    pauseWhenNoReceivers: ndiVideo.pauseWhenNoReceivers,
+                    receiverCount: 0
+                )
+            }
         }
     }
 
@@ -1306,12 +1307,9 @@ public final class AcidScopeAppController {
 
     private func applyNDIHUDToast() {
         ndiHUDHideTask?.cancel()
-        if localVideo.hudMode == .always {
-            ndiHUDToastVisible = true
-            syncNDIHUDBurnIn()
-            return
-        }
         // Pulse the NDI burn-in toast independently even when the local HUD mode is `.off`.
+        // Always auto-hide after `hudDurationSec` so switching local HUD from `.always` to `.off`
+        // never leaves the NDI toast stuck visible.
         ndiHUDToastVisible = true
         syncNDIHUDBurnIn()
         let duration = hudDurationSec
@@ -1471,6 +1469,28 @@ public final class AcidScopeAppController {
             }
             renderCoordinator?.ndiReceiverCountProvider = { [weak ndiVideoSink] in
                 ndiVideoSink?.receiverCount ?? 0
+            }
+            ndiVideoSink.onConfigurationApplied = { [weak self] sourceName, rxCount in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.ndiActiveSourceName = self.ndiVideo.enabled ? sourceName : nil
+                    let effectiveRX = self.ndiVideo.enabled ? rxCount : 0
+                    if self.ndiVideo.receiverCount != effectiveRX {
+                        self.ndiVideo = NDIVideoState(
+                            enabled: self.ndiVideo.enabled,
+                            streamName: self.ndiVideo.streamName,
+                            groups: self.ndiVideo.groups,
+                            width: self.ndiVideo.width,
+                            height: self.ndiVideo.height,
+                            fps: self.ndiVideo.fps,
+                            pixelFormat: self.ndiVideo.pixelFormat,
+                            includeAudio: self.ndiVideo.includeAudio,
+                            hudBurnIn: self.ndiVideo.hudBurnIn,
+                            pauseWhenNoReceivers: self.ndiVideo.pauseWhenNoReceivers,
+                            receiverCount: effectiveRX
+                        )
+                    }
+                }
             }
             ndiVideoSink.onReceiverCountChanged = { [weak self] count in
                 Task { @MainActor [weak self] in

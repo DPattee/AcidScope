@@ -266,4 +266,135 @@ struct MetalUYVYConverterTests {
         #expect(topGreenUYVY > 100, "Expected green shape in top half of UYVY output (top=\(topGreenUYVY), bottom=\(bottomGreenUYVY))")
         #expect(topGreenUYVY > bottomGreenUYVY * 4, "Expected green shape predominantly in top half of UYVY output (top=\(topGreenUYVY), bottom=\(bottomGreenUYVY))")
     }
+
+    @Test func hudBurnInUsesPremultipliedBlendingWithoutDarkFringing() throws {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let queue = device.makeCommandQueue() else {
+            Issue.record("No Metal device available")
+            return
+        }
+        let converter = try MetalUYVYConverter(device: device)
+
+        let w = 640
+        let h = 360
+        let whitePixels = Self.solidPixels(width: w, height: h, r: 255, g: 255, b: 255)
+        guard let srcTex = Self.makeBGRA8Texture(device: device, width: w, height: h, pixels: whitePixels),
+              let dstBuf = device.makeBuffer(length: w * h * 4, options: .storageModeShared),
+              let cb = queue.makeCommandBuffer() else {
+            Issue.record("Failed to allocate HUD test buffers")
+            return
+        }
+
+        let hud = NDIHUDBurnInState(
+            title: "Neon Test Preset",
+            author: "AcidScope",
+            audioSourceName: "Line In",
+            playlistName: "Late Night",
+            scanlinesEnabled: true,
+            isLocked: true,
+            isMuted: false,
+            isVisible: true
+        )
+        #expect(converter.encodeBGRA(
+            commandBuffer: cb,
+            source: srcTex,
+            destination: dstBuf,
+            outWidth: w,
+            outHeight: h,
+            flipY: true,
+            scalingMode: .aspectFill,
+            hudState: hud
+        ))
+        cb.commit()
+        cb.waitUntilCompleted()
+
+        let ptr = dstBuf.contents().assumingMemoryBound(to: UInt8.self)
+
+        // Pixels outside the compact bottom-left HUD strip (e.g. top-right) must remain pure white.
+        let topRightIdx = (20 * w + (w - 20)) * 4
+        #expect(ptr[topRightIdx + 0] == 255 && ptr[topRightIdx + 1] == 255 && ptr[topRightIdx + 2] == 255)
+
+        // Inspect bottom-left quadrant containing the HUD strip:
+        // Expect darkened translucent panel pixels AND bright crisp cyan/green title/border pixels
+        // (proving premultiplied over avoids dark-fringing double-premultiplication).
+        var sawDarkenedPanel = false
+        var sawBrightAccent = false
+        for y in (h - 100)..<h {
+            for x in 0..<(w / 2 + 80) {
+                let idx = (y * w + x) * 4
+                let b = Int(ptr[idx + 0])
+                let g = Int(ptr[idx + 1])
+                let r = Int(ptr[idx + 2])
+                if r < 100 && g < 100 && b < 100 {
+                    sawDarkenedPanel = true
+                }
+                if g > 200 && b > 140 && r < 100 {
+                    sawBrightAccent = true
+                }
+            }
+        }
+        #expect(sawDarkenedPanel, "Expected translucent dark HUD panel over white source")
+        #expect(sawBrightAccent, "Expected crisp bright cyan/green HUD title/border without dark fringing")
+    }
+
+    @Test func aspectFitLetterboxesUltrawideInto16x9NDI() throws {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let queue = device.makeCommandQueue() else {
+            Issue.record("No Metal device available")
+            return
+        }
+        let converter = try MetalUYVYConverter(device: device)
+
+        // 4:1 ultrawide solid red source mapped into 16:9 destination.
+        let srcW = 256
+        let srcH = 64
+        let dstW = 256
+        let dstH = 144
+        let redPixels = Self.solidPixels(width: srcW, height: srcH, r: 255, g: 0, b: 0)
+        guard let srcTex = Self.makeBGRA8Texture(device: device, width: srcW, height: srcH, pixels: redPixels),
+              let fitBuf = device.makeBuffer(length: dstW * dstH * 4, options: .storageModeShared),
+              let fillBuf = device.makeBuffer(length: dstW * dstH * 4, options: .storageModeShared),
+              let cb = queue.makeCommandBuffer() else {
+            Issue.record("Failed to allocate scaling test buffers")
+            return
+        }
+
+        #expect(converter.encodeBGRA(
+            commandBuffer: cb,
+            source: srcTex,
+            destination: fitBuf,
+            outWidth: dstW,
+            outHeight: dstH,
+            flipY: true,
+            scalingMode: .aspectFit,
+            hudState: nil
+        ))
+        #expect(converter.encodeBGRA(
+            commandBuffer: cb,
+            source: srcTex,
+            destination: fillBuf,
+            outWidth: dstW,
+            outHeight: dstH,
+            flipY: true,
+            scalingMode: .aspectFill,
+            hudState: nil
+        ))
+        cb.commit()
+        cb.waitUntilCompleted()
+
+        let fitPtr = fitBuf.contents().assumingMemoryBound(to: UInt8.self)
+        let topIdx = (5 * dstW + dstW / 2) * 4
+        let midIdx = ((dstH / 2) * dstW + dstW / 2) * 4
+        let botIdx = ((dstH - 6) * dstW + dstW / 2) * 4
+
+        // Aspect fit produces black letterbox bars at top/bottom and red in the middle.
+        #expect(fitPtr[topIdx + 0] == 0 && fitPtr[topIdx + 1] == 0 && fitPtr[topIdx + 2] == 0)
+        #expect(fitPtr[botIdx + 0] == 0 && fitPtr[botIdx + 1] == 0 && fitPtr[botIdx + 2] == 0)
+        #expect(fitPtr[midIdx + 2] > 240 && fitPtr[midIdx + 1] < 10 && fitPtr[midIdx + 0] < 10)
+
+        // Aspect fill crops horizontally and fills top/bottom rows with red.
+        let fillPtr = fillBuf.contents().assumingMemoryBound(to: UInt8.self)
+        #expect(fillPtr[topIdx + 2] > 240 && fillPtr[topIdx + 0] < 10)
+        #expect(fillPtr[botIdx + 2] > 240 && fillPtr[botIdx + 0] < 10)
+    }
 }
