@@ -60,16 +60,16 @@ struct AudioPanelView: View {
                         Image(systemName: "speaker.slash.fill")
                             .foregroundStyle(palette.warning)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("System Audio Tap is Silent")
+                            Text("System Audio is Silent")
                                 .font(.system(size: 12, weight: .bold))
                                 .foregroundStyle(palette.primaryText)
-                            Text("macOS may be blocking System Audio Recording for AcidScope. Allow access in Privacy & Security → Screen & System Audio Recording, then click Retry Tap (or restart AcidScope if macOS requires relaunch).")
+                            Text("macOS may be blocking System Audio for AcidScope. Allow access in Privacy & Security → Screen & System Audio Recording, then click Retry (or restart AcidScope if macOS requires relaunch).")
                                 .font(.caption2)
                                 .foregroundStyle(palette.secondaryText)
                         }
                         Spacer()
                         HStack(spacing: 6) {
-                            Button("Retry Tap") {
+                            Button("Retry") {
                                 if controller.activeAudioSource.type == .appTap,
                                    let id = controller.activeAudioSource.identifier {
                                     controller.selectAppAudioTap(bundleIdOrPid: id, displayName: controller.activeAudioSource.displayName)
@@ -98,7 +98,7 @@ struct AudioPanelView: View {
                 }
 
                 // Input Conditioning
-                GroupBox("Audio Conditioning") {
+                GroupBox("Audio Filters") {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
                             Text("Input Gain")
@@ -139,7 +139,7 @@ struct AudioPanelView: View {
                                     )
                                 }
                             ))
-                            Toggle("Mute Feed", isOn: Binding(
+                            Toggle("Mute", isOn: Binding(
                                 get: { controller.audioSettings.isMuted },
                                 set: { val in
                                     controller.updateAudioSettings(
@@ -170,10 +170,10 @@ struct AudioPanelView: View {
                             Image(systemName: isSystemActive ? "checkmark.circle.fill" : "speaker.wave.3.fill")
                                 .foregroundStyle(isSystemActive ? palette.accent : palette.secondaryText)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("All System Audio (Process Tap)")
+                                Text("All System Audio")
                                     .font(.system(size: 12, weight: isSystemActive ? .semibold : .regular))
                                     .foregroundStyle(palette.primaryText)
-                                Text("Captures macOS output directly — excludes AcidScope, no virtual audio driver required.")
+                                Text("Captures all audio")
                                     .font(.caption2)
                                     .foregroundStyle(palette.secondaryText)
                             }
@@ -199,7 +199,7 @@ struct AudioPanelView: View {
                 GroupBox {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
-                            Text("Capture a single application's audio mixdown")
+                            Text("Capture a single application's audio")
                                 .font(.caption2)
                                 .foregroundStyle(palette.secondaryText)
                             Spacer()
@@ -262,7 +262,7 @@ struct AudioPanelView: View {
                 GroupBox {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text("Channel Pair Offset:")
+                            Text("Channel Pair:")
                                 .font(.caption)
                                 .foregroundStyle(palette.secondaryText)
                             let totalChannels = activeInputChannelCount
@@ -331,7 +331,7 @@ struct AudioPanelView: View {
                 GroupBox {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text("Receive audio-only streams over LAN via NDI")
+                            Text("Receive audio over local network via NDI")
                                 .font(.caption2)
                                 .foregroundStyle(palette.secondaryText)
                             Spacer()
@@ -421,7 +421,7 @@ struct AudioPanelView: View {
                         Divider()
                             .overlay(palette.bezel.opacity(0.6))
 
-                        DisclosureGroup("Discovery Settings (Groups / Extra IPs)") {
+                        DisclosureGroup("Discovery Settings") {
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack {
                                     Text("Groups")
@@ -459,7 +459,7 @@ struct AudioPanelView: View {
                     }
                     .padding(6)
                 } label: {
-                    Label("NDI Audio Sources", systemImage: "network")
+                    Label("NDI Audio", systemImage: "network")
                 }
             }
             .padding(14)

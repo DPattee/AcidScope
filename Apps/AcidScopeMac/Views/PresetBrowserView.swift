@@ -300,18 +300,18 @@ struct PresetBrowserView: View {
                                 .help("\(playlist.name) (\(playlist.slug))")
                                 .contextMenu {
                                     if isActive {
-                                        Button("Stop Playlist Playback") {
+                                        Button("Stop") {
                                             controller.activatePlaylist(id: nil, loadIfNeeded: false)
                                         }
                                     } else {
-                                        Button("Play Playlist") {
+                                        Button("Play") {
                                             controller.activatePlaylist(id: playlist.id)
                                         }
                                     }
                                     Button("Add Presets…") {
                                         activeSheet = .addPresetsToPlaylist(playlist.id)
                                     }
-                                    Button("Copy API / CLI Name") {
+                                    Button("Copy API Name") {
                                         copyToPasteboard(playlist.slug)
                                     }
                                     if canReorderPlaylists {
@@ -830,8 +830,8 @@ struct PresetBrowserView: View {
             }
             Spacer()
             Text(canReorder
-                 ? "Drag to reorder · Double-click: soft cut · Option+click: hard cut"
-                 : "Double-click: soft cut · Option+click: hard cut")
+                 ? "Drag to reorder · Double-click: queue · Option+click: play now"
+                 : "Double-click: queue · Option+click: play now")
                 .font(.caption2)
                 .foregroundStyle(palette.secondaryText)
         }
@@ -1109,10 +1109,10 @@ struct PresetBrowserView: View {
             }
         }
         .contextMenu {
-            Button("Load (Soft Cut)") {
+            Button("Play (Queue)") {
                 loadPresetInCurrentContext(id: preset.id, transition: .soft)
             }
-            Button("Load (Hard Cut)") {
+            Button("Play (Immediately)") {
                 loadPresetInCurrentContext(id: preset.id, transition: .hard)
             }
             Button(preset.isFavorite ? "Remove Favorite" : "Add Favorite") {
@@ -1121,7 +1121,7 @@ struct PresetBrowserView: View {
             Button("Edit Tags…") {
                 activeSheet = .editTags(preset.id)
             }
-            Button("Copy API / CLI Name") {
+            Button("Copy API Name") {
                 copyToPasteboard(preset.slug)
             }
 

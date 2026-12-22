@@ -9,7 +9,7 @@ struct ControlWindowView: View {
 
     enum ControlTab: String, CaseIterable, Identifiable {
         case presets = "Presets"
-        case audio = "Audio"
+        case audio = "Inputs"
         case outputs = "Outputs"
 
         var id: String { rawValue }
@@ -342,7 +342,7 @@ private struct TopDeckMetricsView: View {
                 if controller.ndiVideo.enabled {
                     let isStandby = controller.ndiVideo.pauseWhenNoReceivers && controller.ndiVideo.receiverCount == 0
                     let badgeColor = isStandby ? palette.warning : palette.accent
-                    Text(isStandby ? "NDI STANDBY" : "NDI · \(controller.ndiVideo.receiverCount) RX")
+                    Text(isStandby ? "NDI PAUSED" : "NDI · \(controller.ndiVideo.receiverCount) RX")
                         .font(.system(size: 9, weight: .bold, design: .monospaced))
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)

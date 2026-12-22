@@ -86,10 +86,10 @@ struct OutputsPanelView: View {
 
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                GroupBox("Local Display Visualizer") {
+                GroupBox("Local Display") {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 10) {
-                            Button(controller.isVisualizerOpen ? "Close Visualizer Window" : "Open Visualizer Window") {
+                            Button(controller.isVisualizerOpen ? "Hide Visualizer" : "Show Visualizer") {
                                 controller.setVisualizerOpen(!controller.isVisualizerOpen)
                             }
                             .buttonStyle(.borderedProminent)
@@ -194,11 +194,11 @@ struct OutputsPanelView: View {
                     .padding(6)
                 }
 
-                GroupBox("NDI Video Output") {
+                GroupBox("NDI Output") {
                     let badge = ndiStatusBadge
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 12) {
-                            Toggle("Enable NDI Send", isOn: Binding(
+                            Toggle("Enable NDI", isOn: Binding(
                                 get: { controller.ndiVideo.enabled },
                                 set: { controller.setNDIVideoEnabled($0) }
                             ))
@@ -315,7 +315,7 @@ struct OutputsPanelView: View {
                         .font(.caption)
 
                         HStack(spacing: 16) {
-                            Toggle("Include Audio Passthrough", isOn: Binding(
+                            Toggle("Include Audio", isOn: Binding(
                                 get: { controller.ndiVideo.includeAudio },
                                 set: { val in
                                     controller.updateNDIVideo { c in
@@ -329,7 +329,7 @@ struct OutputsPanelView: View {
                                     }
                                 }
                             ))
-                            Toggle("Burn-In Retro HUD", isOn: Binding(
+                            Toggle("Include HUD", isOn: Binding(
                                 get: { controller.ndiVideo.hudBurnIn },
                                 set: { val in
                                     controller.updateNDIVideo { c in
@@ -343,7 +343,7 @@ struct OutputsPanelView: View {
                                     }
                                 }
                             ))
-                            Toggle("Pause Render When No Receivers", isOn: Binding(
+                            Toggle("Pause When No Receivers Detected", isOn: Binding(
                                 get: { controller.ndiVideo.pauseWhenNoReceivers },
                                 set: { val in
                                     controller.updateNDIVideo { c in

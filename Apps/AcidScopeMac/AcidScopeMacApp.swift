@@ -42,7 +42,7 @@ struct AcidScopeMacApp: App {
     @NSApplicationDelegateAdaptor(AcidScopeAppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        Window("AcidScope Controls", id: "controls") {
+        Window("AcidScope Settings", id: "controls") {
             ControlWindowView(controller: appDelegate.controller)
         }
         .defaultSize(width: 900, height: 620)
