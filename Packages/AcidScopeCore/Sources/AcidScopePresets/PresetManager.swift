@@ -274,12 +274,16 @@ public final class PresetManager: @unchecked Sendable {
 
     @discardableResult
     public func next() -> (info: PresetInfo, url: URL)? {
-        let targetId = stateBox.withLock { state -> String? in
+        let target = stateBox.withLock { state -> (String, Bool)? in
             if state.historyIndex + 1 < state.history.count {
-                let nextHistId = state.history[state.historyIndex + 1]
-                if let idx = state.byId[nextHistId], !state.entries[idx].info.isQuarantined {
-                    state.historyIndex += 1
-                    return nextHistId
+                var idx = state.historyIndex + 1
+                while idx < state.history.count {
+                    let nextHistId = state.history[idx]
+                    if let entryIdx = state.byId[nextHistId], !state.entries[entryIdx].info.isQuarantined {
+                        state.historyIndex = idx
+                        return (nextHistId, false)
+                    }
+                    idx += 1
                 }
             }
             let validIndices = state.entries.indices.filter { !state.entries[$0].info.isQuarantined }
@@ -287,18 +291,18 @@ public final class PresetManager: @unchecked Sendable {
             if state.isShuffled && validIndices.count > 1 {
                 let candidates = validIndices.filter { state.entries[$0].info.id != state.currentPresetId }
                 if let chosen = candidates.randomElement() {
-                    return state.entries[chosen].info.id
+                    return (state.entries[chosen].info.id, true)
                 }
             }
             if let currentId = state.currentPresetId, let curIdx = state.byId[currentId] {
                 if let nextPos = validIndices.first(where: { $0 > curIdx }) {
-                    return state.entries[nextPos].info.id
+                    return (state.entries[nextPos].info.id, true)
                 }
             }
-            return state.entries[validIndices[0]].info.id
+            return (state.entries[validIndices[0]].info.id, true)
         }
-        guard let targetId else { return nil }
-        return select(id: targetId, recordHistory: true)
+        guard let target else { return nil }
+        return select(id: target.0, recordHistory: target.1)
     }
 
     @discardableResult

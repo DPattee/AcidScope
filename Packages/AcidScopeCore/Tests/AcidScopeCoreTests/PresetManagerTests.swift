@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import AcidScopePresets
 
@@ -83,5 +84,70 @@ struct PresetManagerTests {
         #expect(persisted?.isFavorite == true)
         #expect(persisted?.isQuarantined == true)
         #expect(persisted?.quarantineReason == "shader error")
+    }
+
+    @Test func nextPreservesForwardHistoryAfterPrevious() throws {
+        let storeURL = tempStoreURL()
+        defer { try? FileManager.default.removeItem(at: storeURL.deletingLastPathComponent()) }
+
+        let manager = PresetManager(
+            bundledFolder: Self.repoPresetsDir(),
+            storeURL: storeURL,
+            enableFileWatcher: false
+        )
+        _ = manager.rescan()
+        let all = manager.list()
+        #expect(all.count >= 3)
+
+        let a = all[0].id
+        let b = all[1].id
+        let c = all[2].id
+
+        #expect(manager.select(id: a)?.info.id == a)
+        #expect(manager.select(id: b)?.info.id == b)
+        #expect(manager.select(id: c)?.info.id == c)
+        #expect(manager.historyIndex == 2)
+
+        #expect(manager.previous()?.info.id == b)
+        #expect(manager.historyIndex == 1)
+        #expect(manager.previous()?.info.id == a)
+        #expect(manager.historyIndex == 0)
+
+        #expect(manager.next()?.info.id == b)
+        #expect(manager.historyIndex == 1)
+        #expect(manager.next()?.info.id == c)
+        #expect(manager.historyIndex == 2)
+    }
+
+    @Test func liveFileWatcherRescansWithoutDeadlocking() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("acidscope-fsevents-test-\(UUID().uuidString)", isDirectory: true)
+        let watchedDir = tempRoot.appendingPathComponent("Watched", isDirectory: true)
+        try FileManager.default.createDirectory(at: watchedDir, withIntermediateDirectories: true)
+        let storeURL = tempRoot.appendingPathComponent("store.json")
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let manager = PresetManager(
+            bundledFolder: nil,
+            storeURL: storeURL,
+            enableFileWatcher: true
+        )
+        let updated = Mutex<Bool>(false)
+        manager.onLibraryChanged = { items in
+            if items.contains(where: { $0.fileName == "LiveAdded.milk" }) {
+                updated.withLock { $0 = true }
+            }
+        }
+
+        _ = try await manager.addUserFolder(watchedDir)
+        let sampleMilk = try Data(contentsOf: Self.repoPresetsDir().appendingPathComponent("AcidScope - Neon Oscilloscope.milk"))
+        try await Task.sleep(for: .milliseconds(250))
+        try sampleMilk.write(to: watchedDir.appendingPathComponent("LiveAdded.milk"))
+
+        let deadline = Date().addingTimeInterval(3.0)
+        while !updated.withLock({ $0 }) && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(updated.withLock { $0 }, "Expected live FSEvents rescan to discover LiveAdded.milk without deadlocking")
     }
 }

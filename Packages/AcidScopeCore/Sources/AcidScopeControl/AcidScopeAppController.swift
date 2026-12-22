@@ -171,7 +171,7 @@ public final class AcidScopeAppController {
             selectInputDevice(uid: defaultDevice.uid, channelOffset: 0)
         }
 
-        displaySleepManager.preventSleep()
+        updateDisplaySleepAssertion()
 
         NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
@@ -273,6 +273,7 @@ public final class AcidScopeAppController {
         playback = updated
         presetManager.isShuffled = updated.isShuffled
         renderCoordinator?.applyPlaybackState(updated)
+        updateDisplaySleepAssertion()
     }
 
     public func togglePause() {
@@ -462,6 +463,7 @@ public final class AcidScopeAppController {
             renderCoordinator?.setDisplaySyncActive(false)
             applyResolvedRenderSize(immediate: true)
         }
+        updateDisplaySleepAssertion()
         onToggleVisualizerWindow?(open)
     }
 
@@ -488,6 +490,7 @@ public final class AcidScopeAppController {
             isVisualizerOpen = true
             onToggleVisualizerWindow?(true)
         }
+        updateDisplaySleepAssertion()
         onApplyVisualizerMode?(mode, targetDisplay)
     }
 
@@ -601,6 +604,14 @@ public final class AcidScopeAppController {
         return NSScreen.main ?? NSScreen.screens.first
     }
 
+    private func updateDisplaySleepAssertion() {
+        if isVisualizerOpen && !playback.isPaused {
+            displaySleepManager.preventSleep()
+        } else {
+            displaySleepManager.allowSleep()
+        }
+    }
+
     private func triggerHUDToast() {
         presetToastID &+= 1
         applyHUDVisibility()
@@ -661,6 +672,21 @@ public final class AcidScopeAppController {
                 guard let self else { return }
                 self.renderCoordinator?.setAudioSampleRate(sr)
                 self.activeAudioSource = self.audioEngine.activeSource
+            }
+        }
+
+        audioEngine.onActiveInputDeviceDisconnected = { [weak self] deviceName in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.audioDevices = self.audioEngine.availableInputDevices()
+                if let fallback = self.audioDevices.first(where: { $0.isDefault }) ?? self.audioDevices.first {
+                    self.selectInputDevice(uid: fallback.uid, channelOffset: 0)
+                    self.lastError = "Audio input disconnected (\(deviceName)). Switched to \(fallback.name)."
+                } else {
+                    self.activeAudioSource = self.audioEngine.activeSource
+                    self.lastError = "Audio input disconnected (\(deviceName)). Audio capture stopped."
+                }
+                self.triggerHUDToast()
             }
         }
 

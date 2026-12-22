@@ -13,6 +13,7 @@ public final class AudioEngineManager: @unchecked Sendable {
     private struct Callbacks: Sendable {
         var onTargetProcessExited: (@Sendable (String) -> Void)?
         var onSampleRateChanged: (@Sendable (Double) -> Void)?
+        var onActiveInputDeviceDisconnected: (@Sendable (String) -> Void)?
     }
 
     private let lifecycleLock = Mutex<Void>(())
@@ -44,6 +45,11 @@ public final class AudioEngineManager: @unchecked Sendable {
     public var onSampleRateChanged: (@Sendable (Double) -> Void)? {
         get { callbacksBox.withLock { $0.onSampleRateChanged } }
         set { callbacksBox.withLock { $0.onSampleRateChanged = newValue } }
+    }
+
+    public var onActiveInputDeviceDisconnected: (@Sendable (String) -> Void)? {
+        get { callbacksBox.withLock { $0.onActiveInputDeviceDisconnected } }
+        set { callbacksBox.withLock { $0.onActiveInputDeviceDisconnected = newValue } }
     }
 
     public init(
@@ -82,6 +88,34 @@ public final class AudioEngineManager: @unchecked Sendable {
             }
             let callback = self.callbacksBox.withLock { $0.onSampleRateChanged }
             callback?(newRate)
+        }
+
+        self.inputSource.onSampleRateChanged = { [weak self] newRate in
+            guard let self else { return }
+            self.activeSourceBox.withLock { source in
+                guard source.type == .inputDevice else { return }
+                source = ActiveAudioSource(
+                    type: source.type,
+                    identifier: source.identifier,
+                    displayName: source.displayName,
+                    channelOffset: source.channelOffset,
+                    sampleRate: newRate,
+                    channels: source.channels,
+                    ndiConnectionState: source.ndiConnectionState
+                )
+            }
+            let callback = self.callbacksBox.withLock { $0.onSampleRateChanged }
+            callback?(newRate)
+        }
+
+        self.inputSource.onActiveDeviceDisconnected = { [weak self] deviceName in
+            guard let self else { return }
+            self.activeSourceBox.withLock { source in
+                guard source.type == .inputDevice else { return }
+                source = ActiveAudioSource(type: .inputDevice, displayName: "Stopped")
+            }
+            let callback = self.callbacksBox.withLock { $0.onActiveInputDeviceDisconnected }
+            callback?(deviceName)
         }
     }
 
