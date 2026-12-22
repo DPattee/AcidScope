@@ -15,3 +15,9 @@
 ## Status
 
 Early development — project scaffolding in progress.
+
+## Licenses & Trademarks
+
+- AcidScope is licensed under the [MIT License](LICENSE).
+- NDI® is a registered trademark of Vizrt NDI AB ([ndi.video](https://ndi.video/)).
+- AcidScope dynamically links `libprojectM` under the LGPL-2.1 license (`ThirdParty/projectM/LICENSE.txt`).

@@ -54,7 +54,22 @@ struct AcidScopeMacApp: App {
                     } else {
                         versionDetail = build
                     }
-                    NSApplication.shared.orderFrontStandardAboutPanel(options: [.version: versionDetail])
+                    let paragraph = NSMutableParagraphStyle()
+                    paragraph.alignment = .center
+                    let credits = NSAttributedString(
+                        string: "NDI® is a registered trademark of Vizrt NDI AB.\nIncludes libprojectM (LGPL-2.1) and MIT-licensed starter presets.",
+                        attributes: [
+                            .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
+                            .foregroundColor: NSColor.secondaryLabelColor,
+                            .paragraphStyle: paragraph
+                        ]
+                    )
+                    NSApplication.shared.orderFrontStandardAboutPanel(
+                        options: [
+                            .version: versionDetail,
+                            .credits: credits
+                        ]
+                    )
                 }
             }
         }

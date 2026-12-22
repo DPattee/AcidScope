@@ -18,5 +18,13 @@
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_acidscope._tcp</string>
+	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>AcidScope Remote uses the camera to scan QR codes displayed by AcidScope on your Mac for pairing.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>AcidScope Remote discovers and connects to AcidScope on your Mac over the local network.</string>
 </dict>
 </plist>

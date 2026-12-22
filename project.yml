@@ -145,6 +145,10 @@ targets:
       properties:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        NSLocalNetworkUsageDescription: "AcidScope Remote discovers and connects to AcidScope on your Mac over the local network."
+        NSBonjourServices:
+          - _acidscope._tcp
+        NSCameraUsageDescription: "AcidScope Remote uses the camera to scan QR codes displayed by AcidScope on your Mac for pairing."
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.acidscope.ios
