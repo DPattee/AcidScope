@@ -6,17 +6,137 @@ import AppKit
 import CoreGraphics
 import Foundation
 import Observation
+import OSLog
 
 public enum UIThemeMode: String, CaseIterable, Identifiable, Sendable {
-    case acid90s
+    case jazz
+    case outrun
     case nativeMac
 
     public var id: String { rawValue }
+
     public var label: String {
         switch self {
-        case .acid90s: return "Classic 90s Acid"
+        case .jazz: return "Jazz"
+        case .outrun: return "Outrun"
         case .nativeMac: return "Native macOS"
         }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .jazz: return "Jazz"
+        case .outrun: return "Outrun"
+        case .nativeMac: return "Native"
+        }
+    }
+
+    public var eraSubtitle: String {
+        switch self {
+        case .jazz: return "90s Solo Cup Swoosh"
+        case .outrun: return "80s Synthwave Sunset"
+        case .nativeMac: return "Adaptive macOS System"
+        }
+    }
+}
+
+public enum UIAppearanceMode: String, CaseIterable, Identifiable, Sendable {
+    case dark
+    case light
+    case system
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .dark: return "Dark"
+        case .light: return "Light"
+        case .system: return "System"
+        }
+    }
+}
+
+public struct PersistedAppSettings: Codable, Equatable, Sendable {
+    public var playback: PlaybackState
+    public var audioSettings: AudioSettings
+    public var audioSourceType: AudioSourceType?
+    public var audioSourceIdentifier: String?
+    public var audioSourceDisplayName: String?
+    public var audioChannelOffset: Int
+    public var renderResolutionPreset: RenderResolutionPreset
+    public var aspectScalingMode: AspectScalingMode
+    public var localDisplayMode: LocalDisplayMode
+    public var localDisplayId: String?
+    public var hudMode: HUDMode
+    public var hudDurationSec: Double
+    public var hudScanlinesEnabled: Bool
+    public var targetFPS: Int
+
+    public init(
+        playback: PlaybackState = PlaybackState(),
+        audioSettings: AudioSettings = AudioSettings(),
+        audioSourceType: AudioSourceType? = nil,
+        audioSourceIdentifier: String? = nil,
+        audioSourceDisplayName: String? = nil,
+        audioChannelOffset: Int = 0,
+        renderResolutionPreset: RenderResolutionPreset = .auto,
+        aspectScalingMode: AspectScalingMode = .aspectFill,
+        localDisplayMode: LocalDisplayMode = .windowed,
+        localDisplayId: String? = nil,
+        hudMode: HUDMode = .auto,
+        hudDurationSec: Double = 4.0,
+        hudScanlinesEnabled: Bool = true,
+        targetFPS: Int = 60
+    ) {
+        self.playback = playback
+        self.audioSettings = audioSettings
+        self.audioSourceType = audioSourceType
+        self.audioSourceIdentifier = audioSourceIdentifier
+        self.audioSourceDisplayName = audioSourceDisplayName
+        self.audioChannelOffset = audioChannelOffset
+        self.renderResolutionPreset = renderResolutionPreset
+        self.aspectScalingMode = aspectScalingMode
+        self.localDisplayMode = localDisplayMode
+        self.localDisplayId = localDisplayId
+        self.hudMode = hudMode
+        self.hudDurationSec = hudDurationSec
+        self.hudScanlinesEnabled = hudScanlinesEnabled
+        self.targetFPS = targetFPS
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case playback
+        case audioSettings
+        case audioSourceType
+        case audioSourceIdentifier
+        case audioSourceDisplayName
+        case audioChannelOffset
+        case renderResolutionPreset
+        case aspectScalingMode
+        case localDisplayMode
+        case localDisplayId
+        case hudMode
+        case hudDurationSec
+        case hudScanlinesEnabled
+        case targetFPS
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.playback = try container.decode(PlaybackState.self, forKey: .playback)
+        self.audioSettings = try container.decode(AudioSettings.self, forKey: .audioSettings)
+        self.audioSourceType = try container.decodeIfPresent(AudioSourceType.self, forKey: .audioSourceType)
+        self.audioSourceIdentifier = try container.decodeIfPresent(String.self, forKey: .audioSourceIdentifier)
+        self.audioSourceDisplayName = try container.decodeIfPresent(String.self, forKey: .audioSourceDisplayName)
+        self.audioChannelOffset = try container.decode(Int.self, forKey: .audioChannelOffset)
+        self.renderResolutionPreset = try container.decode(RenderResolutionPreset.self, forKey: .renderResolutionPreset)
+        self.aspectScalingMode = try container.decode(AspectScalingMode.self, forKey: .aspectScalingMode)
+        self.localDisplayMode = try container.decode(LocalDisplayMode.self, forKey: .localDisplayMode)
+        self.localDisplayId = try container.decodeIfPresent(String.self, forKey: .localDisplayId)
+        self.hudMode = try container.decode(HUDMode.self, forKey: .hudMode)
+        self.hudDurationSec = try container.decodeIfPresent(Double.self, forKey: .hudDurationSec) ?? 4.0
+        self.hudScanlinesEnabled = try container.decodeIfPresent(Bool.self, forKey: .hudScanlinesEnabled) ?? true
+        self.targetFPS = try container.decode(Int.self, forKey: .targetFPS)
     }
 }
 
@@ -31,11 +151,39 @@ public final class AcidScopeAppController {
     public let presetManager: PresetManager
     public let displaySleepManager = DisplaySleepManager()
 
+    private let userDefaults: UserDefaults
+    private var isRestoringSettings = false
+    private var savedAudioSource: (type: AudioSourceType, identifier: String?, displayName: String?, channelOffset: Int)?
+
+    nonisolated private static let logger = Logger(subsystem: "com.acidscope.mac", category: "controller")
+    private static let themeModeDefaultsKey = "AcidScope.uiThemeMode"
+    private static let appearanceModeDefaultsKey = "AcidScope.uiAppearanceMode"
+    private static let appSettingsDefaultsKey = "AcidScope.appSettings.v1"
+
     // Observable UI state
-    public var themeMode: UIThemeMode = .acid90s
+    public var themeMode: UIThemeMode = .jazz {
+        didSet {
+            guard !isRestoringSettings else { return }
+            userDefaults.set(themeMode.rawValue, forKey: Self.themeModeDefaultsKey)
+        }
+    }
+    public var appearanceMode: UIAppearanceMode = .dark {
+        didSet {
+            guard !isRestoringSettings else { return }
+            userDefaults.set(appearanceMode.rawValue, forKey: Self.appearanceModeDefaultsKey)
+        }
+    }
     public var playback = PlaybackState()
     public var presets: [PresetInfo] = []
     public var folders: [String] = []
+    public var userPresetFolders: [URL] = []
+    public var playlists: [PresetPlaylist] = []
+    public var activePlaylistId: String?
+    public var availableTags: [TagSummary] = []
+    public private(set) var libraryRevision: Int = 0
+    public var activePlaylist: PresetPlaylist? {
+        activePlaylistId.flatMap { id in playlists.first { $0.id == id } }
+    }
     public var currentPreset: PresetInfo?
     public var audioDevices: [AudioInputDevice] = []
     public var runningAudioApps: [RunningAudioApp] = []
@@ -46,22 +194,106 @@ public final class AcidScopeAppController {
     public var metrics = RenderMetrics()
     public var displays: [DisplayDescriptor] = []
     public var localVideo = LocalVideoState(enabled: false, mode: .windowed, hudMode: .auto, fps: 60)
-    public var aspectScalingMode: AspectScalingMode = .aspectFill
+    public var renderResolutionPreset: RenderResolutionPreset = .auto
+    public private(set) var renderWidth: Int = 1280
+    public private(set) var renderHeight: Int = 720
+    public var aspectScalingMode: AspectScalingMode = .aspectFill {
+        didSet {
+            guard !isRestoringSettings else { return }
+            persistAppSettings()
+        }
+    }
     public var isVisualizerOpen: Bool = false
+    public private(set) var isControlPreviewVisible: Bool = false
+    public private(set) var isVisualizerVisible: Bool = false
+    public var isRenderIdle: Bool { !isControlPreviewVisible && !isVisualizerVisible }
     public var hudVisible: Bool = false
+    public var hudDurationSec: Double = 4.0
+    public var hudScanlinesEnabled: Bool = true
     public var lastError: String?
     public var presetToastID: Int = 0
 
     private var hudHideTask: Task<Void, Never>?
+    private var resizeDebounceTask: Task<Void, Never>?
+    private var lastVisualizerDrawableSize: CGSize = .zero
+    private var lastVisualizerNativeDisplaySize: CGSize?
     private var hasBootstrapped = false
 
     public var onToggleVisualizerWindow: ((Bool) -> Void)?
     public var onApplyVisualizerMode: ((LocalDisplayMode, String?) -> Void)?
 
-    public init() {
+    public init(
+        userDefaults: UserDefaults = .standard,
+        presetStoreURL: URL = PresetStore.defaultStoreURL()
+    ) {
+        self.userDefaults = userDefaults
+        self.isRestoringSettings = true
+
+        if let savedThemeRaw = userDefaults.string(forKey: Self.themeModeDefaultsKey),
+           let savedTheme = UIThemeMode(rawValue: savedThemeRaw) {
+            self.themeMode = savedTheme
+        }
+        if let savedAppearanceRaw = userDefaults.string(forKey: Self.appearanceModeDefaultsKey),
+           let savedAppearance = UIAppearanceMode(rawValue: savedAppearanceRaw) {
+            self.appearanceMode = savedAppearance
+        }
+
         self.audioEngine = AudioEngineManager()
         let bundledURL = Self.findBundledPresetsDirectory()
-        self.presetManager = PresetManager(bundledFolder: bundledURL)
+        self.presetManager = PresetManager(bundledFolder: bundledURL, storeURL: presetStoreURL)
+        self.userPresetFolders = self.presetManager.userFolders
+        self.playlists = self.presetManager.playlists
+        self.activePlaylistId = self.presetManager.activePlaylistId
+        self.availableTags = self.presetManager.allTags()
+
+        var initialFPS = 60
+        if let data = userDefaults.data(forKey: Self.appSettingsDefaultsKey),
+           let saved = try? JSONDecoder().decode(PersistedAppSettings.self, from: data) {
+            let restoredPlayback = PlaybackState(
+                isPaused: false,
+                isPresetLocked: saved.playback.isPresetLocked,
+                isShuffled: saved.playback.isShuffled,
+                presetDurationSec: saved.playback.presetDurationSec,
+                softCutDurationSec: saved.playback.softCutDurationSec,
+                beatSensitivity: saved.playback.beatSensitivity,
+                hardCutEnabled: saved.playback.hardCutEnabled,
+                hardCutSensitivity: saved.playback.hardCutSensitivity,
+                hardCutDurationSec: saved.playback.hardCutDurationSec,
+                meshWidth: saved.playback.meshWidth,
+                meshHeight: saved.playback.meshHeight
+            )
+            self.playback = restoredPlayback
+            self.presetManager.isShuffled = restoredPlayback.isShuffled
+            let restoredAudioSettings = AudioSettings(
+                gainDb: min(max(saved.audioSettings.gainDb, -24.0), 24.0),
+                agcEnabled: saved.audioSettings.agcEnabled,
+                isMuted: saved.audioSettings.isMuted
+            )
+            self.audioSettings = restoredAudioSettings
+            self.audioEngine.updateSettings(restoredAudioSettings)
+            if let sourceType = saved.audioSourceType {
+                self.savedAudioSource = (
+                    type: sourceType,
+                    identifier: saved.audioSourceIdentifier,
+                    displayName: saved.audioSourceDisplayName,
+                    channelOffset: saved.audioChannelOffset
+                )
+            }
+            self.renderResolutionPreset = saved.renderResolutionPreset
+            self.aspectScalingMode = saved.aspectScalingMode
+            let clampedFPS = max(1, min(saved.targetFPS, 120))
+            initialFPS = clampedFPS
+            self.localVideo = LocalVideoState(
+                enabled: false,
+                mode: saved.localDisplayMode,
+                displayId: saved.localDisplayId,
+                hudMode: saved.hudMode,
+                fps: clampedFPS
+            )
+            self.hudDurationSec = min(max(saved.hudDurationSec, 1.0), 15.0)
+            self.hudScanlinesEnabled = saved.hudScanlinesEnabled
+        }
+
         let pool = IOSurfacePool()
         self.surfacePool = pool
         if let pool {
@@ -71,12 +303,13 @@ public final class AcidScopeAppController {
                 audioRouter: audioEngine.router,
                 width: 1280,
                 height: 720,
-                targetFPS: 60
+                targetFPS: initialFPS
             )
         } else {
             self.renderCoordinator = nil
         }
 
+        self.isRestoringSettings = false
         wireCallbacks()
     }
 
@@ -96,7 +329,16 @@ public final class AcidScopeAppController {
                     currentPreset = first.info
                     renderCoordinator.loadPreset(at: first.url.path, transition: .hard)
                     triggerHUDToast()
+                } else if presetManager.activePlaylistId != nil {
+                    _ = presetManager.setActivePlaylist(id: nil)
+                    syncPresetLibraryState()
+                    if let fallback = presetManager.next() {
+                        currentPreset = fallback.info
+                        renderCoordinator.loadPreset(at: fallback.url.path, transition: .hard)
+                        triggerHUDToast()
+                    }
                 }
+                updateRenderIdleState()
             } catch {
                 lastError = "Render engine failed to start: \(error)"
             }
@@ -104,12 +346,34 @@ public final class AcidScopeAppController {
             lastError = "No Metal device available."
         }
 
-        // Start default input device if available
-        if let defaultDevice = audioDevices.first(where: { $0.isDefault }) ?? audioDevices.first {
+        // Restore persisted audio source if available, else start default input device
+        if let saved = savedAudioSource {
+            switch saved.type {
+            case .systemTap:
+                selectSystemAudioTap()
+            case .appTap:
+                if let id = saved.identifier,
+                   runningAudioApps.contains(where: { ($0.bundleId ?? String($0.pid)) == id || $0.name == id }) {
+                    selectAppAudioTap(bundleIdOrPid: id, displayName: saved.displayName)
+                } else if let defaultDevice = audioDevices.first(where: { $0.isDefault }) ?? audioDevices.first {
+                    selectInputDevice(uid: defaultDevice.uid, channelOffset: 0)
+                }
+            case .inputDevice:
+                if let id = saved.identifier, audioDevices.contains(where: { $0.uid == id }) {
+                    selectInputDevice(uid: id, channelOffset: saved.channelOffset)
+                } else if let defaultDevice = audioDevices.first(where: { $0.isDefault }) ?? audioDevices.first {
+                    selectInputDevice(uid: defaultDevice.uid, channelOffset: 0)
+                }
+            case .ndi:
+                if let defaultDevice = audioDevices.first(where: { $0.isDefault }) ?? audioDevices.first {
+                    selectInputDevice(uid: defaultDevice.uid, channelOffset: 0)
+                }
+            }
+        } else if let defaultDevice = audioDevices.first(where: { $0.isDefault }) ?? audioDevices.first {
             selectInputDevice(uid: defaultDevice.uid, channelOffset: 0)
         }
 
-        displaySleepManager.preventSleep()
+        updateDisplaySleepAssertion()
 
         NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
@@ -124,18 +388,29 @@ public final class AcidScopeAppController {
 
     public func shutdown() {
         hudHideTask?.cancel()
+        resizeDebounceTask?.cancel()
+        resizeDebounceTask = nil
         audioEngine.stopAll()
         renderCoordinator?.stop()
         displaySleepManager.allowSleep()
     }
 
-    // MARK: - Presets
+    // MARK: - Presets, Playlists & Tags
+
+    private func syncPresetLibraryState() {
+        presets = presetManager.list()
+        folders = presetManager.folders()
+        userPresetFolders = presetManager.userFolders
+        playlists = presetManager.playlists
+        activePlaylistId = presetManager.activePlaylistId
+        availableTags = presetManager.allTags()
+        currentPreset = presetManager.currentPreset
+        libraryRevision &+= 1
+    }
 
     public func rescanPresets() {
         _ = presetManager.rescan()
-        presets = presetManager.list()
-        folders = presetManager.folders()
-        currentPreset = presetManager.currentPreset
+        syncPresetLibraryState()
     }
 
     public func addPresetFolder() {
@@ -148,58 +423,177 @@ public final class AcidScopeAppController {
         Task {
             do {
                 _ = try await presetManager.addUserFolder(url)
-                presets = presetManager.list()
-                folders = presetManager.folders()
+                syncPresetLibraryState()
             } catch {
                 lastError = "Failed to add folder: \(error)"
             }
         }
     }
 
-    public func selectPreset(id: String, transition: TransitionType = .soft) {
-        guard let selected = presetManager.select(id: id) else { return }
-        currentPreset = selected.info
-        presets = presetManager.list()
+    public func removePresetFolder(_ url: URL) {
+        Task {
+            do {
+                _ = try await presetManager.removeUserFolder(url)
+                syncPresetLibraryState()
+            } catch {
+                lastError = "Failed to remove folder: \(error)"
+            }
+        }
+    }
+
+    public func selectPreset(
+        id: String,
+        playlistId: String? = nil,
+        updateActivePlaylist: Bool = false,
+        transition: TransitionType = .soft
+    ) {
+        if updateActivePlaylist {
+            _ = presetManager.setActivePlaylist(id: playlistId)
+        }
+        guard let selected = presetManager.select(id: id) else {
+            if updateActivePlaylist {
+                syncPresetLibraryState()
+            }
+            return
+        }
+        syncPresetLibraryState()
         renderCoordinator?.loadPreset(at: selected.url.path, transition: transition)
         triggerHUDToast()
     }
 
     public func nextPreset(transition: TransitionType = .soft) {
         guard let selected = presetManager.next() else { return }
-        currentPreset = selected.info
-        presets = presetManager.list()
+        syncPresetLibraryState()
         renderCoordinator?.loadPreset(at: selected.url.path, transition: transition)
         triggerHUDToast()
     }
 
     public func previousPreset(transition: TransitionType = .soft) {
         guard let selected = presetManager.previous() else { return }
-        currentPreset = selected.info
-        presets = presetManager.list()
+        syncPresetLibraryState()
         renderCoordinator?.loadPreset(at: selected.url.path, transition: transition)
         triggerHUDToast()
     }
 
     public func randomPreset(favoritesOnly: Bool = false, transition: TransitionType = .soft) {
         guard let selected = presetManager.random(favoritesOnly: favoritesOnly) else { return }
-        currentPreset = selected.info
-        presets = presetManager.list()
+        syncPresetLibraryState()
         renderCoordinator?.loadPreset(at: selected.url.path, transition: transition)
         triggerHUDToast()
     }
 
     public func toggleFavorite(id: String? = nil) {
         guard let targetId = id ?? currentPreset?.id,
-              let updated = presetManager.toggleFavorite(id: targetId) else { return }
-        if currentPreset?.id == updated.id {
-            currentPreset = updated
-        }
-        presets = presetManager.list()
+              presetManager.toggleFavorite(id: targetId) != nil else { return }
+        syncPresetLibraryState()
     }
 
     public func unquarantinePreset(id: String) {
         _ = presetManager.unquarantine(id: id)
-        presets = presetManager.list()
+        syncPresetLibraryState()
+    }
+
+    @discardableResult
+    public func createPlaylist(name: String, presetIds: [String] = []) -> PresetPlaylist? {
+        guard let created = presetManager.createPlaylist(name: name, presetIds: presetIds) else { return nil }
+        syncPresetLibraryState()
+        return created
+    }
+
+    public func renamePlaylist(id: String, name: String) {
+        guard presetManager.renamePlaylist(id: id, name: name) != nil else { return }
+        syncPresetLibraryState()
+    }
+
+    @discardableResult
+    public func duplicatePlaylist(id: String) -> PresetPlaylist? {
+        guard let copy = presetManager.duplicatePlaylist(id: id) else { return nil }
+        syncPresetLibraryState()
+        return copy
+    }
+
+    public func deletePlaylist(id: String) {
+        guard presetManager.deletePlaylist(id: id) else { return }
+        syncPresetLibraryState()
+    }
+
+    public func addPresets(_ presetIds: [String], toPlaylist playlistId: String) {
+        guard presetManager.addPresets(presetIds, toPlaylist: playlistId) != nil else { return }
+        syncPresetLibraryState()
+    }
+
+    public func removePresets(_ presetIds: [String], fromPlaylist playlistId: String) {
+        guard presetManager.removePresets(presetIds, fromPlaylist: playlistId) != nil else { return }
+        syncPresetLibraryState()
+    }
+
+    public func setPlaylistPresets(playlistId: String, presetIds: [String]) {
+        guard presetManager.setPlaylistPresets(playlistId: playlistId, presetIds: presetIds) != nil else { return }
+        syncPresetLibraryState()
+    }
+
+    public func movePresets(inPlaylist playlistId: String, fromOffsets: IndexSet, toOffset: Int) {
+        guard presetManager.movePresets(inPlaylist: playlistId, fromOffsets: fromOffsets, toOffset: toOffset) != nil else { return }
+        syncPresetLibraryState()
+    }
+
+    public func moveVisiblePresets(
+        inPlaylist playlistId: String,
+        visiblePresetIds: [String],
+        fromOffsets: IndexSet,
+        toOffset: Int
+    ) {
+        guard presetManager.moveVisiblePresets(
+            inPlaylist: playlistId,
+            visiblePresetIds: visiblePresetIds,
+            fromOffsets: fromOffsets,
+            toOffset: toOffset
+        ) != nil else { return }
+        syncPresetLibraryState()
+    }
+
+    public func movePlaylists(fromOffsets: IndexSet, toOffset: Int) {
+        guard presetManager.movePlaylists(fromOffsets: fromOffsets, toOffset: toOffset) else { return }
+        syncPresetLibraryState()
+    }
+
+    public func activatePlaylist(id: String?, loadIfNeeded: Bool = true, transition: TransitionType = .soft) {
+        guard presetManager.setActivePlaylist(id: id) else { return }
+        syncPresetLibraryState()
+        triggerHUDToast()
+        if loadIfNeeded,
+           let id,
+           let playlist = presetManager.playlist(id: id) {
+            let currentId = currentPreset?.id
+            if currentId == nil || !playlist.presetIds.contains(currentId!) {
+                nextPreset(transition: transition)
+            }
+        }
+    }
+
+    public func setTags(_ tags: [String], for presetId: String) {
+        guard presetManager.setTags(tags, for: presetId) != nil else { return }
+        syncPresetLibraryState()
+    }
+
+    public func addTag(_ tag: String, to presetId: String) {
+        guard presetManager.addTag(tag, to: presetId) != nil else { return }
+        syncPresetLibraryState()
+    }
+
+    public func removeTag(_ tag: String, from presetId: String) {
+        guard presetManager.removeTag(tag, from: presetId) != nil else { return }
+        syncPresetLibraryState()
+    }
+
+    public func renameTag(from oldTag: String, to newTag: String) {
+        guard presetManager.renameTag(from: oldTag, to: newTag) > 0 else { return }
+        syncPresetLibraryState()
+    }
+
+    public func deleteTag(_ tag: String) {
+        guard presetManager.deleteTag(tag) > 0 else { return }
+        syncPresetLibraryState()
     }
 
     // MARK: - Playback
@@ -209,6 +603,8 @@ public final class AcidScopeAppController {
         playback = updated
         presetManager.isShuffled = updated.isShuffled
         renderCoordinator?.applyPlaybackState(updated)
+        updateDisplaySleepAssertion()
+        persistAppSettings()
     }
 
     public func togglePause() {
@@ -221,6 +617,8 @@ public final class AcidScopeAppController {
                 softCutDurationSec: p.softCutDurationSec,
                 beatSensitivity: p.beatSensitivity,
                 hardCutEnabled: p.hardCutEnabled,
+                hardCutSensitivity: p.hardCutSensitivity,
+                hardCutDurationSec: p.hardCutDurationSec,
                 meshWidth: p.meshWidth,
                 meshHeight: p.meshHeight
             )
@@ -237,6 +635,8 @@ public final class AcidScopeAppController {
                 softCutDurationSec: p.softCutDurationSec,
                 beatSensitivity: p.beatSensitivity,
                 hardCutEnabled: p.hardCutEnabled,
+                hardCutSensitivity: p.hardCutSensitivity,
+                hardCutDurationSec: p.hardCutDurationSec,
                 meshWidth: p.meshWidth,
                 meshHeight: p.meshHeight
             )
@@ -254,6 +654,8 @@ public final class AcidScopeAppController {
                 softCutDurationSec: p.softCutDurationSec,
                 beatSensitivity: p.beatSensitivity,
                 hardCutEnabled: p.hardCutEnabled,
+                hardCutSensitivity: p.hardCutSensitivity,
+                hardCutDurationSec: p.hardCutDurationSec,
                 meshWidth: p.meshWidth,
                 meshHeight: p.meshHeight
             )
@@ -280,8 +682,11 @@ public final class AcidScopeAppController {
                 renderCoordinator?.setAudioSampleRate(sr)
             }
             lastError = nil
+            persistAppSettings()
             triggerHUDToast()
         } catch {
+            activeAudioSource = audioEngine.activeSource
+            audioPermissionStatus = audioEngine.permissionStatus
             lastError = "Failed to start System Audio Tap: \(error)"
         }
     }
@@ -295,14 +700,17 @@ public final class AcidScopeAppController {
                 renderCoordinator?.setAudioSampleRate(sr)
             }
             lastError = nil
+            persistAppSettings()
             triggerHUDToast()
         } catch {
+            activeAudioSource = audioEngine.activeSource
+            audioPermissionStatus = audioEngine.permissionStatus
             lastError = "Failed to tap app audio (\(displayName ?? bundleIdOrPid)): \(error)"
         }
     }
 
     public func openAudioCapturePrivacySettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture") {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
             NSWorkspace.shared.open(url)
         }
     }
@@ -311,12 +719,14 @@ public final class AcidScopeAppController {
         do {
             let source = try audioEngine.selectInputDevice(uid: uid, channelOffset: channelOffset)
             activeAudioSource = source
-            audioPermissionStatus = .granted
             if let sr = source.sampleRate {
                 renderCoordinator?.setAudioSampleRate(sr)
             }
             lastError = nil
+            persistAppSettings()
         } catch {
+            activeAudioSource = audioEngine.activeSource
+            audioPermissionStatus = audioEngine.permissionStatus
             lastError = "Failed to start audio input: \(error)"
         }
     }
@@ -329,6 +739,7 @@ public final class AcidScopeAppController {
         )
         audioSettings = clamped
         audioEngine.updateSettings(clamped)
+        persistAppSettings()
     }
 
     public func toggleMute() {
@@ -369,7 +780,8 @@ public final class AcidScopeAppController {
             )
         }
         displays = result
-        if localVideo.displayId == nil, let main = result.first(where: { $0.isMain }) ?? result.first {
+        let savedDisplayValid = localVideo.displayId.map { id in result.contains(where: { $0.displayId == id }) } ?? false
+        if !savedDisplayValid, let main = result.first(where: { $0.isMain }) ?? result.first {
             localVideo = LocalVideoState(
                 enabled: localVideo.enabled,
                 mode: localVideo.mode,
@@ -389,7 +801,44 @@ public final class AcidScopeAppController {
             hudMode: localVideo.hudMode,
             fps: localVideo.fps
         )
-        onToggleVisualizerWindow?(open)
+        if open {
+            if localVideo.mode == .fullscreen || localVideo.mode == .borderlessFullscreen,
+               let target = screen(for: localVideo.displayId) {
+                let scale = target.backingScaleFactor
+                lastVisualizerDrawableSize = CGSize(
+                    width: target.frame.width * scale,
+                    height: target.frame.height * scale
+                )
+                lastVisualizerNativeDisplaySize = RenderResolutionResolver.nativePixelSize(for: target)
+                applyResolvedRenderSize(immediate: true)
+            }
+            updateDisplaySleepAssertion()
+            onToggleVisualizerWindow?(true)
+            onApplyVisualizerMode?(localVideo.mode, localVideo.displayId)
+        } else {
+            isVisualizerVisible = false
+            renderCoordinator?.setDisplaySyncActive(false)
+            applyResolvedRenderSize(immediate: true)
+            updateRenderIdleState()
+            updateDisplaySleepAssertion()
+            onToggleVisualizerWindow?(false)
+        }
+    }
+
+    public func setControlPreviewVisible(_ visible: Bool) {
+        guard isControlPreviewVisible != visible else { return }
+        isControlPreviewVisible = visible
+        updateRenderIdleState()
+    }
+
+    public func setVisualizerVisible(_ visible: Bool) {
+        guard isVisualizerVisible != visible else { return }
+        isVisualizerVisible = visible
+        updateRenderIdleState()
+    }
+
+    private func updateRenderIdleState() {
+        renderCoordinator?.setIdle(isRenderIdle)
     }
 
     public func setDisplayMode(_ mode: LocalDisplayMode, displayId: String? = nil) {
@@ -401,11 +850,91 @@ public final class AcidScopeAppController {
             hudMode: localVideo.hudMode,
             fps: localVideo.fps
         )
+        if mode == .fullscreen || mode == .borderlessFullscreen,
+           let target = screen(for: targetDisplay) {
+            let scale = target.backingScaleFactor
+            lastVisualizerDrawableSize = CGSize(
+                width: target.frame.width * scale,
+                height: target.frame.height * scale
+            )
+            lastVisualizerNativeDisplaySize = RenderResolutionResolver.nativePixelSize(for: target)
+            applyResolvedRenderSize(immediate: true)
+        }
         if !isVisualizerOpen {
             isVisualizerOpen = true
             onToggleVisualizerWindow?(true)
         }
+        updateDisplaySleepAssertion()
+        persistAppSettings()
         onApplyVisualizerMode?(mode, targetDisplay)
+    }
+
+    public func recordLocalDisplayMode(_ mode: LocalDisplayMode) {
+        guard localVideo.mode != mode else { return }
+        localVideo = LocalVideoState(
+            enabled: isVisualizerOpen,
+            mode: mode,
+            displayId: localVideo.displayId,
+            hudMode: localVideo.hudMode,
+            fps: localVideo.fps
+        )
+        persistAppSettings()
+    }
+
+    public func setRenderResolutionPreset(_ preset: RenderResolutionPreset) {
+        renderResolutionPreset = preset
+        persistAppSettings()
+        applyResolvedRenderSize(immediate: true)
+    }
+
+    public func updateVisualizerViewport(drawableSize: CGSize, screen: NSScreen?, immediate: Bool = false) {
+        lastVisualizerDrawableSize = drawableSize
+        lastVisualizerNativeDisplaySize = screen.flatMap { RenderResolutionResolver.nativePixelSize(for: $0) }
+        applyResolvedRenderSize(immediate: immediate)
+    }
+
+    public func setVisualizerDisplaySyncActive(_ active: Bool) {
+        renderCoordinator?.setDisplaySyncActive(active)
+    }
+
+    public func notifyVisualizerDidPresentFrame() {
+        renderCoordinator?.notifyDisplayVSync()
+    }
+
+    private func applyResolvedRenderSize(immediate: Bool) {
+        let resolved = RenderResolutionResolver.resolve(
+            preset: renderResolutionPreset,
+            isVisualizerOpen: isVisualizerOpen,
+            drawableSize: lastVisualizerDrawableSize,
+            nativeDisplaySize: lastVisualizerNativeDisplaySize
+        )
+        guard resolved.width != renderWidth || resolved.height != renderHeight else {
+            resizeDebounceTask?.cancel()
+            resizeDebounceTask = nil
+            return
+        }
+        resizeDebounceTask?.cancel()
+        if immediate {
+            resizeDebounceTask = nil
+            renderWidth = resolved.width
+            renderHeight = resolved.height
+            renderCoordinator?.resize(width: resolved.width, height: resolved.height)
+        } else {
+            resizeDebounceTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(150))
+                guard !Task.isCancelled, let self else { return }
+                let latest = RenderResolutionResolver.resolve(
+                    preset: self.renderResolutionPreset,
+                    isVisualizerOpen: self.isVisualizerOpen,
+                    drawableSize: self.lastVisualizerDrawableSize,
+                    nativeDisplaySize: self.lastVisualizerNativeDisplaySize
+                )
+                guard latest.width != self.renderWidth || latest.height != self.renderHeight else { return }
+                self.renderWidth = latest.width
+                self.renderHeight = latest.height
+                self.renderCoordinator?.resize(width: latest.width, height: latest.height)
+            }
+        }
     }
 
     public func cycleHUDMode() {
@@ -422,6 +951,7 @@ public final class AcidScopeAppController {
             hudMode: next,
             fps: localVideo.fps
         )
+        persistAppSettings()
         applyHUDVisibility()
     }
 
@@ -433,7 +963,21 @@ public final class AcidScopeAppController {
             hudMode: mode,
             fps: localVideo.fps
         )
+        persistAppSettings()
         applyHUDVisibility()
+    }
+
+    public func setHUDDuration(_ seconds: Double) {
+        hudDurationSec = min(max(seconds, 1.0), 15.0)
+        persistAppSettings()
+        if localVideo.hudMode == .auto && hudVisible {
+            applyHUDVisibility()
+        }
+    }
+
+    public func setHUDScanlinesEnabled(_ enabled: Bool) {
+        hudScanlinesEnabled = enabled
+        persistAppSettings()
     }
 
     public func setTargetFPS(_ fps: Int) {
@@ -444,6 +988,7 @@ public final class AcidScopeAppController {
             hudMode: localVideo.hudMode,
             fps: fps
         )
+        persistAppSettings()
         renderCoordinator?.setTargetFPS(fps)
     }
 
@@ -463,6 +1008,52 @@ public final class AcidScopeAppController {
         return NSScreen.main ?? NSScreen.screens.first
     }
 
+    private func persistAppSettings() {
+        guard !isRestoringSettings else { return }
+        let sourceType: AudioSourceType?
+        let sourceIdentifier: String?
+        let sourceDisplayName: String?
+        let sourceChannelOffset: Int
+        if activeAudioSource.displayName != "Stopped" {
+            sourceType = activeAudioSource.type
+            sourceIdentifier = activeAudioSource.identifier
+            sourceDisplayName = activeAudioSource.displayName
+            sourceChannelOffset = activeAudioSource.channelOffset
+        } else {
+            sourceType = savedAudioSource?.type
+            sourceIdentifier = savedAudioSource?.identifier
+            sourceDisplayName = savedAudioSource?.displayName
+            sourceChannelOffset = savedAudioSource?.channelOffset ?? 0
+        }
+        let payload = PersistedAppSettings(
+            playback: playback,
+            audioSettings: audioSettings,
+            audioSourceType: sourceType,
+            audioSourceIdentifier: sourceIdentifier,
+            audioSourceDisplayName: sourceDisplayName,
+            audioChannelOffset: sourceChannelOffset,
+            renderResolutionPreset: renderResolutionPreset,
+            aspectScalingMode: aspectScalingMode,
+            localDisplayMode: localVideo.mode,
+            localDisplayId: localVideo.displayId,
+            hudMode: localVideo.hudMode,
+            hudDurationSec: hudDurationSec,
+            hudScanlinesEnabled: hudScanlinesEnabled,
+            targetFPS: localVideo.fps
+        )
+        if let encoded = try? JSONEncoder().encode(payload) {
+            userDefaults.set(encoded, forKey: Self.appSettingsDefaultsKey)
+        }
+    }
+
+    private func updateDisplaySleepAssertion() {
+        if isVisualizerOpen && !playback.isPaused {
+            displaySleepManager.preventSleep()
+        } else {
+            displaySleepManager.allowSleep()
+        }
+    }
+
     private func triggerHUDToast() {
         presetToastID &+= 1
         applyHUDVisibility()
@@ -477,8 +1068,9 @@ public final class AcidScopeAppController {
             hudVisible = false
         case .auto:
             hudVisible = true
+            let duration = hudDurationSec
             hudHideTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(4))
+                try? await Task.sleep(for: .seconds(duration))
                 guard !Task.isCancelled else { return }
                 if self?.localVideo.hudMode == .auto {
                     self?.hudVisible = false
@@ -508,10 +1100,43 @@ public final class AcidScopeAppController {
             }
         }
 
-        presetManager.onLibraryChanged = { [weak self] items in
+        audioEngine.onTargetProcessExited = { [weak self] appName in
             Task { @MainActor [weak self] in
-                self?.presets = items
-                self?.folders = self?.presetManager.folders() ?? []
+                guard let self else { return }
+                self.activeAudioSource = self.audioEngine.activeSource
+                self.audioPermissionStatus = self.audioEngine.permissionStatus
+                self.lastError = "Tapped app exited (\(appName)). Audio capture stopped."
+                self.triggerHUDToast()
+            }
+        }
+
+        audioEngine.onSampleRateChanged = { [weak self] sr in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.renderCoordinator?.setAudioSampleRate(sr)
+                self.activeAudioSource = self.audioEngine.activeSource
+            }
+        }
+
+        audioEngine.onActiveInputDeviceDisconnected = { [weak self] deviceName in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.audioDevices = self.audioEngine.availableInputDevices()
+                if let fallback = self.audioDevices.first(where: { $0.isDefault }) ?? self.audioDevices.first {
+                    self.selectInputDevice(uid: fallback.uid, channelOffset: 0)
+                    self.lastError = "Audio input disconnected (\(deviceName)). Switched to \(fallback.name)."
+                } else {
+                    self.activeAudioSource = self.audioEngine.activeSource
+                    self.lastError = "Audio input disconnected (\(deviceName)). Audio capture stopped."
+                }
+                self.triggerHUDToast()
+            }
+        }
+
+        presetManager.onLibraryChanged = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.syncPresetLibraryState()
             }
         }
 
@@ -528,10 +1153,11 @@ public final class AcidScopeAppController {
         }
 
         renderCoordinator?.onPresetSwitchFailed = { [weak self] filename, message in
+            Self.logger.error("Preset switch failed for '\(filename, privacy: .public)': \(message, privacy: .public)")
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.presetManager.quarantine(pathOrId: filename, reason: message)
-                self.presets = self.presetManager.list()
+                self.syncPresetLibraryState()
                 self.nextPreset(transition: .hard)
             }
         }

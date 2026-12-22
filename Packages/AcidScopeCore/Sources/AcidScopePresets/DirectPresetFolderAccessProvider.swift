@@ -10,6 +10,10 @@ public final class DirectPresetFolderAccessProvider: PresetFolderAccessProvider,
     }
 
     public func configuredFolders() async -> [URL] {
+        currentFolders()
+    }
+
+    public func currentFolders() -> [URL] {
         foldersBox.withLock { $0 }
     }
 
@@ -31,5 +35,9 @@ public final class DirectPresetFolderAccessProvider: PresetFolderAccessProvider,
 
     public func withAccess<T: Sendable>(to folder: URL, _ operation: @Sendable (URL) async throws -> T) async throws -> T {
         try await operation(folder)
+    }
+
+    public func withAccessSync<T>(to folder: URL, _ operation: (URL) throws -> T) throws -> T {
+        try operation(folder)
     }
 }

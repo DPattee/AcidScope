@@ -197,6 +197,8 @@ AcidScope/
 │   ├── build-projectm.sh                 # Builds libprojectM v4 -> ThirdParty/projectM/libprojectM.xcframework
 │   ├── stage-ndi-sdk.sh                  # Locates NDI SDK headers & libndi.dylib, fixes rpath & codesign
 │   ├── generate-project.sh               # Runs xcodegen + verifies SwiftPM resolution
+│   ├── build-version.sh                  # Zero-state UTC build number (YYYYMMDD.<secs>) & short git SHA
+│   ├── stamp-build-version.sh            # Stamps CFBundleVersion & GitCommitSHA into built Info.plist
 │   ├── package-dmg.sh                    # Developer ID signing, notarization, DMG + CLI tarball creation
 │   └── release-homebrew.sh               # Updates Cask & Formula versions/SHA-256 and runs brew audit/style
 ├── .github/workflows/
@@ -383,14 +385,21 @@ AcidScope decouples **rendering** from **window visibility**:
 
 ### 5.4 Preset Library & Playlist Engine
 
-- **Bundled Starter Pack:** Ships with ~50–100 curated, permissively licensed `.milk` presets (classic geometric, tunnel, plasma, oscilloscope, and shader-rich presets) inside `Resources/Presets/`.
+- **Bundled Starter Pack:** Ships with 15 curated, self-contained, MIT-licensed `.milk` starter presets (classic geometric, tunnel, plasma, oscilloscope, and shader-rich presets) inside `ThirdParty/Presets/`, copied to `Resources/Presets/` (matching Phase 0's `10–20` target; expandable in later releases).
 - **User Directories:** Add any number of local folders containing `.milk` files (recursive scan + live filesystem watcher).
 - **Preset Identification & Metadata:**
-  - Stable ID: SHA-256 prefix (16 hex chars) of canonical relative path + file size so favorites and playlists remain stable across restarts.
-  - Parses standard MilkDrop filename convention (`Author - Preset Name.milk`) into `author`, `title`, `folder`, `tags`.
+  - Stable ID: SHA-256 prefix (16 hex chars) of canonical relative path + file size so favorites, tags, and playlists remain stable across restarts.
+  - REST/CLI Slug (`AcidScopeSlug`): Every `PresetInfo` and `PresetPlaylist` also carries a deterministic, unique lowercase ASCII `slug` (`^[a-z0-9]+(?:-[a-z0-9]+)*$`) derived from its display name (transliterating diacritics, dropping apostrophes, and collapsing spaces, emojis, and punctuation into `-` with numeric disambiguation `-2`, `-3`, … on collisions and fallback IDs for symbol-only names). `PresetManager` resolves presets and playlists by either canonical ID or slug.
+  - Parses standard MilkDrop filename convention (`Author - Preset Name.milk`) into `author`, `title`, `folder`, and initial `tags` extracted from bracketed `[tag]` / `[tag1, tag2]` and `#tag` tokens (only stripping tokens from `title` when non-empty text remains).
+- **Tags:**
+  - User-editable normalized tags (trimmed, leading `#` stripped, internal whitespace collapsed, lowercased, deduplicated, sorted alphabetically).
+  - Supports setting, adding, removing (explicitly persisted even when empty so removing filename-parsed tags sticks across rescans), renaming, and deleting tags across the library, plus multi-tag filtering and search matching.
+- **Custom Playlists & Active Playback Scoping:**
+  - Ordered, deduplicated collections (`PresetPlaylist`) with create, rename, duplicate, delete, add/remove, set, and reorder (`IndexSet` move) operations via `PlaylistController`.
+  - Setting an active playlist scopes `next()`, `previous()`, shuffled `next()`, and `random()` strictly to the playable (indexed, non-quarantined) presets in that playlist, preserving custom order and wrapping cleanly. Deleting the active playlist clears `activePlaylistId` back to All Presets.
 - **Quarantine / Resilience:**
   - If `libprojectM` triggers `preset_switch_failed` on a corrupt `.milk` file or incompatible shader, `PresetManager` marks it `quarantined = true` (with error reason), logs it, and immediately advances to the next valid preset without freezing playback.
-- **Persistence:** Lightweight SQLite or JSON store in `~/Library/Application Support/AcidScope/` (and synced summary in App Group for widgets) storing favorites, custom playlists, play counts, and quarantined preset records.
+- **Persistence:** Lightweight JSON store (`~/Library/Application Support/AcidScope/preset-library.json`, ISO-8601 dates via `AcidScopeJSONCodec`, with backward-compatible `decodeIfPresent` defaults) storing user folders, favorites, play counts, quarantined preset records, per-preset tags (`tagsByPresetId`), custom playlists, and `activePlaylistId` (plus synced summary in App Group for widgets).
 
 ---
 
@@ -436,13 +445,19 @@ All JSON payloads use `camelCase`, ISO-8601 timestamps, and standard HTTP status
 | `GET` | `/api/v1/auth/clients` | List paired remote clients | Returns `[ClientInfo]` |
 | `DELETE` | `/api/v1/auth/clients/{id}` | Revoke a paired client's token | `204 No Content` |
 | `GET` | `/api/v1/state` | Complete canonical state snapshot | Returns `AppStateSnapshot` (playback, preset, audio, local video, NDI video, telemetry) |
-| `GET` | `/api/v1/presets` | List/search presets | Query: `?q=`, `?folder=`, `?favoritesOnly=true`, `?limit=50`, `?offset=0` |
+| `GET` | `/api/v1/presets` | List/search presets | Query: `?q=`, `?folder=`, `?favoritesOnly=true`, `?tag=`, `?playlistId=`, `?limit=50`, `?offset=0` |
 | `POST` | `/api/v1/presets/select` | Load specific preset | `{ presetId, transition: "soft" \| "hard" }` |
 | `POST` | `/api/v1/presets/next` | Advance to next preset | `{ transition?: "soft" \| "hard" }` |
 | `POST` | `/api/v1/presets/previous` | Return to previous preset in history | `{ transition?: "soft" \| "hard" }` |
-| `POST` | `/api/v1/presets/random` | Jump to random preset | `{ favoritesOnly?: Bool, transition?: "soft" \| "hard" }` |
-| `PATCH` | `/api/v1/presets/{id}` | Update preset metadata | `{ isFavorite?: Bool, isQuarantined?: Bool }` |
+| `POST` | `/api/v1/presets/random` | Jump to random preset | `{ favoritesOnly?: Bool, playlistId?: String, tag?: String, transition?: "soft" \| "hard" }` |
+| `PATCH` | `/api/v1/presets/{id}` | Update preset metadata | `{ isFavorite?: Bool, isQuarantined?: Bool, tags?: [String] }` |
 | `POST` | `/api/v1/presets/rescan` | Trigger library folder rescan | Returns `{ totalCount, addedCount }` |
+| `GET` | `/api/v1/playlists` | List custom playlists | Returns `[PresetPlaylist]` |
+| `POST` | `/api/v1/playlists` | Create a playlist | `{ name, presetIds? }` → `PresetPlaylist` |
+| `PATCH` | `/api/v1/playlists/{id}` | Rename or replace playlist items | `{ name?, presetIds? }` → `PresetPlaylist` |
+| `DELETE` | `/api/v1/playlists/{id}` | Delete a playlist | `204 No Content` |
+| `PUT` | `/api/v1/playlists/active` | Activate/clear playback playlist | `{ playlistId: String \| null }` → `AppStateSnapshot` |
+| `GET` | `/api/v1/tags` | List tags with preset counts | Returns `[{ tag, count }]` |
 | `PATCH` | `/api/v1/playback` | Modify visualizer playback settings | `{ isPaused?, isPresetLocked?, isShuffled?, presetDurationSec?, softCutDurationSec?, beatSensitivity?, hardCutEnabled?, meshWidth?, meshHeight? }` |
 | `GET` | `/api/v1/audio/sources` | Enumerate all available audio sources | Returns `{ systemTapAvailable, permissionStatus, runningApps: [...], inputDevices: [...], ndiSources: [...] }` |
 | `PUT` | `/api/v1/audio/source` | Switch active audio source | `{ type: "systemTap" \| "appTap" \| "inputDevice" \| "ndi", identifier?: String, channelOffset?: Int }` |
@@ -458,6 +473,7 @@ All JSON payloads use `camelCase`, ISO-8601 timestamps, and standard HTTP status
 - **Server → Client Events:**
   - `state.snapshot` — full `AppStateSnapshot`
   - `preset.changed` — `{ currentPreset, historyIndex, transition }`
+  - `playlists.updated` — `[PresetPlaylist]`
   - `playback.updated` — updated `PlaybackState`
   - `audio.updated` — active audio source & settings
   - `audio.sources_changed` — updated list of running apps / devices / NDI sources
@@ -609,13 +625,79 @@ AcidScope supports native distribution on macOS (Homebrew Cask), macOS/Linux (Ho
    - `Scripts/package-dmg.sh` produces the notarized DMG (containing `AcidScope.app` with bundled `Contents/MacOS/acidscope` + `Contents/Resources/Completions/`) and the macOS standalone `acidscope-cli-<version>-macos.tar.gz` archive.
    - `Scripts/release-homebrew.sh` updates version strings and SHA-256 checksums in `Packaging/Homebrew/Casks/acidscope.rb` and `Packaging/Homebrew/Formula/acidscope-cli.rb`, runs `brew style` / `brew audit`, and optionally pushes or opens a PR against `homebrew-acidscope`.
 
+### 6.4 Versioning & Build Numbering
+
+AcidScope separates user-facing release versions from monotonic build numbers and source commit traceability across all Apple targets (`AcidScopeMac`, `AcidScopeMacWidget`, `AcidScopeiOS`):
+
+- **Marketing Version (`CFBundleShortVersionString`):** Declared centrally via `MARKETING_VERSION` in `project.yml` and referenced as `$(MARKETING_VERSION)` in every target's `Info.plist`. Bumped only on intentional releases using 1–3 dot-separated non-negative integers compatible with Sparkle 2 and App Store Connect.
+- **Build Number (`CFBundleVersion`):** Uses the zero-state UTC date + seconds-since-midnight format **`YYYYMMDD.<seconds-since-midnight-UTC>`** (e.g., `20261222.1174`, range `YYYYMMDD.0`–`YYYYMMDD.86399`), computed by `Scripts/build-version.sh` in a single atomic `date -u` call with base-10 arithmetic (`10#`).
+  - Strictly monotonic across multiple builds per day (1-second resolution).
+  - No leading zeros in either component (avoids App Store Connect normalization/rejection of values like `0905`).
+  - At most 14 characters (comfortably within Apple's 18-character and 32-bit integer limits).
+  - Zero external state—works identically on developer machines and CI without persistent counters or tags—and is compatible with Sparkle 2, TestFlight, and the Mac App Store.
+- **Git Traceability (`GitCommitSHA`):** Stamped separately into a custom `GitCommitSHA` key in the built `Info.plist` (`<short-sha>`, or `<short-sha>-dirty` when tracked files have uncommitted changes, via `Scripts/build-version.sh --git-sha`) so `CFBundleVersion` remains strictly numeric. Displayed in the **About AcidScope** panel (`Apps/AcidScopeMac/AcidScopeMacApp.swift`) alongside the marketing version and build number (e.g., `Version 1.0 (20261222.1174 • 91e7996)`).
+- **Synchronization & Clean Working Tree:**
+  - Committed `Apps/*/Resources/Info.plist` files retain `$(MARKETING_VERSION)` and `$(CURRENT_PROJECT_VERSION)` (`1`); only built bundle plists under `${TARGET_BUILD_DIR}` are stamped before `CodeSign`.
+  - Scheme `preActions` (`Prepare Build Version`) run `Scripts/stamp-build-version.sh --prepare "${OBJROOT}/acidscope-build-version.txt"` once per build, and `postActions` (`Cleanup Build Version`) delete the stamp file afterward.
+  - All three targets run `Stamp Build Version` (`basedOnDependencyAnalysis: false`) in `postBuildScripts`, ensuring `AcidScopeMac.app` and the embedded `AcidScopeMacWidget.appex` always share the exact same `CFBundleVersion` and pass `codesign --verify --deep --strict`.
+- **Override Precedence (`Scripts/stamp-build-version.sh`):**
+  1. `ACIDSCOPE_BUILD_VERSION` environment variable (if non-empty).
+  2. Explicit `xcodebuild CURRENT_PROJECT_VERSION=<value>` override (when non-empty and `!= "1"`).
+  3. Shared scheme stamp file `${OBJROOT}/acidscope-build-version.txt` (if present and non-empty).
+  4. Fallback for direct `-target` builds without scheme pre-actions: adopt today's UTC-dated `CFBundleVersion` from the embedded `AcidScopeMacWidget.appex` if already stamped, otherwise generate a fresh `YYYYMMDD.<secs>` value.
+
 ---
 
 ## 7. Phased Implementation Plan for Neon Orchestrator
 
-Each phase is scoped to be **independently buildable, testable, and verifiable** in 1–2 Neon Orchestrator sessions, with explicit parallelizable workstreams for subagents.
+Each phase is scoped to be **independently buildable, testable, and verifiable** in 1–2 Neon Orchestrator sessions, with explicit parallelizable workstreams for subagents. Larger phases (Phases 3, 4, 5, and 7) are split into smaller vertical-slice branches so each PR remains reviewable, fast to verify, and safe to merge into `main`.
 
-### Phase 0: Foundation, Monorepo Scaffolding & Native Dependencies
+### 7.0 Branching Strategy & Vertical-Slice Delivery
+
+AcidScope uses a **trunk-based workflow with short-lived branches off `main`** (no long-lived `develop` branch). **`main` must always build, pass tests, and run cleanly as a working visualizer.**
+
+#### Branch Naming Conventions
+
+| Branch Type | Naming Pattern | When to Use |
+| :--- | :--- | :--- |
+| **Phase / Vertical Slice** | `phase-<N>/<topic>` or `feat/<topic>` | Implementing a phase or an independently verifiable vertical slice (see Phases 3–7 below). |
+| **Bug Fix** | `fix/<topic>` | Targeted fixes (e.g., `fix/preset-quarantine-crash`, `fix/ndi-yflip`). |
+| **Experiment / Spike** | `spike/<topic>` | High-risk or throwaway R&D: benchmarking `GLsync` vs. `glFinish()`, prototyping Profile B (Sandboxed MAS) + `ScreenCaptureKit` fallback (§3.2–3.3), or testing an ANGLE/GLES3 swap inside `CProjectMBridge` (§8.2). |
+| **Build / CI / Packaging** | `chore/<topic>` | Changes to `project.yml`, `Scripts/`, CI workflows (`.github/workflows/`), or Homebrew/Scoop manifests. |
+| **Documentation** | `docs/<topic>` | Large design or community documentation edits (small solo typo or note tweaks may land directly on `main`). |
+| **Release / Hotfix** *(post-v1.0 only)* | `release/vX.Y`, `hotfix/vX.Y.Z-<topic>` | Defer until public builds ship via Sparkle 2 / Homebrew. Prior to v1.0, tag releases directly on `main`. |
+
+#### Standard Branch Lifecycle
+
+1. **Branch from an up-to-date `main`:**
+   ```bash
+   git checkout main
+   git pull --ff-only
+   git checkout -b <branch>
+   ```
+2. **Commit at compiling checkpoints** (each verified sub-task or working build).
+3. **Sync with `main` before opening a PR** if `main` moved while working:
+   ```bash
+   git fetch origin
+   git rebase origin/main
+   ```
+4. **Verify before merge:** Satisfy the slice or phase **Verification Criteria** before opening a pull request against `main` (using `.github/PULL_REQUEST_TEMPLATE.md`).
+5. **Merge and delete:** Prefer **squash and merge** for focused `feat/` or `fix/` slices, or a **merge commit** when preserving multi-milestone phase commits. Delete both the local and remote head branch immediately after merging (enable *"Automatically delete head branches"* in GitHub settings).
+
+#### AcidScope-Specific Git & Build Rules
+
+- **XcodeGen (`project.yml`):** `AcidScope.xcodeproj` is git-ignored. Always re-run `./Scripts/generate-project.sh` after switching to or rebasing across branches that modify `project.yml`.
+- **Native `ThirdParty/` Artifacts:** `libprojectM.xcframework` and `libndi.dylib` are git-ignored. Re-run `Scripts/build-projectm.sh` or `Scripts/stage-ndi-sdk.sh` after switching across branches that update those scripts.
+- **`AcidScopeProtocol` Coordination:** Land additive `AcidScopeProtocol` contract updates on `main` first (or keep protocol and consumer changes in a single branch) so parallel client branches (`AcidScopeMac`, `AcidScopeMacWidget`, `AcidScopeCLI`, `AcidScopeiOS`) do not drift or break compilation.
+- **Parallel Workstreams (`git worktree`):** When executing parallel vertical slices or quick fixes without stashing or clobbering `.build/` / Xcode state, use a sibling worktree (symlink or re-stage git-ignored `ThirdParty/` artifacts inside the new worktree):
+  ```bash
+  git worktree add ../AcidScope-ndi-send -b feat/ndi-video-send
+  # after merge:
+  git worktree remove ../AcidScope-ndi-send
+  ```
+- **Secret Hygiene:** Never commit Sparkle EdDSA private keys, Apple signing files (`.p12`, `.p8`, `.pem`), `ExportOptions.plist`, or proprietary `libndi.dylib` to any branch—even temporary branches pushed to GitHub. Check `git status` and `git diff --staged` before pushing.
+
+### Phase 0: Foundation, Monorepo Scaffolding & Native Dependencies *(Merged into `main`)*
 - **Goal:** Establish the repository layout, build `libprojectM` v4 and NDI C bridges, define `AcidScopeProtocol`, and prove a clean build of all SwiftPM/Xcode targets.
 - **Deliverables:**
   - `project.yml` + `Scripts/generate-project.sh` producing working Xcode workspace (`AcidScopeMac`, `AcidScopeMacWidget`, `AcidScopeiOS`).
@@ -632,7 +714,7 @@ Each phase is scoped to be **independently buildable, testable, and verifiable**
   - Smoke C/Swift test successfully creates an offscreen `CGLContextObj`, calls `projectm_create()` (non-null), renders 1 frame to an `IOSurface` FBO, and verifies non-empty pixel output.
   - Smoke test initializes `NDIlib_initialize()` cleanly.
 
-### Phase 1: Core MilkDrop Render Engine & Local Display MVP
+### Phase 1: Core MilkDrop Render Engine & Local Display MVP *(Merged into `main`)*
 - **Goal:** Working native macOS app rendering real `.milk` presets at 60 fps in windowed & fullscreen modes driven by Core Audio input devices.
 - **Deliverables:**
   - `LockFreeAudioRingBuffer` + `CoreAudioInputSource` + `AudioRouter` (gain, AGC, mute, RMS/Peak/3-band meters).
@@ -649,7 +731,7 @@ Each phase is scoped to be **independently buildable, testable, and verifiable**
   - Switching presets (soft-cut & hard-cut), locking, and fullscreening on primary or external display work without glitches or memory leaks.
   - Ring buffer concurrent producer/consumer unit tests pass with zero data races under Thread Sanitizer (TSan).
 
-### Phase 2: Native System & Per-App Audio Capture (Core Audio Process Tap)
+### Phase 2: Native System & Per-App Audio Capture (Core Audio Process Tap) *(Merged into `main`)*
 - **Goal:** Visualize any macOS system or per-app audio (Apple Music, Spotify, browser, DAW) with zero third-party virtual audio drivers.
 - **Deliverables:**
   - `ProcessTapSource` implementing `CATapDescription` (system global tap excluding self + per-app PID tap), private HAL aggregate device lifecycle, and real-time IOProc pushing to `LockFreeAudioRingBuffer`.
@@ -663,52 +745,55 @@ Each phase is scoped to be **independently buildable, testable, and verifiable**
 
 ### Phase 3: NDI Audio Receive & NDI Video Send Pipeline
 - **Goal:** Full bidirectional NDI support plus headless menu-bar NDI-only operation and simultaneous local + NDI output.
-- **Deliverables:**
-  - `NDIDiscoveryService` polling LAN NDI sources and pushing live source updates.
-  - `NDIAudioReceiveSource` (`bandwidth_audio_only`, planar→interleaved float32, auto-reconnect).
-  - `MetalUYVYConverter` compute shader (Y-flip + BT.709 BGRA→UYVY into double-buffered `storageModeShared` `MTLBuffer`, plus optional BGRA mode).
-  - `NDIVideoSendSink` (`NDIlib_send_send_video_async_v2`, configurable resolution/FPS/stream name/groups, optional `NDIlib_send_send_audio_v3` passthrough, `pauseWhenNoReceivers` power-saver).
-  - `MenuBarExtra` & decoupled headless render timer so AcidScope runs cleanly with all windows closed while streaming NDI.
-  - UI integration in macOS Audio (NDI Receive list) and Outputs (NDI Send panel with live receiver count).
+- **Vertical Slices (Recommended Branches):**
+  - **Slice 3A — `feat/ndi-audio-receive`:**
+    - *Deliverables:* `NDIDiscoveryService` polling LAN NDI sources and pushing live source updates; `NDIAudioReceiveSource` (`bandwidth_audio_only`, planar→interleaved float32, auto-reconnect); UI integration in macOS Audio (NDI Receive list).
+    - *Slice Verification:* Receive audio from **NDI Test Patterns** or another NDI audio source (installed locally in `/Applications/NDI Test Patterns.app`) and confirm reactive visualization.
+  - **Slice 3B — `feat/ndi-video-send`:**
+    - *Deliverables:* `MetalUYVYConverter` compute shader (Y-flip + BT.709 BGRA→UYVY into double-buffered `storageModeShared` `MTLBuffer`, plus optional BGRA mode); `NDIVideoSendSink` (`NDIlib_send_send_video_async_v2`, configurable resolution/FPS/stream name/groups, optional `NDIlib_send_send_audio_v3` passthrough, `pauseWhenNoReceivers` power-saver); UI integration in macOS Outputs (NDI Send panel with live receiver count).
+    - *Slice Verification:* Stream AcidScope video to **NDI Video Monitor** (`/Applications/NDI Video Monitor.app`) at `1920x1080@60` in simultaneous (local + NDI) mode with correct orientation (not upside-down), accurate Rec.709 colors, and steady 60 fps.
+  - **Slice 3C — `feat/menubar-headless`:**
+    - *Deliverables:* `MenuBarExtra` & decoupled headless render timer (`DispatchSourceTimer`) so AcidScope runs cleanly with all windows closed while streaming NDI (and pauses at 0% GPU when idle).
+    - *Slice Verification:* Headless (window closed, NDI-only) streaming to **NDI Video Monitor** at `1920x1080@60` with correct orientation, accurate Rec.709 colors, and steady 60 fps, plus idle pause verification when windows are closed and NDI is off.
 - **Parallelizable Workstreams:**
-  - *Worker A:* `NDIDiscoveryService` + `NDIAudioReceiveSource`.
-  - *Worker B:* `MetalUYVYConverter` Metal shader + `NDIVideoSendSink` + headless frame pacer.
-  - *Worker C:* `MenuBarExtra` + macOS NDI UI panels.
-- **Verification Criteria:**
+  - *Worker A:* `NDIDiscoveryService` + `NDIAudioReceiveSource` (Slice 3A).
+  - *Worker B:* `MetalUYVYConverter` Metal shader + `NDIVideoSendSink` (Slice 3B) + headless frame pacer (Slice 3C).
+  - *Worker C:* `MenuBarExtra` (Slice 3C) + macOS NDI UI panels (Slices 3A/3B).
+- **Phase Verification Criteria (End-to-End):**
   - Receive audio from **NDI Test Patterns** or another NDI audio source (installed locally in `/Applications/NDI Test Patterns.app`) and confirm reactive visualization.
   - Stream AcidScope video to **NDI Video Monitor** (`/Applications/NDI Video Monitor.app`) at `1920x1080@60` in both simultaneous (local + NDI) and headless (window closed, NDI-only) modes with correct orientation (not upside-down), accurate Rec.709 colors, and steady 60 fps.
 
 ### Phase 4: Control Plane API, WebSocket, Bonjour & Security
 - **Goal:** Expose every AcidScope setting and action over an authenticated, auto-discoverable LAN REST + WebSocket API.
-- **Deliverables:**
-  - Embedded Hummingbird 2 HTTP + WebSocket server in `AcidScopeControl`.
-  - Complete `/api/v1/*` REST routes and `/api/v1/ws` event fan-out (including opt-in 15 Hz audio levels and 1 Hz metrics).
-  - `SnapshotEncoder` GPU downscaler serving `/api/v1/snapshot.jpg`.
-  - `BonjourAdvertiser` publishing `_acidscope._tcp` with TXT metadata.
-  - `AuthManager` (6-digit PIN generation, QR payload generator, SHA-256 hashed Bearer tokens, revocation, localhost auto-token).
-  - macOS Remote Control settings tab with live QR code, PIN display, and Paired Clients list.
-- **Verification Criteria:**
+- **Vertical Slices (Recommended Branches):** *(May also ship as a single `phase-4/control-api` branch, though 2 slices keep PRs smaller.)*
+  - **Slice 4A — `feat/control-api-core`:**
+    - *Deliverables:* Embedded Hummingbird 2 HTTP + WebSocket server in `AcidScopeControl`; complete `/api/v1/*` REST routes and `/api/v1/ws` event fan-out (including opt-in 15 Hz audio levels and 1 Hz metrics); `SnapshotEncoder` GPU downscaler serving `/api/v1/snapshot.jpg`.
+    - *Slice Verification:* Automated Swift integration tests exercise REST endpoints and WebSocket event delivery; `curl` against `/api/v1/snapshot.jpg` returns a valid JPEG matching the current visual frame.
+  - **Slice 4B — `feat/control-bonjour-auth`:**
+    - *Deliverables:* `BonjourAdvertiser` publishing `_acidscope._tcp` with TXT metadata; `AuthManager` (6-digit PIN generation, QR payload generator, SHA-256 hashed Bearer tokens, revocation, localhost auto-token); macOS Remote Control settings tab with live QR code, PIN display, and Paired Clients list.
+    - *Slice Verification:* Automated Swift integration tests cover 401 unauthorized rejection and PIN pairing → Bearer auth → token revocation; `dns-sd -B _acidscope._tcp` discovers the running Mac app immediately.
+- **Phase Verification Criteria (End-to-End):**
   - Automated Swift integration test suite exercises every REST endpoint, 401 unauthorized rejection, PIN pairing → Bearer auth → token revocation, and WebSocket event delivery.
   - `dns-sd -B _acidscope._tcp` discovers the running Mac app immediately.
   - `curl` against `/api/v1/snapshot.jpg` returns a valid JPEG matching the current visual frame.
 
 ### Phase 5: Cross-Platform Command-Line Interface (`acidscope` CLI)
 - **Goal:** Full-featured terminal remote control for **macOS, Linux, and Windows** supporting local scripting, SSH, Stream Deck, and LAN administration.
-- **Deliverables:**
-  - Cross-platform `AcidScopeProtocol` updates: `#if canImport(FoundationNetworking)` for REST on Linux/Windows, Darwin-guarded `URLSessionWebSocketTask`, and a platform-neutral WebSocket client abstraction (native on Darwin; SwiftNIO WebSocket client on Linux & Windows for `acidscope watch`).
-  - `Apps/AcidScopeCLI` (`acidscope` / `acidscope.exe` executable) using `swift-argument-parser` and `AcidScopeProtocol`.
-  - Cross-platform `discover` (`NWBrowser` on macOS + zero-daemon pure-Swift mDNS UDP querier on Linux/Windows), interactive `pair`, OS-native config paths (`$XDG_CONFIG_HOME/acidscope` / `~/.config/acidscope` on macOS & Linux; `%APPDATA%\AcidScope` on Windows), and automatic local token discovery.
-  - Full command tree (`status`, `preset`, `audio`, `video`, `watch`, `snapshot`) + `--json` structured output + shell completion generation (`zsh`/`bash`/`fish`/PowerShell).
-  - Bundle signed `acidscope` CLI binary (`AcidScope.app/Contents/MacOS/acidscope`) and generated `zsh`/`bash`/`fish` completions (`Contents/Resources/Completions/`) into the `AcidScopeMac` build.
-  - Add `Packaging/Homebrew/Formula/acidscope-cli.rb` standalone Homebrew/Linuxbrew formula definition.
-  - Add `.github/workflows/release-cli.yml` CI matrix building and testing `AcidScopeProtocol` + `AcidScopeCLI` on `macos-15`, `ubuntu-latest` (including Static Linux SDK or native `x86_64`/`arm64`), and `windows-latest` (`acidscope.exe`).
-- **Verification Criteria:**
+- **Vertical Slices (Recommended Branches):**
+  - **Slice 5A — `feat/cli-protocol-core`:**
+    - *Deliverables:* Cross-platform `AcidScopeProtocol` updates (`#if canImport(FoundationNetworking)` for REST on Linux/Windows, Darwin-guarded `URLSessionWebSocketTask`, and a platform-neutral WebSocket client abstraction — native on Darwin; SwiftNIO WebSocket client on Linux & Windows for `acidscope watch`); `Apps/AcidScopeCLI` (`acidscope` / `acidscope.exe` executable) using `swift-argument-parser` and `AcidScopeProtocol`; cross-platform `discover` (`NWBrowser` on macOS + zero-daemon pure-Swift mDNS UDP querier on Linux/Windows), interactive `pair`, OS-native config paths (`$XDG_CONFIG_HOME/acidscope` / `~/.config/acidscope` on macOS & Linux; `%APPDATA%\AcidScope` on Windows), and automatic local token discovery; full command tree (`status`, `preset`, `audio`, `video`, `watch`, `snapshot`) + `--json` structured output + shell completion generation (`zsh`/`bash`/`fish`/PowerShell).
+    - *Slice Verification:* Unit tests cover command parsing, config path resolution, and `--json` formatting; `swift test` passes for `AcidScopeProtocol` and `AcidScopeCLI`; end-to-end test drives a live AcidScope instance through preset switching, audio source switching, NDI toggling, live WebSocket `watch`, and JPEG snapshot export.
+  - **Slice 5B — `chore/cli-packaging-ci`:**
+    - *Deliverables:* Bundle signed `acidscope` CLI binary (`AcidScope.app/Contents/MacOS/acidscope`) and generated `zsh`/`bash`/`fish` completions (`Contents/Resources/Completions/`) into the `AcidScopeMac` build; add `Packaging/Homebrew/Formula/acidscope-cli.rb` standalone Homebrew/Linuxbrew formula definition; add `.github/workflows/release-cli.yml` CI matrix building and testing `AcidScopeProtocol` + `AcidScopeCLI` on `macos-15`, `ubuntu-latest` (including Static Linux SDK or native `x86_64`/`arm64`), and `windows-latest` (`acidscope.exe`).
+    - *Slice Verification:* Release builds and `swift test` pass on macOS, Linux (Docker / Static Linux SDK / GitHub Actions `ubuntu-latest`), and Windows (GitHub Actions `windows-latest` producing `acidscope.exe`); local Homebrew formula install (`brew install --build-from-source ./Packaging/Homebrew/Formula/acidscope-cli.rb`) succeeds, passes `brew audit --strict` and `brew test`, and installs a working `acidscope` binary + shell completions.
+- **Phase Verification Criteria (End-to-End):**
   - Unit tests cover command parsing, config path resolution, and `--json` formatting.
   - `swift test` and release builds pass for `AcidScopeProtocol` and `AcidScopeCLI` on macOS, Linux (Docker / Static Linux SDK / GitHub Actions `ubuntu-latest`), and Windows (GitHub Actions `windows-latest` producing `acidscope.exe`).
   - End-to-end test drives a live AcidScope instance through preset switching, audio source switching, NDI toggling, live WebSocket `watch`, and JPEG snapshot export.
   - Local Homebrew formula install (`brew install --build-from-source ./Packaging/Homebrew/Formula/acidscope-cli.rb`) succeeds, passes `brew audit --strict` and `brew test`, and installs a working `acidscope` binary + shell completions.
 
 ### Phase 6: macOS Desktop Widgets (`WidgetKit`)
+- **Recommended Branch:** `phase-6/macos-widgets` *(cohesive enough to ship as a single vertical-slice branch)*
 - **Goal:** Interactive macOS desktop widgets for one-click preset & NDI control directly from the desktop/Notification Center.
 - **Deliverables:**
   - `AppGroupBridge` in `AcidScopeCore` (debounced state + thumbnail writer + `WidgetCenter.shared.reloadAllTimelines()` + command-file fallback watcher).
@@ -721,19 +806,17 @@ Each phase is scoped to be **independently buildable, testable, and verifiable**
 
 ### Phase 7: iOS Companion App (`AcidScopeiOS`), Release Packaging, Sparkle Auto-Updater & Homebrew Distribution
 - **Goal:** Native iOS remote control app + production macOS Developer ID signing/notarization packaging + Sparkle 2 auto-updating + Homebrew Cask & Formula distribution.
-- **Deliverables:**
-  - `Apps/AcidScopeiOS` SwiftUI app with `NWBrowser` Bonjour discovery, QR scanner & 6-digit PIN pairing, Keychain token storage, multi-Mac switching, live WebSocket VU meters, throttled live preview, full preset browser, and audio/video/NDI controls.
-  - **Sparkle 2 auto-updater integration** in `AcidScopeMac` (Profile A direct-distribution builds only; excluded from Profile B / MAS):
-    - Add `Sparkle` SwiftPM package dependency to `project.yml` (`AcidScopeMac` target).
-    - Configure `Info.plist` keys (`SUFeedURL`, `SUPublicEDKey`, `SUEnableAutomaticChecks`) and wire `SPUStandardUpdaterController` with a *"Check for Updates…"* menu item in the app menu / `MenuBarExtra` and an automatic-updates toggle in Settings.
-    - Store the EdDSA private signing key securely in the developer Keychain / CI secret (never committed to git) and commit only the public key in `Info.plist`.
-  - `Scripts/package-dmg.sh` automating universal/arm64 release build, bundling the signed `acidscope` CLI (`Contents/MacOS/acidscope`) + completions (`Contents/Resources/Completions/`) inside `AcidScope.app`, `libndi.dylib` & `libprojectM.dylib` `@rpath` + Developer ID signing (including Sparkle framework/XPC components), Hardened Runtime verification, notarization, generating/updating the EdDSA-signed Sparkle `appcast.xml` via `generate_appcast`, and emitting the standalone `acidscope-cli-<version>-macos.tar.gz` release archive alongside the notarized `.dmg`.
-  - `Packaging/Homebrew/Casks/acidscope.rb` (`app "AcidScope.app"`, `binary "#{appdir}/AcidScope.app/Contents/MacOS/acidscope"`, completions, `depends_on macos: ">= :sequoia"`, and `zap trash:`) and multi-OS `Packaging/Homebrew/Formula/acidscope-cli.rb` (`on_macos` + `on_linux` blocks).
-  - Optional `Packaging/Scoop/acidscope-cli.json` manifest for Windows CLI installs (`acidscope.exe`).
-  - `Scripts/release-homebrew.sh` automating SHA-256 checksum updates, `brew style` / `brew audit` checks, and tap publication (`homebrew-acidscope`).
-  - Automated GitHub Releases publishing (via `.github/workflows/release-cli.yml` + `Scripts/package-dmg.sh`) for macOS DMG, Sparkle `appcast.xml`, Linux CLI tarballs (`x86_64`/`arm64`), and Windows CLI zip (`acidscope.exe`).
-  - Optional verification report for Profile B (Sandboxed build configuration) confirming protocol isolation points.
-- **Verification Criteria:**
+- **Vertical Slices (Recommended Branches):**
+  - **Slice 7A — `feat/ios-companion`:**
+    - *Deliverables:* `Apps/AcidScopeiOS` SwiftUI app with `NWBrowser` Bonjour discovery, QR scanner & 6-digit PIN pairing, Keychain token storage, multi-Mac switching, live WebSocket VU meters, throttled live preview, full preset browser, and audio/video/NDI controls.
+    - *Slice Verification:* iOS Simulator / physical iPhone on the same LAN discovers Mac via Bonjour, pairs via PIN/QR, receives real-time preset/meter updates over WebSocket, and controls presets, audio sources, and NDI output with <150 ms perceived latency.
+  - **Slice 7B — `feat/sparkle-updater`:**
+    - *Deliverables:* **Sparkle 2 auto-updater integration** in `AcidScopeMac` (Profile A direct-distribution builds only; excluded from Profile B / MAS): add `Sparkle` SwiftPM package dependency to `project.yml` (`AcidScopeMac` target); configure `Info.plist` keys (`SUFeedURL`, `SUPublicEDKey`, `SUEnableAutomaticChecks`) and wire `SPUStandardUpdaterController` with a *"Check for Updates…"* menu item in the app menu / `MenuBarExtra` and an automatic-updates toggle in Settings; store the EdDSA private signing key securely in the developer Keychain / CI secret (never committed to git) and commit only the public key in `Info.plist`.
+    - *Slice Verification:* Sparkle 2 end-to-end update test succeeds: installing an older signed build pointed at a test `appcast.xml`, clicking *"Check for Updates…"*, verifying the EdDSA signature, downloading, installing, and relaunching the newer version (with bundled `libndi.dylib`, `libprojectM`, widget extension, and `acidscope` CLI all updated cleanly).
+  - **Slice 7C — `chore/release-packaging-homebrew`:**
+    - *Deliverables:* `Scripts/package-dmg.sh` automating universal/arm64 release build, bundling the signed `acidscope` CLI (`Contents/MacOS/acidscope`) + completions (`Contents/Resources/Completions/`) inside `AcidScope.app`, `libndi.dylib` & `libprojectM.dylib` `@rpath` + Developer ID signing (including Sparkle framework/XPC components), Hardened Runtime verification, notarization, generating/updating the EdDSA-signed Sparkle `appcast.xml` via `generate_appcast`, and emitting the standalone `acidscope-cli-<version>-macos.tar.gz` release archive alongside the notarized `.dmg`; `Packaging/Homebrew/Casks/acidscope.rb` (`app "AcidScope.app"`, `binary "#{appdir}/AcidScope.app/Contents/MacOS/acidscope"`, completions, `depends_on macos: ">= :sequoia"`, and `zap trash:`) and multi-OS `Packaging/Homebrew/Formula/acidscope-cli.rb` (`on_macos` + `on_linux` blocks); optional `Packaging/Scoop/acidscope-cli.json` manifest for Windows CLI installs (`acidscope.exe`); `Scripts/release-homebrew.sh` automating SHA-256 checksum updates, `brew style` / `brew audit` checks, and tap publication (`homebrew-acidscope`); automated GitHub Releases publishing (via `.github/workflows/release-cli.yml` + `Scripts/package-dmg.sh`) for macOS DMG, Sparkle `appcast.xml`, Linux CLI tarballs (`x86_64`/`arm64`), and Windows CLI zip (`acidscope.exe`); optional verification report for Profile B (Sandboxed build configuration) confirming protocol isolation points.
+    - *Slice Verification:* Release `.app` passes `codesign --verify --deep --strict` and `spctl --assess`; `brew audit --cask --strict` and `brew audit --strict` pass on the Cask and Formula with zero errors; installing from a local Homebrew tap via `brew install --cask` installs `/Applications/AcidScope.app`, places `acidscope` on `$PATH` with working `acidscope --version` / `acidscope status`, and cleanly removes the app & symlink on `brew uninstall --cask`; cross-platform CLI release binaries (Linux tarball & Windows `acidscope.exe`) build cleanly in CI, pass unit tests, and control a running macOS AcidScope host over LAN (`status`, `preset next`, `watch`, `snapshot`).
+- **Phase Verification Criteria (End-to-End):**
   - iOS Simulator / physical iPhone on the same LAN discovers Mac via Bonjour, pairs via PIN/QR, receives real-time preset/meter updates over WebSocket, and controls presets, audio sources, and NDI output with <150 ms perceived latency.
   - Release `.app` passes `codesign --verify --deep --strict` and `spctl --assess`.
   - Sparkle 2 end-to-end update test succeeds: installing an older signed build pointed at a test `appcast.xml`, clicking *"Check for Updates…"*, verifying the EdDSA signature, downloading, installing, and relaunching the newer version (with bundled `libndi.dylib`, `libprojectM`, widget extension, and `acidscope` CLI all updated cleanly).
@@ -773,9 +856,9 @@ Each phase is scoped to be **independently buildable, testable, and verifiable**
 ## 9. Handoff Notes for Future Neon Orchestrator Sessions
 
 When invoking **Neon Orchestrator** to implement AcidScope:
-1. Reference `docs/DESIGN.md` and specify the exact **Phase number** (e.g., *"Implement Phase 0 from docs/DESIGN.md"* or *"Execute Phase 1 using parallel workers for Audio, Render, and Presets"*).
+1. Reference `docs/DESIGN.md` and specify the exact **Phase or Slice** (e.g., *"Implement Slice 3A (`feat/ndi-audio-receive`) from docs/DESIGN.md"* or *"Execute Phase 4 using parallel workstreams"*), working on the corresponding short-lived branch off `main` (see §7.0).
 2. Always keep `AcidScopeProtocol` free of macOS-only or C-library imports and cross-platform safe across macOS, iOS, Linux, and Windows (`#if canImport(FoundationNetworking)`, `#if canImport(Darwin)` for Apple-only APIs) so `AcidScopeMac`, `AcidScopeMacWidget`, `AcidScopeCLI`, and `AcidScopeiOS` compile cleanly against the exact same API contract.
-3. Run the Phase Verification Criteria at the end of every phase before advancing to the next phase, and record any deviations or learned build quirks back into `docs/DESIGN.md`.
+3. Run the **Slice / Phase Verification Criteria** at the end of every slice or phase, merge each verified branch via PR to `main` (re-running `./Scripts/generate-project.sh` after switching/rebasing branches that touch `project.yml`) before advancing to dependent slices, and record any deviations or learned build quirks back into `docs/DESIGN.md`.
 
 ### Phase 0 Implementation Notes & Build Quirks
 - **`libprojectM` v4.2.0 Required for Custom FBO Rendering:** All `v4.1.x` releases (including `v4.1.4` through `v4.1.8`) lack `projectm_opengl_render_frame_fbo()` and hardcode `glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);`. `Scripts/build-projectm.sh` is pinned to upstream `master` commit `569b46e305eeb7c4c23ba09cd24a471c1e940d90` (v4.2.0 dev, submodule `projectm-eval` at `22fb0cf`) to use native `projectm_opengl_render_frame_fbo(pm, fbo)` with zero local patches.

@@ -5,10 +5,37 @@ import SwiftUI
 
 struct AudioPanelView: View {
     @Bindable var controller: AcidScopeAppController
+    @Environment(\.colorScheme) private var systemColorScheme
     @State private var channelOffset: Int = 0
 
+    private var activeInputChannelCount: Int {
+        if controller.activeAudioSource.type == .inputDevice,
+           let id = controller.activeAudioSource.identifier,
+           let device = controller.audioDevices.first(where: { $0.uid == id }) {
+            return max(2, device.channelCount)
+        }
+        return max(2, controller.audioDevices.map(\.channelCount).max() ?? 2)
+    }
+
+    private var availableChannelOffsets: [Int] {
+        let count = activeInputChannelCount
+        let pairCount = max(1, (count + 1) / 2)
+        return (0..<pairCount).map { $0 * 2 }
+    }
+
+    private func channelPairLabel(offset: Int, totalChannels: Int) -> String {
+        if offset + 1 < totalChannels {
+            return "Ch \(offset + 1)–\(offset + 2)"
+        }
+        return "Ch \(offset + 1)"
+    }
+
     var body: some View {
-        let accent = AcidScopeTheme.accent(for: controller.themeMode)
+        let palette = AcidScopeTheme.palette(
+            for: controller.themeMode,
+            appearance: controller.appearanceMode,
+            system: systemColorScheme
+        )
 
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
@@ -17,28 +44,41 @@ struct AudioPanelView: View {
                     && controller.audioPermissionStatus == .deniedOrSilent {
                     HStack(spacing: 10) {
                         Image(systemName: "speaker.slash.fill")
-                            .foregroundStyle(AcidScopeTheme.amber)
+                            .foregroundStyle(palette.warning)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("System Audio Tap is Silent")
                                 .font(.system(size: 12, weight: .bold))
-                            Text("macOS may be blocking System Audio Recording for AcidScope. Allow access in Privacy & Security → Screen & System Audio Recording.")
+                                .foregroundStyle(palette.primaryText)
+                            Text("macOS may be blocking System Audio Recording for AcidScope. Allow access in Privacy & Security → Screen & System Audio Recording, then click Retry Tap (or restart AcidScope if macOS requires relaunch).")
                                 .font(.caption2)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(palette.secondaryText)
                         }
                         Spacer()
-                        Button("Open Settings") {
-                            controller.openAudioCapturePrivacySettings()
+                        HStack(spacing: 6) {
+                            Button("Retry Tap") {
+                                if controller.activeAudioSource.type == .appTap,
+                                   let id = controller.activeAudioSource.identifier {
+                                    controller.selectAppAudioTap(bundleIdOrPid: id, displayName: controller.activeAudioSource.displayName)
+                                } else {
+                                    controller.selectSystemAudioTap()
+                                }
+                            }
+                            .controlSize(.small)
+                            .buttonStyle(.bordered)
+                            Button("Open Settings") {
+                                controller.openAudioCapturePrivacySettings()
+                            }
+                            .controlSize(.small)
+                            .buttonStyle(.borderedProminent)
+                            .tint(palette.warning)
+                            .foregroundStyle(palette.warningForeground)
                         }
-                        .controlSize(.small)
-                        .buttonStyle(.borderedProminent)
-                        .tint(AcidScopeTheme.amber)
-                        .foregroundStyle(.black)
                     }
                     .padding(10)
-                    .background(AcidScopeTheme.amber.opacity(0.14))
+                    .background(palette.warning.opacity(0.14))
                     .overlay(
                         RoundedRectangle(cornerRadius: 6)
-                            .stroke(AcidScopeTheme.amber.opacity(0.5), lineWidth: 1)
+                            .stroke(palette.warning.opacity(0.5), lineWidth: 1)
                     )
                     .clipShape(RoundedRectangle(cornerRadius: 6))
                 }
@@ -49,6 +89,7 @@ struct AudioPanelView: View {
                         HStack {
                             Text("Input Gain")
                                 .font(.caption)
+                                .foregroundStyle(palette.primaryText)
                                 .frame(width: 90, alignment: .leading)
                             Slider(
                                 value: Binding(
@@ -67,6 +108,7 @@ struct AudioPanelView: View {
                             )
                             Text(String(format: "%+.1f dB", controller.audioSettings.gainDb))
                                 .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(palette.primaryText)
                                 .frame(width: 64, alignment: .trailing)
                         }
 
@@ -98,7 +140,7 @@ struct AudioPanelView: View {
                         }
                         .font(.caption)
 
-                        VUMeterView(levels: controller.audioLevels, themeMode: controller.themeMode)
+                        VUMeterView(levels: controller.audioLevels, palette: palette)
                             .padding(.top, 4)
                     }
                     .padding(6)
@@ -112,30 +154,25 @@ struct AudioPanelView: View {
                     } label: {
                         HStack {
                             Image(systemName: isSystemActive ? "checkmark.circle.fill" : "speaker.wave.3.fill")
-                                .foregroundStyle(isSystemActive ? accent : .secondary)
+                                .foregroundStyle(isSystemActive ? palette.accent : palette.secondaryText)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("All System Audio (Process Tap)")
                                     .font(.system(size: 12, weight: isSystemActive ? .semibold : .regular))
+                                    .foregroundStyle(palette.primaryText)
                                 Text("Captures macOS output directly — excludes AcidScope, no virtual audio driver required.")
                                     .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(palette.secondaryText)
                             }
                             Spacer()
                             if isSystemActive {
-                                Text(statusBadge(for: controller.audioPermissionStatus))
-                                    .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(accent.opacity(0.18))
-                                    .foregroundStyle(accent)
-                                    .clipShape(RoundedRectangle(cornerRadius: 3))
+                                statusBadgeView(for: controller.audioPermissionStatus, palette: palette)
                             }
                         }
                         .padding(.vertical, 4)
                         .padding(.horizontal, 6)
                         .background(
                             RoundedRectangle(cornerRadius: 5)
-                                .fill(isSystemActive ? accent.opacity(0.14) : Color.clear)
+                                .fill(isSystemActive ? palette.accent.opacity(0.14) : Color.clear)
                         )
                     }
                     .buttonStyle(.plain)
@@ -150,7 +187,7 @@ struct AudioPanelView: View {
                         HStack {
                             Text("Capture a single application's audio mixdown")
                                 .font(.caption2)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(palette.secondaryText)
                             Spacer()
                             Button("Refresh") {
                                 controller.refreshAudioSources()
@@ -162,7 +199,7 @@ struct AudioPanelView: View {
                         if controller.runningAudioApps.isEmpty {
                             Text("No active audio applications detected.")
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(palette.secondaryText)
                                 .padding(.vertical, 4)
                         } else {
                             ForEach(controller.runningAudioApps) { app in
@@ -179,21 +216,23 @@ struct AudioPanelView: View {
                                         VStack(alignment: .leading, spacing: 1) {
                                             Text(app.name)
                                                 .font(.system(size: 12, weight: isActive ? .semibold : .regular))
+                                                .foregroundStyle(palette.primaryText)
                                             Text(app.bundleId ?? "PID \(app.pid)")
                                                 .font(.caption2)
-                                                .foregroundStyle(.secondary)
+                                                .foregroundStyle(palette.secondaryText)
                                         }
                                         Spacer()
                                         if isActive {
+                                            statusBadgeView(for: controller.audioPermissionStatus, palette: palette)
                                             Image(systemName: "checkmark.circle.fill")
-                                                .foregroundStyle(accent)
+                                                .foregroundStyle(palette.accent)
                                         }
                                     }
                                     .padding(.vertical, 4)
                                     .padding(.horizontal, 6)
                                     .background(
                                         RoundedRectangle(cornerRadius: 5)
-                                            .fill(isActive ? accent.opacity(0.14) : Color.clear)
+                                            .fill(isActive ? palette.accent.opacity(0.14) : Color.clear)
                                     )
                                 }
                                 .buttonStyle(.plain)
@@ -211,12 +250,12 @@ struct AudioPanelView: View {
                         HStack {
                             Text("Channel Pair Offset:")
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(palette.secondaryText)
+                            let totalChannels = activeInputChannelCount
                             Picker("", selection: $channelOffset) {
-                                Text("Ch 1–2").tag(0)
-                                Text("Ch 3–4").tag(2)
-                                Text("Ch 5–6").tag(4)
-                                Text("Ch 7–8").tag(6)
+                                ForEach(availableChannelOffsets, id: \.self) { offset in
+                                    Text(channelPairLabel(offset: offset, totalChannels: totalChannels)).tag(offset)
+                                }
                             }
                             .frame(width: 110)
                             .controlSize(.small)
@@ -228,27 +267,33 @@ struct AudioPanelView: View {
                         }
 
                         Divider()
+                            .overlay(palette.bezel.opacity(0.6))
 
                         if controller.audioDevices.isEmpty {
                             Text("No audio input devices detected.")
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(palette.secondaryText)
                         } else {
                             ForEach(controller.audioDevices) { device in
                                 let isActive = controller.activeAudioSource.type == .inputDevice
                                     && controller.activeAudioSource.identifier == device.uid
                                 Button {
-                                    controller.selectInputDevice(uid: device.uid, channelOffset: channelOffset)
+                                    let clampedOffset = channelOffset < device.channelCount ? channelOffset : 0
+                                    if channelOffset != clampedOffset {
+                                        channelOffset = clampedOffset
+                                    }
+                                    controller.selectInputDevice(uid: device.uid, channelOffset: clampedOffset)
                                 } label: {
                                     HStack {
                                         Image(systemName: isActive ? "checkmark.circle.fill" : "mic")
-                                            .foregroundStyle(isActive ? accent : .secondary)
+                                            .foregroundStyle(isActive ? palette.accent : palette.secondaryText)
                                         VStack(alignment: .leading, spacing: 1) {
                                             Text(device.name)
                                                 .font(.system(size: 12, weight: isActive ? .semibold : .regular))
+                                                .foregroundStyle(palette.primaryText)
                                             Text("\(device.channelCount) ch · \(Int(device.sampleRate)) Hz\(device.isDefault ? " · Default" : "")")
                                                 .font(.caption2)
-                                                .foregroundStyle(.secondary)
+                                                .foregroundStyle(palette.secondaryText)
                                         }
                                         Spacer()
                                     }
@@ -256,7 +301,7 @@ struct AudioPanelView: View {
                                     .padding(.horizontal, 6)
                                     .background(
                                         RoundedRectangle(cornerRadius: 5)
-                                            .fill(isActive ? accent.opacity(0.14) : Color.clear)
+                                            .fill(isActive ? palette.accent.opacity(0.14) : Color.clear)
                                     )
                                 }
                                 .buttonStyle(.plain)
@@ -270,6 +315,30 @@ struct AudioPanelView: View {
             }
             .padding(14)
         }
+        .groupBoxStyle(AcidScopeGroupBoxStyle(palette: palette))
+        .tint(palette.accent)
+        .onAppear {
+            if controller.activeAudioSource.type == .inputDevice {
+                channelOffset = controller.activeAudioSource.channelOffset
+            }
+        }
+        .onChange(of: controller.activeAudioSource.channelOffset) { _, newOffset in
+            if controller.activeAudioSource.type == .inputDevice && channelOffset != newOffset {
+                channelOffset = newOffset
+            }
+        }
+        .onChange(of: channelOffset) { _, newOffset in
+            if controller.activeAudioSource.type == .inputDevice,
+               controller.activeAudioSource.displayName != "Stopped",
+               newOffset != controller.activeAudioSource.channelOffset {
+                controller.selectInputDevice(uid: controller.activeAudioSource.identifier, channelOffset: newOffset)
+            }
+        }
+        .onChange(of: activeInputChannelCount) { _, newCount in
+            if channelOffset >= newCount {
+                channelOffset = 0
+            }
+        }
     }
 
     private func appIcon(for pid: Int32) -> Image {
@@ -277,6 +346,17 @@ struct AudioPanelView: View {
             return Image(nsImage: nsIcon)
         }
         return Image(systemName: "app.fill")
+    }
+
+    private func statusBadgeView(for status: AudioPermissionStatus, palette: AcidScopePalette) -> some View {
+        let color: Color = status == .deniedOrSilent ? palette.warning : palette.accent
+        return Text(statusBadge(for: status))
+            .font(.system(size: 9, weight: .bold, design: .monospaced))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.18))
+            .foregroundStyle(color)
+            .clipShape(RoundedRectangle(cornerRadius: 3))
     }
 
     private func statusBadge(for status: AudioPermissionStatus) -> String {

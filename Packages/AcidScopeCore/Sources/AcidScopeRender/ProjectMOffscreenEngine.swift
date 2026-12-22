@@ -119,6 +119,11 @@ public final class ProjectMOffscreenEngine: @unchecked Sendable {
         }
     }
 
+    public func addPCMStereo(_ samples: UnsafePointer<Float>, frameCount: Int) {
+        guard frameCount > 0 else { return }
+        acidscope_pm_add_pcm_float_stereo(ctx, samples, UInt32(frameCount))
+    }
+
     public func setFPS(_ fps: Int) {
         acidscope_pm_set_fps(ctx, Int32(fps))
     }
@@ -157,6 +162,12 @@ public final class ProjectMOffscreenEngine: @unchecked Sendable {
 
     public func setAspectCorrection(_ enabled: Bool) {
         acidscope_pm_set_aspect_correction(ctx, enabled)
+    }
+
+    public func render(intoSlot slot: Int) throws {
+        guard acidscope_pm_render_to_slot(ctx, Int32(slot)) else {
+            throw ProjectMEngineError.renderFailed
+        }
     }
 
     @discardableResult

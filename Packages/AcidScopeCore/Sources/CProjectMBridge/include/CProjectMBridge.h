@@ -25,7 +25,7 @@ typedef void (*AcidScopePMPresetRequestedCallback)(
     void *user_data
 );
 
-#define ACIDSCOPE_PM_POOL_SIZE 3
+#define ACIDSCOPE_PM_POOL_SIZE 4
 
 /// Creates an offscreen OpenGL 4.1 Core CGLContext, an IOSurface-backed GL_TEXTURE_RECTANGLE FBO,
 /// and initializes a libprojectM v4.2 instance bound to that context.
@@ -46,13 +46,13 @@ bool acidscope_pm_resize(AcidScopePMContext *ctx, uint32_t width, uint32_t heigh
 /// Returns the latest rendered IOSurfaceRef (not retained; valid until next resize or destroy).
 IOSurfaceRef acidscope_pm_get_iosurface(AcidScopePMContext *ctx);
 
-/// Returns the IOSurfaceRef at the given triple-buffer pool slot (0..<3).
+/// Returns the IOSurfaceRef at the given quad-buffer pool slot (0..<ACIDSCOPE_PM_POOL_SIZE).
 IOSurfaceRef acidscope_pm_get_iosurface_at(AcidScopePMContext *ctx, int32_t slot);
 
-/// Returns the pool size (always 3).
+/// Returns the pool size (always ACIDSCOPE_PM_POOL_SIZE).
 int32_t acidscope_pm_get_pool_size(void);
 
-/// Returns the index of the most recently rendered slot (0..<3).
+/// Returns the index of the most recently rendered slot (0..<ACIDSCOPE_PM_POOL_SIZE).
 int32_t acidscope_pm_get_latest_slot(AcidScopePMContext *ctx);
 
 /// Monotonically incremented whenever the IOSurface pool is reallocated (e.g. resize).
@@ -114,9 +114,13 @@ void acidscope_pm_set_hard_cut_duration(AcidScopePMContext *ctx, double seconds)
 void acidscope_pm_set_preset_locked(AcidScopePMContext *ctx, bool locked);
 void acidscope_pm_set_aspect_correction(AcidScopePMContext *ctx, bool enabled);
 
-/// Renders one frame directly into the next triple-buffer IOSurface-backed FBO slot via
+/// Renders one frame directly into the specified pool slot (0..<ACIDSCOPE_PM_POOL_SIZE),
+/// unbinds the FBO, and finishes GL GPU commands before returning so Metal readers see coherent pixels.
+bool acidscope_pm_render_to_slot(AcidScopePMContext *ctx, int32_t slot);
+
+/// Renders one frame directly into the next pool IOSurface-backed FBO slot via
 /// `projectm_opengl_render_frame_fbo` and waits for GPU completion.
-/// Returns the rendered slot index (0..<3), or -1 on error.
+/// Returns the rendered slot index (0..<ACIDSCOPE_PM_POOL_SIZE), or -1 on error.
 int32_t acidscope_pm_render_next_slot(AcidScopePMContext *ctx);
 
 /// Renders one frame directly into the IOSurface-backed FBO via `projectm_opengl_render_frame_fbo`

@@ -8,8 +8,16 @@ public final class AudioEngineManager: @unchecked Sendable {
     public let ringBuffer: LockFreeAudioRingBuffer
     public let router: AudioRouter
     public let inputSource: CoreAudioInputSource
-    public let processTapSource: ProcessTapSource
+    public let systemAudioProvider: any SystemAudioCaptureProvider
 
+    private struct Callbacks: Sendable {
+        var onTargetProcessExited: (@Sendable (String) -> Void)?
+        var onSampleRateChanged: (@Sendable (Double) -> Void)?
+        var onActiveInputDeviceDisconnected: (@Sendable (String) -> Void)?
+    }
+
+    private let lifecycleLock = Mutex<Void>(())
+    private let callbacksBox = Mutex<Callbacks>(Callbacks())
     private let activeSourceBox = Mutex<ActiveAudioSource>(
         ActiveAudioSource(type: .inputDevice, displayName: "Stopped")
     )
@@ -20,23 +28,95 @@ public final class AudioEngineManager: @unchecked Sendable {
     }
 
     public var onRunningAppsChanged: (@Sendable ([RunningAudioApp]) -> Void)? {
-        get { processTapSource.onRunningAppsChanged }
-        set { processTapSource.onRunningAppsChanged = newValue }
+        get { systemAudioProvider.onRunningAppsChanged }
+        set { systemAudioProvider.onRunningAppsChanged = newValue }
     }
 
     public var onPermissionStatusChanged: (@Sendable (AudioPermissionStatus) -> Void)? {
-        get { processTapSource.onPermissionStatusChanged }
-        set { processTapSource.onPermissionStatusChanged = newValue }
+        get { systemAudioProvider.onPermissionStatusChanged }
+        set { systemAudioProvider.onPermissionStatusChanged = newValue }
+    }
+
+    public var onTargetProcessExited: (@Sendable (String) -> Void)? {
+        get { callbacksBox.withLock { $0.onTargetProcessExited } }
+        set { callbacksBox.withLock { $0.onTargetProcessExited = newValue } }
+    }
+
+    public var onSampleRateChanged: (@Sendable (Double) -> Void)? {
+        get { callbacksBox.withLock { $0.onSampleRateChanged } }
+        set { callbacksBox.withLock { $0.onSampleRateChanged = newValue } }
+    }
+
+    public var onActiveInputDeviceDisconnected: (@Sendable (String) -> Void)? {
+        get { callbacksBox.withLock { $0.onActiveInputDeviceDisconnected } }
+        set { callbacksBox.withLock { $0.onActiveInputDeviceDisconnected = newValue } }
     }
 
     public init(
         ringBuffer: LockFreeAudioRingBuffer = LockFreeAudioRingBuffer(capacityFrames: 16_384),
-        router: AudioRouter = AudioRouter()
+        router: AudioRouter = AudioRouter(),
+        systemAudioProvider: (any SystemAudioCaptureProvider)? = nil
     ) {
         self.ringBuffer = ringBuffer
         self.router = router
         self.inputSource = CoreAudioInputSource(ringBuffer: ringBuffer)
-        self.processTapSource = ProcessTapSource(ringBuffer: ringBuffer)
+        let provider = systemAudioProvider ?? ProcessTapSource(ringBuffer: ringBuffer)
+        self.systemAudioProvider = provider
+
+        provider.onTargetProcessExited = { [weak self] appName in
+            guard let self else { return }
+            self.activeSourceBox.withLock {
+                $0 = ActiveAudioSource(type: .inputDevice, displayName: "Stopped")
+            }
+            let callback = self.callbacksBox.withLock { $0.onTargetProcessExited }
+            callback?(appName)
+        }
+
+        provider.onSampleRateChanged = { [weak self] newRate in
+            guard let self else { return }
+            self.activeSourceBox.withLock { source in
+                guard source.type == .systemTap || source.type == .appTap else { return }
+                source = ActiveAudioSource(
+                    type: source.type,
+                    identifier: source.identifier,
+                    displayName: source.displayName,
+                    channelOffset: source.channelOffset,
+                    sampleRate: newRate,
+                    channels: source.channels,
+                    ndiConnectionState: source.ndiConnectionState
+                )
+            }
+            let callback = self.callbacksBox.withLock { $0.onSampleRateChanged }
+            callback?(newRate)
+        }
+
+        self.inputSource.onSampleRateChanged = { [weak self] newRate in
+            guard let self else { return }
+            self.activeSourceBox.withLock { source in
+                guard source.type == .inputDevice else { return }
+                source = ActiveAudioSource(
+                    type: source.type,
+                    identifier: source.identifier,
+                    displayName: source.displayName,
+                    channelOffset: source.channelOffset,
+                    sampleRate: newRate,
+                    channels: source.channels,
+                    ndiConnectionState: source.ndiConnectionState
+                )
+            }
+            let callback = self.callbacksBox.withLock { $0.onSampleRateChanged }
+            callback?(newRate)
+        }
+
+        self.inputSource.onActiveDeviceDisconnected = { [weak self] deviceName in
+            guard let self else { return }
+            self.activeSourceBox.withLock { source in
+                guard source.type == .inputDevice else { return }
+                source = ActiveAudioSource(type: .inputDevice, displayName: "Stopped")
+            }
+            let callback = self.callbacksBox.withLock { $0.onActiveInputDeviceDisconnected }
+            callback?(deviceName)
+        }
     }
 
     public var activeSource: ActiveAudioSource {
@@ -44,7 +124,7 @@ public final class AudioEngineManager: @unchecked Sendable {
     }
 
     public var permissionStatus: AudioPermissionStatus {
-        processTapSource.currentPermissionStatus
+        systemAudioProvider.currentPermissionStatus
     }
 
     public func availableInputDevices() -> [AudioInputDevice] {
@@ -52,61 +132,67 @@ public final class AudioEngineManager: @unchecked Sendable {
     }
 
     public func availableRunningApps() -> [RunningAudioApp] {
-        ProcessTapSource.enumerateRunningAudioApps()
+        systemAudioProvider.enumerateRunningAudioApps()
     }
 
     public func selectSystemTap() throws -> ActiveAudioSource {
-        stopAll()
-        ringBuffer.reset()
-        try processTapSource.startSystemTapSync()
-        let source = ActiveAudioSource(
-            type: .systemTap,
-            identifier: nil,
-            displayName: "System Audio",
-            channelOffset: 0,
-            sampleRate: processTapSource.activeSampleRate,
-            channels: 2
-        )
-        activeSourceBox.withLock { $0 = source }
-        return source
+        try lifecycleLock.withLock { _ in
+            stopAllLocked()
+            ringBuffer.requestReset()
+            try systemAudioProvider.startSystemTapSync()
+            let source = ActiveAudioSource(
+                type: .systemTap,
+                identifier: nil,
+                displayName: "System Audio",
+                channelOffset: 0,
+                sampleRate: systemAudioProvider.activeSampleRate,
+                channels: 2
+            )
+            activeSourceBox.withLock { $0 = source }
+            return source
+        }
     }
 
     public func selectAppTap(bundleIdOrPid: String, displayName: String? = nil) throws -> ActiveAudioSource {
-        stopAll()
-        ringBuffer.reset()
-        try processTapSource.startAppTapSync(bundleIdOrPid: bundleIdOrPid)
-        let resolvedName = displayName
-            ?? availableRunningApps().first(where: { $0.bundleId == bundleIdOrPid || String($0.pid) == bundleIdOrPid })?.name
-            ?? bundleIdOrPid
-        let source = ActiveAudioSource(
-            type: .appTap,
-            identifier: bundleIdOrPid,
-            displayName: resolvedName,
-            channelOffset: 0,
-            sampleRate: processTapSource.activeSampleRate,
-            channels: 2
-        )
-        activeSourceBox.withLock { $0 = source }
-        return source
+        try lifecycleLock.withLock { _ in
+            stopAllLocked()
+            ringBuffer.requestReset()
+            try systemAudioProvider.startAppTapSync(bundleIdOrPid: bundleIdOrPid)
+            let resolvedName = displayName
+                ?? availableRunningApps().first(where: { $0.bundleId == bundleIdOrPid || String($0.pid) == bundleIdOrPid })?.name
+                ?? bundleIdOrPid
+            let source = ActiveAudioSource(
+                type: .appTap,
+                identifier: bundleIdOrPid,
+                displayName: resolvedName,
+                channelOffset: 0,
+                sampleRate: systemAudioProvider.activeSampleRate,
+                channels: 2
+            )
+            activeSourceBox.withLock { $0 = source }
+            return source
+        }
     }
 
     public func selectInputDevice(uid: String?, channelOffset: Int = 0) throws -> ActiveAudioSource {
-        stopAll()
-        ringBuffer.reset()
-        try inputSource.start(deviceUID: uid, channelOffset: channelOffset)
+        try lifecycleLock.withLock { _ in
+            stopAllLocked()
+            ringBuffer.requestReset()
+            try inputSource.start(deviceUID: uid, channelOffset: channelOffset)
 
-        let devices = availableInputDevices()
-        let matched = devices.first { $0.uid == uid } ?? devices.first { $0.isDefault }
-        let source = ActiveAudioSource(
-            type: .inputDevice,
-            identifier: matched?.uid ?? uid,
-            displayName: matched?.name ?? "Default Input",
-            channelOffset: channelOffset,
-            sampleRate: inputSource.activeSampleRate,
-            channels: 2
-        )
-        activeSourceBox.withLock { $0 = source }
-        return source
+            let devices = availableInputDevices()
+            let matched = devices.first { $0.uid == uid } ?? devices.first { $0.isDefault }
+            let source = ActiveAudioSource(
+                type: .inputDevice,
+                identifier: matched?.uid ?? uid,
+                displayName: matched?.name ?? "Default Input",
+                channelOffset: channelOffset,
+                sampleRate: inputSource.activeSampleRate,
+                channels: 2
+            )
+            activeSourceBox.withLock { $0 = source }
+            return source
+        }
     }
 
     public func updateSettings(_ settings: AudioSettings) {
@@ -114,8 +200,14 @@ public final class AudioEngineManager: @unchecked Sendable {
     }
 
     public func stopAll() {
+        lifecycleLock.withLock { _ in
+            stopAllLocked()
+        }
+    }
+
+    private func stopAllLocked() {
         inputSource.stop()
-        processTapSource.stopSync()
+        systemAudioProvider.stopSync()
         activeSourceBox.withLock {
             $0 = ActiveAudioSource(type: .inputDevice, displayName: "Stopped")
         }

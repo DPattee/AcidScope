@@ -1,0 +1,238 @@
+import AcidScopePresets
+import AcidScopeProtocol
+import AcidScopeRender
+import Foundation
+import Testing
+@testable import AcidScopeControl
+
+@MainActor
+struct AppControllerSettingsTests {
+    @Test func settingsPersistAndRestoreAcrossInstances() {
+        let suiteName = "com.acidscope.tests.settings.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            Issue.record("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let controller1 = AcidScopeAppController(userDefaults: defaults)
+        controller1.themeMode = .outrun
+        controller1.appearanceMode = .light
+        controller1.updatePlayback { _ in
+            PlaybackState(
+                isPaused: true,
+                isPresetLocked: true,
+                isShuffled: true,
+                presetDurationSec: 45.0,
+                softCutDurationSec: 4.5,
+                beatSensitivity: 1.8,
+                hardCutEnabled: true,
+                hardCutSensitivity: 3.2,
+                hardCutDurationSec: 15.0,
+                meshWidth: 96,
+                meshHeight: 72
+            )
+        }
+        controller1.updateAudioSettings(AudioSettings(gainDb: 5.5, agcEnabled: false, isMuted: true))
+        controller1.setRenderResolutionPreset(.qhd1440)
+        controller1.aspectScalingMode = .aspectFit
+        controller1.setHUDMode(.always)
+        controller1.setHUDDuration(7.5)
+        controller1.setHUDScanlinesEnabled(false)
+        controller1.setTargetFPS(120)
+
+        let controller2 = AcidScopeAppController(userDefaults: defaults)
+        #expect(controller2.themeMode == .outrun)
+        #expect(controller2.appearanceMode == .light)
+        // isPaused resets to false on launch so visualizer does not boot frozen
+        #expect(controller2.playback.isPaused == false)
+        #expect(controller2.playback.isPresetLocked == true)
+        #expect(controller2.playback.isShuffled == true)
+        #expect(controller2.playback.presetDurationSec == 45.0)
+        #expect(controller2.playback.softCutDurationSec == 4.5)
+        #expect(controller2.playback.beatSensitivity == 1.8)
+        #expect(controller2.playback.hardCutEnabled == true)
+        #expect(controller2.playback.hardCutSensitivity == 3.2)
+        #expect(controller2.playback.hardCutDurationSec == 15.0)
+        #expect(controller2.playback.meshWidth == 96)
+        #expect(controller2.playback.meshHeight == 72)
+        #expect(controller2.presetManager.isShuffled == true)
+        #expect(controller2.audioSettings == AudioSettings(gainDb: 5.5, agcEnabled: false, isMuted: true))
+        #expect(controller2.renderResolutionPreset == .qhd1440)
+        #expect(controller2.aspectScalingMode == .aspectFit)
+        #expect(controller2.localVideo.hudMode == .always)
+        #expect(controller2.hudDurationSec == 7.5)
+        #expect(controller2.hudScanlinesEnabled == false)
+        #expect(controller2.localVideo.fps == 120)
+    }
+
+    @Test func legacyPersistedAppSettingsDecodeWithDefaultHUDSettings() throws {
+        let legacyJSON = """
+        {
+          "playback": {
+            "isPaused": false,
+            "isPresetLocked": false,
+            "isShuffled": false,
+            "presetDurationSec": 30.0,
+            "softCutDurationSec": 3.0,
+            "beatSensitivity": 1.0,
+            "hardCutEnabled": false,
+            "meshWidth": 48,
+            "meshHeight": 36
+          },
+          "audioSettings": {
+            "gainDb": 0.0,
+            "agcEnabled": true,
+            "isMuted": false
+          },
+          "audioChannelOffset": 0,
+          "renderResolutionPreset": "auto",
+          "aspectScalingMode": "aspectFill",
+          "localDisplayMode": "windowed",
+          "hudMode": "auto",
+          "targetFPS": 60
+        }
+        """
+        let decoded = try JSONDecoder().decode(PersistedAppSettings.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.hudDurationSec == 4.0)
+        #expect(decoded.hudScanlinesEnabled == true)
+    }
+
+    @Test func setVisualizerOpenReappliesPersistedDisplayMode() {
+        let suiteName = "com.acidscope.tests.vizmode.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            Issue.record("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let expectedDisplayId = "test-display-uuid-42"
+        let controller1 = AcidScopeAppController(userDefaults: defaults)
+        controller1.setDisplayMode(.borderlessFullscreen, displayId: expectedDisplayId)
+
+        let controller2 = AcidScopeAppController(userDefaults: defaults)
+        var toggleCalls: [Bool] = []
+        var applyCalls: [(LocalDisplayMode, String?)] = []
+        controller2.onToggleVisualizerWindow = { toggleCalls.append($0) }
+        controller2.onApplyVisualizerMode = { mode, displayId in
+            applyCalls.append((mode, displayId))
+        }
+
+        controller2.setVisualizerOpen(true)
+        #expect(toggleCalls == [true])
+        #expect(applyCalls.count == 1)
+        #expect(applyCalls.first?.0 == .borderlessFullscreen)
+        #expect(applyCalls.first?.1 == expectedDisplayId)
+
+        controller2.setVisualizerOpen(false)
+        #expect(toggleCalls == [true, false])
+        #expect(applyCalls.count == 1)
+        #expect(controller2.localVideo.mode == .borderlessFullscreen)
+    }
+
+    @Test func recordLocalDisplayModeUpdatesAndPersistsWithoutReapplying() {
+        let suiteName = "com.acidscope.tests.recordmode.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            Issue.record("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let controller1 = AcidScopeAppController(userDefaults: defaults)
+        controller1.setDisplayMode(.borderlessFullscreen, displayId: "display-1")
+
+        var applyCalled = false
+        controller1.onApplyVisualizerMode = { _, _ in
+            applyCalled = true
+        }
+
+        controller1.recordLocalDisplayMode(.windowed)
+        #expect(applyCalled == false)
+        #expect(controller1.localVideo.mode == .windowed)
+
+        let controller2 = AcidScopeAppController(userDefaults: defaults)
+        #expect(controller2.localVideo.mode == .windowed)
+    }
+
+    @Test func isRenderIdleTracksControlPreviewAndVisualizerVisibility() {
+        let suiteName = "com.acidscope.tests.idle.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            Issue.record("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let controller = AcidScopeAppController(userDefaults: defaults)
+        #expect(controller.isRenderIdle == true)
+
+        controller.setControlPreviewVisible(true)
+        #expect(controller.isRenderIdle == false)
+
+        controller.setVisualizerVisible(true)
+        #expect(controller.isRenderIdle == false)
+
+        controller.setControlPreviewVisible(false)
+        #expect(controller.isRenderIdle == false)
+
+        controller.setVisualizerVisible(false)
+        #expect(controller.isRenderIdle == true)
+    }
+
+    @Test func controllerManagesPlaylistsAndTagsWithIsolatedStore() throws {
+        let suiteName = "com.acidscope.tests.playlists.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            Issue.record("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("acidscope-ctrl-playlist-\(UUID().uuidString)", isDirectory: true)
+        let presetsDir = tempRoot.appendingPathComponent("Presets", isDirectory: true)
+        let storeURL = tempRoot.appendingPathComponent("preset-library.json")
+        try FileManager.default.createDirectory(at: presetsDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let repoPresets = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("ThirdParty/Presets", isDirectory: true)
+        let sample = try Data(contentsOf: repoPresets.appendingPathComponent("AcidScope - Neon Oscilloscope.milk"))
+        try sample.write(to: presetsDir.appendingPathComponent("Alpha - One.milk"))
+        try sample.write(to: presetsDir.appendingPathComponent("Beta - Two.milk"))
+
+        let controller = AcidScopeAppController(userDefaults: defaults, presetStoreURL: storeURL)
+        // Load temporary presets directly through presetManager with Direct access provider
+        let loaded = PresetManager(
+            bundledFolder: presetsDir,
+            storeURL: storeURL,
+            enableFileWatcher: false
+        )
+        _ = loaded.rescan()
+        let ids = loaded.list().map(\.id)
+        #expect(ids.count == 2)
+
+        // Create, rename, reorder, activate, and delete playlists through controller
+        let created = try #require(controller.createPlaylist(name: "Warmup", presetIds: ids))
+        #expect(controller.playlists.count == 1)
+        let initialRev = controller.libraryRevision
+
+        controller.renamePlaylist(id: created.id, name: "Main Set")
+        #expect(controller.playlists.first?.name == "Main Set")
+        #expect(controller.libraryRevision > initialRev)
+
+        controller.movePresets(inPlaylist: created.id, fromOffsets: IndexSet(integer: 1), toOffset: 0)
+        #expect(controller.playlists.first?.presetIds == [ids[1], ids[0]])
+
+        controller.activatePlaylist(id: created.id, loadIfNeeded: false)
+        #expect(controller.activePlaylistId == created.id)
+        #expect(controller.activePlaylist?.name == "Main Set")
+
+        controller.deletePlaylist(id: created.id)
+        #expect(controller.playlists.isEmpty)
+        #expect(controller.activePlaylistId == nil)
+    }
+}

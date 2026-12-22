@@ -122,7 +122,11 @@ bool acidscope_ndi_is_loaded(void) {
 }
 
 const char *acidscope_ndi_loaded_path(void) {
-    return g_loaded_path;
+    _Thread_local static char tls_loaded_path[1024];
+    pthread_mutex_lock(&g_ndi_lock);
+    snprintf(tls_loaded_path, sizeof(tls_loaded_path), "%s", g_loaded_path);
+    pthread_mutex_unlock(&g_ndi_lock);
+    return tls_loaded_path;
 }
 
 bool acidscope_ndi_initialize(void) {
@@ -146,7 +150,11 @@ const char *acidscope_ndi_version(void) {
     pthread_mutex_lock(&g_ndi_lock);
     ndi_version_fn fn = g_version;
     pthread_mutex_unlock(&g_ndi_lock);
-    return fn ? (fn() ? fn() : "") : "";
+    if (!fn) {
+        return "";
+    }
+    const char *ver = fn();
+    return ver ? ver : "";
 }
 
 bool acidscope_ndi_is_supported_cpu(void) {

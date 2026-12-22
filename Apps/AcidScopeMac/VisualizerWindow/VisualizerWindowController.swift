@@ -6,8 +6,15 @@ import SwiftUI
 
 struct RetroHUDOverlayView: View {
     @Bindable var controller: AcidScopeAppController
+    @Environment(\.colorScheme) private var systemColorScheme
 
     var body: some View {
+        let palette = AcidScopeTheme.palette(
+            for: controller.themeMode,
+            appearance: controller.appearanceMode,
+            system: systemColorScheme
+        )
+
         VStack {
             Spacer()
             if controller.hudVisible {
@@ -15,36 +22,60 @@ struct RetroHUDOverlayView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(controller.currentPreset?.title ?? "AcidScope")
                             .font(.system(size: 18, weight: .bold, design: .monospaced))
-                            .foregroundStyle(AcidScopeTheme.phosphorGreen)
+                            .foregroundStyle(palette.accent)
                         HStack(spacing: 10) {
                             Text(controller.currentPreset?.author ?? "Unknown")
-                                .foregroundStyle(AcidScopeTheme.amber)
+                                .foregroundStyle(palette.secondaryAccent)
                             Text("·")
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(palette.secondaryText)
                             Text(controller.activeAudioSource.displayName)
-                                .foregroundStyle(.white.opacity(0.85))
+                                .foregroundStyle(palette.hudText.opacity(0.88))
+                            if let playlist = controller.activePlaylist {
+                                Text("[\(playlist.name)]")
+                                    .foregroundStyle(palette.tertiaryAccent)
+                            }
                             if controller.playback.isPresetLocked {
                                 Text("[LOCK]")
-                                    .foregroundStyle(.orange)
+                                    .foregroundStyle(palette.warning)
                             }
                             if controller.audioSettings.isMuted {
                                 Text("[MUTE]")
-                                    .foregroundStyle(.red)
+                                    .foregroundStyle(palette.danger)
                             }
                         }
                         .font(.system(size: 12, design: .monospaced))
                     }
                     Spacer()
-                    Text(String(format: "%.0f FPS", controller.metrics.renderFps))
-                        .font(.system(size: 14, weight: .bold, design: .monospaced))
-                        .foregroundStyle(AcidScopeTheme.phosphorGreen)
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text(String(format: "%.0f FPS", controller.metrics.renderFps))
+                            .font(.system(size: 14, weight: .bold, design: .monospaced))
+                            .foregroundStyle(palette.accent)
+                        Text("\(controller.renderWidth)×\(controller.renderHeight)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(palette.hudText.opacity(0.75))
+                    }
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 12)
-                .background(AcidScopeTheme.chassis.opacity(0.82))
+                .background(palette.hudBackground)
+                .overlay {
+                    if controller.hudScanlinesEnabled {
+                        Canvas { context, size in
+                            var y: CGFloat = 0
+                            while y < size.height {
+                                context.fill(
+                                    Path(CGRect(x: 0, y: y, width: size.width, height: 1)),
+                                    with: .color(Color.black.opacity(0.16))
+                                )
+                                y += 3
+                            }
+                        }
+                        .allowsHitTesting(false)
+                    }
+                }
                 .overlay(
                     RoundedRectangle(cornerRadius: 8)
-                        .stroke(AcidScopeTheme.phosphorGreen.opacity(0.4), lineWidth: 1)
+                        .stroke(palette.hudBorder, lineWidth: 1)
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 8))
                 .padding(24)
@@ -53,13 +84,43 @@ struct RetroHUDOverlayView: View {
         }
         .animation(.easeInOut(duration: 0.25), value: controller.hudVisible)
         .allowsHitTesting(false)
+        .preferredColorScheme(controller.appearanceMode.preferredColorScheme)
     }
+}
+
+private struct VisualizerRootView: View {
+    @Bindable var controller: AcidScopeAppController
+    let onDrawableSizeChanged: @MainActor @Sendable (CGSize, NSScreen?) -> Void
+    let onDidPresentFrame: @Sendable () -> Void
+    let onVisibilityChanged: @MainActor @Sendable (Bool) -> Void
+
+    var body: some View {
+        ZStack {
+            MetalPreviewView(
+                surfacePool: controller.surfacePool,
+                scalingMode: controller.aspectScalingMode,
+                targetFPS: controller.localVideo.fps,
+                onDrawableSizeChanged: onDrawableSizeChanged,
+                onDidPresentFrame: onDidPresentFrame,
+                onVisibilityChanged: onVisibilityChanged
+            )
+            RetroHUDOverlayView(controller: controller)
+        }
+        .ignoresSafeArea()
+    }
+}
+
+@MainActor
+private final class VisualizerWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
 }
 
 @MainActor
 final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
     private let controller: AcidScopeAppController
     private var borderlessActive = false
+    private var pendingModeAfterExitFullScreen: (mode: LocalDisplayMode, displayId: String?)?
     private var savedWindowFrame: NSRect?
     private var savedStyleMask: NSWindow.StyleMask?
     private var savedLevel: NSWindow.Level?
@@ -71,7 +132,7 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
     init(controller: AcidScopeAppController) {
         self.controller = controller
 
-        let window = NSWindow(
+        let window = VisualizerWindow(
             contentRect: NSRect(x: 160, y: 120, width: 1280, height: 720),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
@@ -82,16 +143,23 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
         window.isReleasedWhenClosed = false
         window.collectionBehavior = [.fullScreenPrimary]
         window.minSize = NSSize(width: 480, height: 270)
+        window.acceptsMouseMovedEvents = true
 
-        let rootView = ZStack {
-            MetalPreviewView(
-                surfacePool: controller.surfacePool,
-                scalingMode: controller.aspectScalingMode,
-                targetFPS: controller.localVideo.fps
-            )
-            RetroHUDOverlayView(controller: controller)
-        }
-        .ignoresSafeArea()
+        let renderCoordinator = controller.renderCoordinator
+        let rootView = VisualizerRootView(
+            controller: controller,
+            onDrawableSizeChanged: { [weak controller] size, screen in
+                guard let controller else { return }
+                let isFullscreen = controller.localVideo.mode == .fullscreen || controller.localVideo.mode == .borderlessFullscreen
+                controller.updateVisualizerViewport(drawableSize: size, screen: screen, immediate: isFullscreen)
+            },
+            onDidPresentFrame: {
+                renderCoordinator?.notifyDisplayVSync()
+            },
+            onVisibilityChanged: { [weak controller] visible in
+                controller?.setVisualizerVisible(visible)
+            }
+        )
 
         window.contentView = NSHostingView(rootView: rootView)
         super.init(window: window)
@@ -107,12 +175,18 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
         installEventMonitors()
+        controller.setVisualizerDisplaySyncActive(true)
+        controller.setVisualizerVisible(true)
+        syncCurrentViewport(immediate: true)
     }
 
     func closeVisualizer() {
+        pendingModeAfterExitFullScreen = nil
         exitBorderlessFullscreenIfNeeded()
         showCursorIfNeeded()
         removeEventMonitors()
+        controller.setVisualizerDisplaySyncActive(false)
+        controller.setVisualizerVisible(false)
         window?.orderOut(nil)
     }
 
@@ -125,10 +199,13 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
         switch mode {
         case .windowed:
             if window.styleMask.contains(.fullScreen) {
+                pendingModeAfterExitFullScreen = (mode: .windowed, displayId: displayId)
                 window.toggleFullScreen(nil)
+                return
             }
+            pendingModeAfterExitFullScreen = nil
             exitBorderlessFullscreenIfNeeded()
-            if let target = controller.screen(for: displayId) {
+            if let target = controller.screen(for: displayId), window.screen != target {
                 let frame = target.visibleFrame
                 let w = min(1280.0, frame.width * 0.8)
                 let h = min(720.0, frame.height * 0.8)
@@ -141,13 +218,31 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
                     ),
                     display: true
                 )
+                syncCurrentViewport(immediate: true)
             }
             showCursorIfNeeded()
 
         case .fullscreen:
+            pendingModeAfterExitFullScreen = nil
             exitBorderlessFullscreenIfNeeded()
             if let target = controller.screen(for: displayId), window.screen != target {
-                window.setFrameOrigin(target.frame.origin)
+                if window.styleMask.contains(.fullScreen) {
+                    pendingModeAfterExitFullScreen = (mode: .fullscreen, displayId: displayId)
+                    window.toggleFullScreen(nil)
+                    return
+                }
+                let frame = target.visibleFrame
+                let w = min(window.frame.width, frame.width * 0.9)
+                let h = min(window.frame.height, frame.height * 0.9)
+                window.setFrame(
+                    NSRect(
+                        x: frame.midX - w / 2,
+                        y: frame.midY - h / 2,
+                        width: w,
+                        height: h
+                    ),
+                    display: true
+                )
             }
             if !window.styleMask.contains(.fullScreen) {
                 window.toggleFullScreen(nil)
@@ -156,25 +251,68 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
 
         case .borderlessFullscreen:
             if window.styleMask.contains(.fullScreen) {
+                pendingModeAfterExitFullScreen = (mode: .borderlessFullscreen, displayId: displayId)
                 window.toggleFullScreen(nil)
+                return
             }
+            pendingModeAfterExitFullScreen = nil
             enterBorderlessFullscreen(on: controller.screen(for: displayId))
         }
     }
 
     func windowWillClose(_ notification: Notification) {
+        pendingModeAfterExitFullScreen = nil
         exitBorderlessFullscreenIfNeeded()
         showCursorIfNeeded()
         removeEventMonitors()
-        controller.isVisualizerOpen = false
+        controller.setVisualizerDisplaySyncActive(false)
+        controller.setVisualizerOpen(false)
     }
 
     func windowDidEnterFullScreen(_ notification: Notification) {
+        controller.recordLocalDisplayMode(.fullscreen)
+        syncCurrentViewport(immediate: true)
         scheduleCursorHide()
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
+        if let pending = pendingModeAfterExitFullScreen {
+            pendingModeAfterExitFullScreen = nil
+            apply(mode: pending.mode, displayId: pending.displayId)
+            return
+        }
+        if !borderlessActive {
+            controller.recordLocalDisplayMode(.windowed)
+        }
+        syncCurrentViewport(immediate: true)
         showCursorIfNeeded()
+    }
+
+    func windowDidFailToExitFullScreen(_ window: NSWindow, error: any Error) {
+        pendingModeAfterExitFullScreen = nil
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        guard let window else { return }
+        let visible = window.isVisible && window.occlusionState.contains(.visible)
+        controller.setVisualizerDisplaySyncActive(visible)
+        controller.setVisualizerVisible(visible)
+    }
+
+    func windowDidChangeScreen(_ notification: Notification) {
+        syncCurrentViewport(immediate: true)
+    }
+
+    func windowDidChangeBackingProperties(_ notification: Notification) {
+        syncCurrentViewport(immediate: true)
+    }
+
+    private func syncCurrentViewport(immediate: Bool) {
+        guard let window else { return }
+        let bounds = window.contentView?.bounds.size ?? window.contentLayoutRect.size
+        let scale = window.backingScaleFactor
+        let pixelSize = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+        controller.updateVisualizerViewport(drawableSize: pixelSize, screen: window.screen, immediate: immediate)
     }
 
     // MARK: - Borderless Fullscreen
@@ -191,6 +329,8 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
         window.level = .screenSaver
         window.setFrame(target.frame, display: true)
         window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(window.contentView)
+        syncCurrentViewport(immediate: true)
         scheduleCursorHide()
     }
 
@@ -202,6 +342,7 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
         if let savedWindowFrame {
             window.setFrame(savedWindowFrame, display: true)
         }
+        syncCurrentViewport(immediate: true)
         showCursorIfNeeded()
     }
 
@@ -212,7 +353,12 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
         guard borderlessActive || (window?.styleMask.contains(.fullScreen) == true) else { return }
         cursorHideTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.borderlessActive || (self.window?.styleMask.contains(.fullScreen) == true) else { return }
+                guard let self,
+                      let window = self.window,
+                      self.borderlessActive || window.styleMask.contains(.fullScreen),
+                      NSMouseInRect(NSEvent.mouseLocation, window.frame, false) else {
+                    return
+                }
                 if !self.isCursorHidden {
                     NSCursor.hide()
                     self.isCursorHidden = true
@@ -244,10 +390,14 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
         }
         if localMouseMonitor == nil {
             localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown]) { [weak self] event in
-                guard let self, event.window === self.window else { return event }
-                self.showCursorIfNeeded()
-                if self.borderlessActive || (self.window?.styleMask.contains(.fullScreen) == true) {
-                    self.scheduleCursorHide()
+                guard let self else { return event }
+                if event.window === self.window {
+                    self.showCursorIfNeeded()
+                    if self.borderlessActive || (self.window?.styleMask.contains(.fullScreen) == true) {
+                        self.scheduleCursorHide()
+                    }
+                } else if self.isCursorHidden {
+                    self.showCursorIfNeeded()
                 }
                 return event
             }
@@ -279,10 +429,7 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
         case 53: // Esc
             if borderlessActive {
                 exitBorderlessFullscreenIfNeeded()
-                controller.localVideo = LocalVideoState(
-                    enabled: true, mode: .windowed, displayId: controller.localVideo.displayId,
-                    hudMode: controller.localVideo.hudMode, fps: controller.localVideo.fps
-                )
+                controller.recordLocalDisplayMode(.windowed)
                 return true
             }
             if window?.styleMask.contains(.fullScreen) == true {
@@ -301,9 +448,9 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
             return true
         case "f":
             if borderlessActive || window?.styleMask.contains(.fullScreen) == true {
-                apply(mode: .windowed, displayId: controller.localVideo.displayId)
+                controller.setDisplayMode(.windowed, displayId: controller.localVideo.displayId)
             } else {
-                apply(mode: .borderlessFullscreen, displayId: controller.localVideo.displayId)
+                controller.setDisplayMode(.borderlessFullscreen, displayId: controller.localVideo.displayId)
             }
             return true
         case "h":

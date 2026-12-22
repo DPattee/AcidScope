@@ -5,8 +5,15 @@ import SwiftUI
 
 struct OutputsPanelView: View {
     @Bindable var controller: AcidScopeAppController
+    @Environment(\.colorScheme) private var systemColorScheme
 
     var body: some View {
+        let palette = AcidScopeTheme.palette(
+            for: controller.themeMode,
+            appearance: controller.appearanceMode,
+            system: systemColorScheme
+        )
+
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 GroupBox("Local Display Visualizer") {
@@ -16,8 +23,8 @@ struct OutputsPanelView: View {
                                 controller.setVisualizerOpen(!controller.isVisualizerOpen)
                             }
                             .buttonStyle(.borderedProminent)
-                            .tint(AcidScopeTheme.accent(for: controller.themeMode))
-                            .foregroundStyle(controller.themeMode == .acid90s ? .black : .white)
+                            .tint(palette.accent)
+                            .foregroundStyle(palette.accentForeground)
 
                             Button("Windowed") {
                                 controller.setDisplayMode(.windowed)
@@ -55,6 +62,23 @@ struct OutputsPanelView: View {
                         .font(.caption)
 
                         HStack(spacing: 16) {
+                            Picker("Resolution", selection: Binding(
+                                get: { controller.renderResolutionPreset },
+                                set: { controller.setRenderResolutionPreset($0) }
+                            )) {
+                                ForEach(RenderResolutionPreset.allCases) { preset in
+                                    Text(preset.label).tag(preset)
+                                }
+                            }
+                            .frame(width: 240)
+
+                            Text("Active: \(controller.renderWidth)×\(controller.renderHeight)")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(palette.secondaryText)
+                        }
+                        .font(.caption)
+
+                        HStack(spacing: 16) {
                             Picker("Target FPS", selection: Binding(
                                 get: { controller.localVideo.fps },
                                 set: { controller.setTargetFPS($0) }
@@ -69,13 +93,33 @@ struct OutputsPanelView: View {
                                 get: { controller.localVideo.hudMode },
                                 set: { controller.setHUDMode($0) }
                             )) {
-                                Text("Auto (4s)").tag(HUDMode.auto)
+                                Text("Auto (\(Int(controller.hudDurationSec.rounded()))s)").tag(HUDMode.auto)
                                 Text("Always On").tag(HUDMode.always)
                                 Text("Off").tag(HUDMode.off)
                             }
                             .frame(width: 180)
                         }
                         .font(.caption)
+
+                        HStack(spacing: 16) {
+                            sliderRow(
+                                label: "HUD Auto-Hide",
+                                value: controller.hudDurationSec,
+                                range: 1.0...15.0,
+                                unit: "s",
+                                palette: palette
+                            ) { val in
+                                controller.setHUDDuration(val)
+                            }
+                            .disabled(controller.localVideo.hudMode != .auto)
+                            .opacity(controller.localVideo.hudMode == .auto ? 1.0 : 0.5)
+
+                            Toggle("HUD Scanlines", isOn: Binding(
+                                get: { controller.hudScanlinesEnabled },
+                                set: { controller.setHUDScanlinesEnabled($0) }
+                            ))
+                            .font(.caption)
+                        }
                     }
                     .padding(6)
                 }
@@ -86,13 +130,15 @@ struct OutputsPanelView: View {
                             label: "Preset Duration",
                             value: controller.playback.presetDurationSec,
                             range: 5...120,
-                            unit: "s"
+                            unit: "s",
+                            palette: palette
                         ) { val in
                             controller.updatePlayback { p in
                                 PlaybackState(
                                     isPaused: p.isPaused, isPresetLocked: p.isPresetLocked, isShuffled: p.isShuffled,
                                     presetDurationSec: val, softCutDurationSec: p.softCutDurationSec,
                                     beatSensitivity: p.beatSensitivity, hardCutEnabled: p.hardCutEnabled,
+                                    hardCutSensitivity: p.hardCutSensitivity, hardCutDurationSec: p.hardCutDurationSec,
                                     meshWidth: p.meshWidth, meshHeight: p.meshHeight
                                 )
                             }
@@ -102,13 +148,15 @@ struct OutputsPanelView: View {
                             label: "Soft Cut Duration",
                             value: controller.playback.softCutDurationSec,
                             range: 0.5...10,
-                            unit: "s"
+                            unit: "s",
+                            palette: palette
                         ) { val in
                             controller.updatePlayback { p in
                                 PlaybackState(
                                     isPaused: p.isPaused, isPresetLocked: p.isPresetLocked, isShuffled: p.isShuffled,
                                     presetDurationSec: p.presetDurationSec, softCutDurationSec: val,
                                     beatSensitivity: p.beatSensitivity, hardCutEnabled: p.hardCutEnabled,
+                                    hardCutSensitivity: p.hardCutSensitivity, hardCutDurationSec: p.hardCutDurationSec,
                                     meshWidth: p.meshWidth, meshHeight: p.meshHeight
                                 )
                             }
@@ -118,13 +166,15 @@ struct OutputsPanelView: View {
                             label: "Beat Sensitivity",
                             value: controller.playback.beatSensitivity,
                             range: 0.2...3.0,
-                            unit: "×"
+                            unit: "×",
+                            palette: palette
                         ) { val in
                             controller.updatePlayback { p in
                                 PlaybackState(
                                     isPaused: p.isPaused, isPresetLocked: p.isPresetLocked, isShuffled: p.isShuffled,
                                     presetDurationSec: p.presetDurationSec, softCutDurationSec: p.softCutDurationSec,
                                     beatSensitivity: val, hardCutEnabled: p.hardCutEnabled,
+                                    hardCutSensitivity: p.hardCutSensitivity, hardCutDurationSec: p.hardCutDurationSec,
                                     meshWidth: p.meshWidth, meshHeight: p.meshHeight
                                 )
                             }
@@ -139,6 +189,7 @@ struct OutputsPanelView: View {
                                             isPaused: p.isPaused, isPresetLocked: p.isPresetLocked, isShuffled: p.isShuffled,
                                             presetDurationSec: p.presetDurationSec, softCutDurationSec: p.softCutDurationSec,
                                             beatSensitivity: p.beatSensitivity, hardCutEnabled: val,
+                                            hardCutSensitivity: p.hardCutSensitivity, hardCutDurationSec: p.hardCutDurationSec,
                                             meshWidth: p.meshWidth, meshHeight: p.meshHeight
                                         )
                                     }
@@ -154,6 +205,7 @@ struct OutputsPanelView: View {
                                             isPaused: p.isPaused, isPresetLocked: p.isPresetLocked, isShuffled: p.isShuffled,
                                             presetDurationSec: p.presetDurationSec, softCutDurationSec: p.softCutDurationSec,
                                             beatSensitivity: p.beatSensitivity, hardCutEnabled: p.hardCutEnabled,
+                                            hardCutSensitivity: p.hardCutSensitivity, hardCutDurationSec: p.hardCutDurationSec,
                                             meshWidth: w, meshHeight: h
                                         )
                                     }
@@ -168,6 +220,46 @@ struct OutputsPanelView: View {
                             .frame(width: 170)
                         }
                         .font(.caption)
+
+                        sliderRow(
+                            label: "Hard Cut Sensitivity",
+                            value: controller.playback.hardCutSensitivity,
+                            range: 0.5...5.0,
+                            unit: "×",
+                            palette: palette
+                        ) { val in
+                            controller.updatePlayback { p in
+                                PlaybackState(
+                                    isPaused: p.isPaused, isPresetLocked: p.isPresetLocked, isShuffled: p.isShuffled,
+                                    presetDurationSec: p.presetDurationSec, softCutDurationSec: p.softCutDurationSec,
+                                    beatSensitivity: p.beatSensitivity, hardCutEnabled: p.hardCutEnabled,
+                                    hardCutSensitivity: val, hardCutDurationSec: p.hardCutDurationSec,
+                                    meshWidth: p.meshWidth, meshHeight: p.meshHeight
+                                )
+                            }
+                        }
+                        .disabled(!controller.playback.hardCutEnabled)
+                        .opacity(controller.playback.hardCutEnabled ? 1.0 : 0.5)
+
+                        sliderRow(
+                            label: "Hard Cut Min Delay",
+                            value: controller.playback.hardCutDurationSec,
+                            range: 5.0...120.0,
+                            unit: "s",
+                            palette: palette
+                        ) { val in
+                            controller.updatePlayback { p in
+                                PlaybackState(
+                                    isPaused: p.isPaused, isPresetLocked: p.isPresetLocked, isShuffled: p.isShuffled,
+                                    presetDurationSec: p.presetDurationSec, softCutDurationSec: p.softCutDurationSec,
+                                    beatSensitivity: p.beatSensitivity, hardCutEnabled: p.hardCutEnabled,
+                                    hardCutSensitivity: p.hardCutSensitivity, hardCutDurationSec: val,
+                                    meshWidth: p.meshWidth, meshHeight: p.meshHeight
+                                )
+                            }
+                        }
+                        .disabled(!controller.playback.hardCutEnabled)
+                        .opacity(controller.playback.hardCutEnabled ? 1.0 : 0.5)
                     }
                     .padding(6)
                 }
@@ -175,12 +267,14 @@ struct OutputsPanelView: View {
                 GroupBox("Keyboard Shortcuts (Visualizer Window)") {
                     Text("Space: Lock · ←/→: Prev/Next · R: Random · F: Borderless Fullscreen · H: Cycle HUD · L: Favorite · M: Mute · P: Pause · Esc: Exit Fullscreen")
                         .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(palette.secondaryText)
                         .padding(4)
                 }
             }
             .padding(14)
         }
+        .groupBoxStyle(AcidScopeGroupBoxStyle(palette: palette))
+        .tint(palette.accent)
     }
 
     private func sliderRow(
@@ -188,15 +282,18 @@ struct OutputsPanelView: View {
         value: Double,
         range: ClosedRange<Double>,
         unit: String,
+        palette: AcidScopePalette,
         onChange: @escaping (Double) -> Void
     ) -> some View {
         HStack {
             Text(label)
                 .font(.caption)
+                .foregroundStyle(palette.primaryText)
                 .frame(width: 120, alignment: .leading)
             Slider(value: Binding(get: { value }, set: onChange), in: range)
             Text(String(format: "%.1f%@", value, unit))
                 .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(palette.primaryText)
                 .frame(width: 56, alignment: .trailing)
         }
     }

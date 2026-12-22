@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 public enum AcidScopeClientError: Error, Equatable, Sendable {
     case unauthorized(APIErrorResponse?)
@@ -61,6 +64,8 @@ public struct AcidScopeAPIClient: Sendable {
         query: String? = nil,
         folder: String? = nil,
         favoritesOnly: Bool? = nil,
+        tag: String? = nil,
+        playlistId: String? = nil,
         limit: Int? = nil,
         offset: Int? = nil
     ) async throws -> PresetListResponse {
@@ -73,6 +78,12 @@ public struct AcidScopeAPIClient: Sendable {
         }
         if let favoritesOnly {
             items.append(URLQueryItem(name: "favoritesOnly", value: favoritesOnly ? "true" : "false"))
+        }
+        if let tag, !tag.isEmpty {
+            items.append(URLQueryItem(name: "tag", value: tag))
+        }
+        if let playlistId, !playlistId.isEmpty {
+            items.append(URLQueryItem(name: "playlistId", value: playlistId))
         }
         if let limit {
             items.append(URLQueryItem(name: "limit", value: String(limit)))
@@ -105,6 +116,32 @@ public struct AcidScopeAPIClient: Sendable {
 
     public func rescanPresets() async throws -> PresetRescanResponse {
         try await send(method: "POST", path: "/api/v1/presets/rescan")
+    }
+
+    // MARK: - Playlists & Tags
+
+    public func listPlaylists() async throws -> [PresetPlaylist] {
+        try await send(method: "GET", path: "/api/v1/playlists")
+    }
+
+    public func createPlaylist(_ request: PlaylistCreateRequest) async throws -> PresetPlaylist {
+        try await send(method: "POST", path: "/api/v1/playlists", body: request)
+    }
+
+    public func patchPlaylist(id: String, request: PlaylistPatchRequest) async throws -> PresetPlaylist {
+        try await send(method: "PATCH", path: "/api/v1/playlists/\(encodePathSegment(id))", body: request)
+    }
+
+    public func deletePlaylist(id: String) async throws {
+        try await sendNoContent(method: "DELETE", path: "/api/v1/playlists/\(encodePathSegment(id))")
+    }
+
+    public func setActivePlaylist(_ request: ActivePlaylistSelectRequest) async throws -> AppStateSnapshot {
+        try await send(method: "PUT", path: "/api/v1/playlists/active", body: request)
+    }
+
+    public func listTags() async throws -> [TagSummary] {
+        try await send(method: "GET", path: "/api/v1/tags")
     }
 
     // MARK: - Playback
@@ -163,6 +200,7 @@ public struct AcidScopeAPIClient: Sendable {
 
     // MARK: - WebSocket
 
+    #if canImport(Darwin)
     public func makeWebSocketTask() throws -> URLSessionWebSocketTask {
         guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
             throw AcidScopeClientError.invalidURL(baseURL.absoluteString)
@@ -179,11 +217,14 @@ public struct AcidScopeAPIClient: Sendable {
         }
         return session.webSocketTask(with: request)
     }
+    #endif
 
     // MARK: - Internals
 
+    private static let pathSegmentAllowedCharacters = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+
     private func encodePathSegment(_ segment: String) -> String {
-        segment.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? segment
+        segment.addingPercentEncoding(withAllowedCharacters: Self.pathSegmentAllowedCharacters) ?? segment
     }
 
     private func makeRequest(
@@ -196,8 +237,9 @@ public struct AcidScopeAPIClient: Sendable {
         guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
             throw AcidScopeClientError.invalidURL(baseURL.absoluteString)
         }
-        let prefix = components.path.hasSuffix("/") ? String(components.path.dropLast()) : components.path
-        components.path = prefix + path
+        let existingPath = components.percentEncodedPath
+        let prefix = existingPath.hasSuffix("/") ? String(existingPath.dropLast()) : existingPath
+        components.percentEncodedPath = prefix + path
         if !queryItems.isEmpty {
             components.queryItems = queryItems
         }

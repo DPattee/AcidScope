@@ -13,6 +13,7 @@ public final class RenderCoordinator: @unchecked Sendable {
         case resize(width: Int, height: Int)
         case setTargetFPS(Int)
         case setPaused(Bool)
+        case setIdle(Bool)
         case stop
     }
 
@@ -32,6 +33,10 @@ public final class RenderCoordinator: @unchecked Sendable {
     private let callbacksBox = Mutex<Callbacks>(Callbacks())
     private let lifecycleLock = Mutex<ThreadState>(ThreadState())
     private let sampleRateBox = Mutex<Double>(48_000.0)
+    private let wakeCondition = NSCondition()
+    private var displaySyncActive = false
+    private var hasPendingDisplayTick = false
+    private var hasPendingCommands = false
     private let initSemaphore = DispatchSemaphore(value: 0)
     private let exitSemaphore = DispatchSemaphore(value: 0)
     private let initErrorBox = Mutex<String?>(nil)
@@ -163,8 +168,33 @@ public final class RenderCoordinator: @unchecked Sendable {
         enqueue(.setPaused(paused))
     }
 
+    public func setIdle(_ idle: Bool) {
+        enqueue(.setIdle(idle))
+    }
+
+    public func setDisplaySyncActive(_ active: Bool) {
+        wakeCondition.lock()
+        displaySyncActive = active
+        if active {
+            hasPendingDisplayTick = true
+        }
+        wakeCondition.signal()
+        wakeCondition.unlock()
+    }
+
+    public func notifyDisplayVSync() {
+        wakeCondition.lock()
+        hasPendingDisplayTick = true
+        wakeCondition.signal()
+        wakeCondition.unlock()
+    }
+
     private func enqueue(_ command: Command) {
         commandQueue.withLock { $0.append(command) }
+        wakeCondition.lock()
+        hasPendingCommands = true
+        wakeCondition.signal()
+        wakeCondition.unlock()
     }
 
     private func applyPlayback(_ state: PlaybackState, to engine: ProjectMOffscreenEngine) {
@@ -173,6 +203,8 @@ public final class RenderCoordinator: @unchecked Sendable {
         engine.setSoftCutDuration(state.softCutDurationSec)
         engine.setBeatSensitivity(Float(state.beatSensitivity))
         engine.setHardCutEnabled(state.hardCutEnabled)
+        engine.setHardCutSensitivity(Float(state.hardCutSensitivity))
+        engine.setHardCutDuration(state.hardCutDurationSec)
         engine.setMeshSize(width: state.meshWidth, height: state.meshHeight)
     }
 
@@ -200,6 +232,8 @@ public final class RenderCoordinator: @unchecked Sendable {
 
         var targetFPS = initialFPS
         var isPaused = false
+        var isIdle = false
+        var emittedIdleMetrics = false
         var shouldStop = false
         var scratchPCM = [Float](repeating: 0, count: 2_048 * 2)
 
@@ -208,11 +242,14 @@ public final class RenderCoordinator: @unchecked Sendable {
         var droppedFrames = 0
         var gpuMsAccum: Double = 0
         var lastMetricsTime = DispatchTime.now().uptimeNanoseconds
+        var nextFrameDeadline = DispatchTime.now().uptimeNanoseconds
 
         while !shouldStop {
-            let frameStart = DispatchTime.now().uptimeNanoseconds
+            // Drain queued control commands and clear wake flag
+            wakeCondition.lock()
+            hasPendingCommands = false
+            wakeCondition.unlock()
 
-            // Drain queued control commands
             let commands = commandQueue.withLock { queue -> [Command] in
                 if queue.isEmpty { return [] }
                 let copy = queue
@@ -220,6 +257,8 @@ public final class RenderCoordinator: @unchecked Sendable {
                 return copy
             }
 
+            let wasInactive = isPaused || isIdle
+            var pendingResize: (width: Int, height: Int)?
             for cmd in commands {
                 switch cmd {
                 case .loadPreset(let path, let smooth):
@@ -228,19 +267,17 @@ public final class RenderCoordinator: @unchecked Sendable {
                     isPaused = playback.isPaused
                     applyPlayback(playback, to: engine)
                 case .resize(let w, let h):
-                    if w != engine.width || h != engine.height {
-                        do {
-                            try engine.resize(width: w, height: h)
-                            surfacePool.updateSurfaces(from: engine)
-                        } catch {
-                            callbacksBox.withLock { $0.onError }?("Resize failed: \(error)")
-                        }
-                    }
+                    pendingResize = (width: max(16, w), height: max(16, h))
                 case .setTargetFPS(let fps):
                     targetFPS = fps
                     engine.setFPS(fps)
                 case .setPaused(let paused):
                     isPaused = paused
+                case .setIdle(let idle):
+                    isIdle = idle
+                    if !idle {
+                        emittedIdleMetrics = false
+                    }
                 case .stop:
                     shouldStop = true
                 }
@@ -248,8 +285,41 @@ public final class RenderCoordinator: @unchecked Sendable {
 
             if shouldStop { break }
 
-            if isPaused {
-                Thread.sleep(forTimeInterval: 0.033)
+            if wasInactive && !(isPaused || isIdle) {
+                ringBuffer.requestReset()
+            }
+
+            if let targetSize = pendingResize,
+               (targetSize.width != engine.width || targetSize.height != engine.height) {
+                do {
+                    try engine.resize(width: targetSize.width, height: targetSize.height)
+                    try engine.render(intoSlot: 0)
+                    surfacePool.updateSurfaces(from: engine, initialPublishedSlot: 0)
+                } catch {
+                    callbacksBox.withLock { $0.onError }?("Resize failed: \(error)")
+                }
+            }
+
+            if isPaused || isIdle {
+                if isIdle && !emittedIdleMetrics {
+                    let idleMetrics = RenderMetrics(
+                        renderFps: 0,
+                        gpuFrameMs: 0,
+                        ndiReceiverCount: 0,
+                        droppedFrames: droppedFrames
+                    )
+                    callbacksBox.withLock { $0.onMetrics }?(idleMetrics)
+                    framesInWindow = 0
+                    gpuMsAccum = 0
+                    emittedIdleMetrics = true
+                }
+                wakeCondition.lock()
+                while !hasPendingCommands {
+                    wakeCondition.wait()
+                }
+                wakeCondition.unlock()
+                nextFrameDeadline = DispatchTime.now().uptimeNanoseconds
+                lastMetricsTime = nextFrameDeadline
                 continue
             }
 
@@ -267,9 +337,10 @@ public final class RenderCoordinator: @unchecked Sendable {
                     guard let base = buf.baseAddress else {
                         return AudioLevels(rmsL: 0, rmsR: 0, peakL: 0, peakR: 0, bass: 0, mid: 0, treble: 0, isSilent: true)
                     }
-                    return audioRouter.process(samples: base, frameCount: readFrames, sampleRate: sr)
+                    let computed = audioRouter.process(samples: base, frameCount: readFrames, sampleRate: sr)
+                    engine.addPCMStereo(base, frameCount: readFrames)
+                    return computed
                 }
-                engine.addPCMStereo(Array(scratchPCM.prefix(readFrames * 2)))
             } else {
                 levels = AudioLevels(rmsL: 0, rmsR: 0, peakL: 0, peakR: 0, bass: 0, mid: 0, treble: 0, isSilent: true)
             }
@@ -279,24 +350,32 @@ public final class RenderCoordinator: @unchecked Sendable {
                 callbacksBox.withLock { $0.onAudioLevels }?(levels)
             }
 
-            // Render directly into next triple-buffered IOSurface slot
-            let renderStart = DispatchTime.now().uptimeNanoseconds
-            do {
-                let slot = try engine.renderNextSlot()
-                surfacePool.publish(slot: slot)
-            } catch {
-                callbacksBox.withLock { $0.onError }?("Render failed: \(error)")
+            // Render directly into next free IOSurface slot not held by Metal GPU readers
+            if let writeSlot = surfacePool.claimWritableSlot(timeoutSeconds: 0.05) {
+                let renderStart = DispatchTime.now().uptimeNanoseconds
+                do {
+                    try engine.render(intoSlot: writeSlot)
+                    surfacePool.publish(slot: writeSlot)
+                    let renderEnd = DispatchTime.now().uptimeNanoseconds
+                    gpuMsAccum += Double(renderEnd &- renderStart) / 1_000_000.0
+                    framesInWindow += 1
+                } catch {
+                    surfacePool.abandonWriteSlot(writeSlot)
+                    callbacksBox.withLock { $0.onError }?("Render failed: \(error)")
+                }
+            } else {
+                droppedFrames += 1
             }
-            let renderEnd = DispatchTime.now().uptimeNanoseconds
-            gpuMsAccum += Double(renderEnd &- renderStart) / 1_000_000.0
-            framesInWindow += 1
 
             // Metrics callback at 1 Hz
-            if renderEnd &- lastMetricsTime >= 1_000_000_000 {
-                let elapsedSec = Double(renderEnd &- lastMetricsTime) / 1_000_000_000.0
+            let nowMetrics = DispatchTime.now().uptimeNanoseconds
+            if nowMetrics &- lastMetricsTime >= 1_000_000_000 {
+                let elapsedSec = Double(nowMetrics &- lastMetricsTime) / 1_000_000_000.0
                 let fps = Double(framesInWindow) / max(elapsedSec, 0.001)
                 let avgMs = gpuMsAccum / Double(max(framesInWindow, 1))
-                engine.setFPS(max(1, Int(fps.rounded())))
+                if framesInWindow > 0 {
+                    engine.setFPS(max(15, min(Int(fps.rounded()), targetFPS)))
+                }
                 let metrics = RenderMetrics(
                     renderFps: fps,
                     gpuFrameMs: avgMs,
@@ -306,19 +385,45 @@ public final class RenderCoordinator: @unchecked Sendable {
                 callbacksBox.withLock { $0.onMetrics }?(metrics)
                 framesInWindow = 0
                 gpuMsAccum = 0
-                lastMetricsTime = renderEnd
+                lastMetricsTime = nowMetrics
             }
 
-            // Frame pacing
+            // Frame pacing: couple to display VSync ticks when visualizer is visible,
+            // or drift-free deadline pacing otherwise.
             let frameBudgetNanos = UInt64(1_000_000_000 / max(1, targetFPS))
-            let elapsedNanos = DispatchTime.now().uptimeNanoseconds &- frameStart
-            if elapsedNanos < frameBudgetNanos {
-                let sleepSec = Double(frameBudgetNanos - elapsedNanos) / 1_000_000_000.0
-                if sleepSec > 0.0005 {
-                    Thread.sleep(forTimeInterval: sleepSec)
+            wakeCondition.lock()
+            if hasPendingCommands {
+                wakeCondition.unlock()
+                continue
+            }
+            if displaySyncActive {
+                let fallbackTimeout = max(Double(frameBudgetNanos) * 2.0 / 1_000_000_000.0, 0.045)
+                let deadline = Date(timeIntervalSinceNow: fallbackTimeout)
+                while !hasPendingDisplayTick && !hasPendingCommands && displaySyncActive {
+                    if Date() >= deadline {
+                        break
+                    }
+                    wakeCondition.wait(until: deadline)
                 }
-            } else if elapsedNanos > frameBudgetNanos * 2 {
-                droppedFrames += 1
+                hasPendingDisplayTick = false
+                nextFrameDeadline = DispatchTime.now().uptimeNanoseconds
+                wakeCondition.unlock()
+            } else {
+                nextFrameDeadline &+= frameBudgetNanos
+                let now = DispatchTime.now().uptimeNanoseconds
+                if now > nextFrameDeadline &+ frameBudgetNanos * 2 {
+                    droppedFrames += 1
+                    nextFrameDeadline = now
+                }
+                while !hasPendingCommands && !displaySyncActive {
+                    let current = DispatchTime.now().uptimeNanoseconds
+                    if current >= nextFrameDeadline {
+                        break
+                    }
+                    let remainingSec = Double(nextFrameDeadline - current) / 1_000_000_000.0
+                    wakeCondition.wait(until: Date(timeIntervalSinceNow: remainingSec))
+                }
+                wakeCondition.unlock()
             }
         }
     }

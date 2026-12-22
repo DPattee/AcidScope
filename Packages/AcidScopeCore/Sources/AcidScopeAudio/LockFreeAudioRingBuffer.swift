@@ -15,6 +15,7 @@ public final class LockFreeAudioRingBuffer: @unchecked Sendable {
     private let writeIndex = Atomic<UInt64>(0)
     private let readIndex = Atomic<UInt64>(0)
     private let droppedFrames = Atomic<UInt64>(0)
+    private let pendingReset = Atomic<Bool>(false)
 
     /// Creates a ring buffer with capacity rounded up to the next power of two (default: 16,384 stereo frames).
     public init(capacityFrames requested: Int = 16_384) {
@@ -50,6 +51,12 @@ public final class LockFreeAudioRingBuffer: @unchecked Sendable {
         let w = writeIndex.load(ordering: .acquiring)
         readIndex.store(w, ordering: .releasing)
         droppedFrames.store(0, ordering: .releasing)
+    }
+
+    /// Requests that the consumer thread discard all buffered unread frames on its next read.
+    /// Safe to call from any thread without violating single-consumer `readIndex` ownership.
+    public func requestReset() {
+        pendingReset.store(true, ordering: .releasing)
     }
 
     // MARK: - Producer API (Real-Time Safe, Lock-Free, Allocation-Free)
@@ -193,27 +200,91 @@ public final class LockFreeAudioRingBuffer: @unchecked Sendable {
                 }
             }
         } else {
-            // Non-interleaved (planar) buffers
-            let idxL = min(max(0, channelOffset), abl.count - 1)
-            let idxR = (idxL + 1 < abl.count) ? (idxL + 1) : idxL
-            guard let dataL = abl[idxL].mData, let dataR = abl[idxR].mData else { return 0 }
+            // Multiple AudioBuffers: supports both non-interleaved planar (1 ch/buffer)
+            // and multi-stream interleaved layouts (e.g. two 2-ch stereo buffers).
+            var totalChannels = 0
+            for b in 0..<abl.count {
+                totalChannels += Int(abl[b].mNumberChannels)
+            }
+            guard totalChannels > 0 else { return 0 }
+
+            let chL = min(max(0, channelOffset), totalChannels - 1)
+            let chR = (chL + 1 < totalChannels) ? (chL + 1) : chL
+
+            var bufIdxL = 0
+            var subL = 0
+            var strideL = 1
+            var bufIdxR = 0
+            var subR = 0
+            var strideR = 1
+            var foundL = false
+            var foundR = false
+            var running = 0
+            for b in 0..<abl.count {
+                let chCount = Int(abl[b].mNumberChannels)
+                guard chCount > 0 else { continue }
+                if !foundL && chL < running + chCount {
+                    bufIdxL = b
+                    subL = chL - running
+                    strideL = chCount
+                    foundL = true
+                }
+                if !foundR && chR < running + chCount {
+                    bufIdxR = b
+                    subR = chR - running
+                    strideR = chCount
+                    foundR = true
+                }
+                if foundL && foundR { break }
+                running += chCount
+            }
+            guard foundL, foundR,
+                  let dataL = abl[bufIdxL].mData,
+                  let dataR = abl[bufIdxR].mData else { return 0 }
             let ptrL = dataL.assumingMemoryBound(to: Float.self)
             let ptrR = dataR.assumingMemoryBound(to: Float.self)
-            let maxL = Int(abl[idxL].mDataByteSize) / MemoryLayout<Float>.size
-            let maxR = Int(abl[idxR].mDataByteSize) / MemoryLayout<Float>.size
+            let maxL = Int(abl[bufIdxL].mDataByteSize) / (MemoryLayout<Float>.size * strideL)
+            let maxR = Int(abl[bufIdxR].mDataByteSize) / (MemoryLayout<Float>.size * strideR)
             let frames = min(frameCount, min(maxL, maxR))
             guard frames > 0 else { return 0 }
 
-            for i in 0..<frames {
-                let al = abs(ptrL[i])
-                let ar = abs(ptrR[i])
-                if al > maxAbs { maxAbs = al }
-                if ar > maxAbs { maxAbs = ar }
-            }
-            if idxL == idxR {
-                writeMono(ptrL, frameCount: frames)
+            if strideL == 1 && strideR == 1 {
+                for i in 0..<frames {
+                    let al = abs(ptrL[i])
+                    let ar = abs(ptrR[i])
+                    if al > maxAbs { maxAbs = al }
+                    if ar > maxAbs { maxAbs = ar }
+                }
+                if chL == chR {
+                    writeMono(ptrL, frameCount: frames)
+                } else {
+                    writePlanarStereo(left: ptrL, right: ptrR, frameCount: frames)
+                }
             } else {
-                writePlanarStereo(left: ptrL, right: ptrR, frameCount: frames)
+                guard let base = storage.baseAddress else { return 0 }
+                let w = writeIndex.load(ordering: .relaxed)
+                let r = readIndex.load(ordering: .acquiring)
+                let used = w &- r
+                let free = UInt64(capacityFrames) &- min(used, UInt64(capacityFrames))
+                let toWrite = min(UInt64(frames), free)
+                if toWrite < UInt64(frames) {
+                    droppedFrames.wrappingAdd(UInt64(frames) &- toWrite, ordering: .relaxed)
+                }
+                let count = Int(toWrite)
+                for i in 0..<count {
+                    let l = ptrL[i * strideL + subL]
+                    let right = ptrR[i * strideR + subR]
+                    let al = abs(l)
+                    let ar = abs(right)
+                    if al > maxAbs { maxAbs = al }
+                    if ar > maxAbs { maxAbs = ar }
+                    let slot = Int((w &+ UInt64(i)) & mask)
+                    base[slot * 2] = l
+                    base[slot * 2 + 1] = right
+                }
+                if toWrite > 0 {
+                    writeIndex.store(w &+ toWrite, ordering: .releasing)
+                }
             }
         }
 
@@ -230,6 +301,12 @@ public final class LockFreeAudioRingBuffer: @unchecked Sendable {
         maxFrames: Int,
         maxLatencyFrames: Int = 4_096
     ) -> Int {
+        if pendingReset.exchange(false, ordering: .acquiring) {
+            let wNow = writeIndex.load(ordering: .acquiring)
+            readIndex.store(wNow, ordering: .releasing)
+            droppedFrames.store(0, ordering: .releasing)
+            return 0
+        }
         guard maxFrames > 0, let base = storage.baseAddress else { return 0 }
         let w = writeIndex.load(ordering: .acquiring)
         var r = readIndex.load(ordering: .relaxed)
