@@ -6,6 +6,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 import Observation
+import OSLog
 
 public enum UIThemeMode: String, CaseIterable, Identifiable, Sendable {
     case jazz
@@ -113,6 +114,7 @@ public final class AcidScopeAppController {
     private var isRestoringSettings = false
     private var savedAudioSource: (type: AudioSourceType, identifier: String?, displayName: String?, channelOffset: Int)?
 
+    nonisolated private static let logger = Logger(subsystem: "com.acidscope.mac", category: "controller")
     private static let themeModeDefaultsKey = "AcidScope.uiThemeMode"
     private static let appearanceModeDefaultsKey = "AcidScope.uiAppearanceMode"
     private static let appSettingsDefaultsKey = "AcidScope.appSettings.v1"
@@ -959,6 +961,7 @@ public final class AcidScopeAppController {
         }
 
         renderCoordinator?.onPresetSwitchFailed = { [weak self] filename, message in
+            Self.logger.error("Preset switch failed for '\(filename, privacy: .public)': \(message, privacy: .public)")
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.presetManager.quarantine(pathOrId: filename, reason: message)

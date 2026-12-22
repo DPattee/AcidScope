@@ -124,11 +124,19 @@ struct PresetBrowserView: View {
                                     .background(palette.danger.opacity(0.22))
                                     .foregroundStyle(palette.danger)
                                     .clipShape(RoundedRectangle(cornerRadius: 3))
+                                    .help(preset.quarantineReason ?? "Preset failed to load or compile")
                             }
                         }
                         Text("\(preset.author ?? "Unknown") · \(preset.folder)")
                             .font(.caption2)
                             .foregroundStyle(palette.secondaryText)
+                        if preset.isQuarantined, let reason = preset.quarantineReason, !reason.isEmpty {
+                            Text(reason)
+                                .font(.caption2)
+                                .foregroundStyle(palette.danger)
+                                .lineLimit(1)
+                                .help(reason)
+                        }
                     }
 
                     Spacer()

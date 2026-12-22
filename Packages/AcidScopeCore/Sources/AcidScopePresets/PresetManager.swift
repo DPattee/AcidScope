@@ -1,11 +1,13 @@
 import AcidScopeProtocol
 import CryptoKit
 import Foundation
+import OSLog
 import Synchronization
 
 /// Manages recursive `.milk` preset indexing, stable SHA-256 IDs, favorites, quarantine,
 /// shuffle/history navigation, persistence, and live `FSEvents` folder watching.
 public final class PresetManager: @unchecked Sendable {
+    private static let logger = Logger(subsystem: "com.acidscope.mac", category: "presets")
     private struct Entry {
         var info: PresetInfo
         var fileURL: URL
@@ -462,7 +464,11 @@ public final class PresetManager: @unchecked Sendable {
             state.entries[idx].info = updated
             return (updated, state.store)
         }
-        guard let result else { return nil }
+        guard let result else {
+            Self.logger.warning("Could not resolve preset to quarantine for '\(pathOrId, privacy: .public)': \(reason, privacy: .public)")
+            return nil
+        }
+        Self.logger.error("Quarantined preset '\(result.0.fileName, privacy: .public)' (\(result.0.title, privacy: .public)): \(reason, privacy: .public)")
         PresetStore.save(result.1, to: storeURL)
         return result.0
     }
