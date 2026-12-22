@@ -197,6 +197,8 @@ AcidScope/
 │   ├── build-projectm.sh                 # Builds libprojectM v4 -> ThirdParty/projectM/libprojectM.xcframework
 │   ├── stage-ndi-sdk.sh                  # Locates NDI SDK headers & libndi.dylib, fixes rpath & codesign
 │   ├── generate-project.sh               # Runs xcodegen + verifies SwiftPM resolution
+│   ├── build-version.sh                  # Zero-state UTC build number (YYYYMMDD.<secs>) & short git SHA
+│   ├── stamp-build-version.sh            # Stamps CFBundleVersion & GitCommitSHA into built Info.plist
 │   ├── package-dmg.sh                    # Developer ID signing, notarization, DMG + CLI tarball creation
 │   └── release-homebrew.sh               # Updates Cask & Formula versions/SHA-256 and runs brew audit/style
 ├── .github/workflows/
@@ -608,6 +610,27 @@ AcidScope supports native distribution on macOS (Homebrew Cask), macOS/Linux (Ho
    - `.github/workflows/release-cli.yml` builds, tests, and publishes macOS, Linux (`x86_64`/`arm64`), and Windows (`x86_64`) CLI archives on release tags.
    - `Scripts/package-dmg.sh` produces the notarized DMG (containing `AcidScope.app` with bundled `Contents/MacOS/acidscope` + `Contents/Resources/Completions/`) and the macOS standalone `acidscope-cli-<version>-macos.tar.gz` archive.
    - `Scripts/release-homebrew.sh` updates version strings and SHA-256 checksums in `Packaging/Homebrew/Casks/acidscope.rb` and `Packaging/Homebrew/Formula/acidscope-cli.rb`, runs `brew style` / `brew audit`, and optionally pushes or opens a PR against `homebrew-acidscope`.
+
+### 6.4 Versioning & Build Numbering
+
+AcidScope separates user-facing release versions from monotonic build numbers and source commit traceability across all Apple targets (`AcidScopeMac`, `AcidScopeMacWidget`, `AcidScopeiOS`):
+
+- **Marketing Version (`CFBundleShortVersionString`):** Declared centrally via `MARKETING_VERSION` in `project.yml` and referenced as `$(MARKETING_VERSION)` in every target's `Info.plist`. Bumped only on intentional releases using 1–3 dot-separated non-negative integers compatible with Sparkle 2 and App Store Connect.
+- **Build Number (`CFBundleVersion`):** Uses the zero-state UTC date + seconds-since-midnight format **`YYYYMMDD.<seconds-since-midnight-UTC>`** (e.g., `20261222.1174`, range `YYYYMMDD.0`–`YYYYMMDD.86399`), computed by `Scripts/build-version.sh` in a single atomic `date -u` call with base-10 arithmetic (`10#`).
+  - Strictly monotonic across multiple builds per day (1-second resolution).
+  - No leading zeros in either component (avoids App Store Connect normalization/rejection of values like `0905`).
+  - At most 14 characters (comfortably within Apple's 18-character and 32-bit integer limits).
+  - Zero external state—works identically on developer machines and CI without persistent counters or tags—and is compatible with Sparkle 2, TestFlight, and the Mac App Store.
+- **Git Traceability (`GitCommitSHA`):** Stamped separately into a custom `GitCommitSHA` key in the built `Info.plist` (`<short-sha>`, or `<short-sha>-dirty` when tracked files have uncommitted changes, via `Scripts/build-version.sh --git-sha`) so `CFBundleVersion` remains strictly numeric. Displayed in the **About AcidScope** panel (`Apps/AcidScopeMac/AcidScopeMacApp.swift`) alongside the marketing version and build number (e.g., `Version 1.0 (20261222.1174 • 91e7996)`).
+- **Synchronization & Clean Working Tree:**
+  - Committed `Apps/*/Resources/Info.plist` files retain `$(MARKETING_VERSION)` and `$(CURRENT_PROJECT_VERSION)` (`1`); only built bundle plists under `${TARGET_BUILD_DIR}` are stamped before `CodeSign`.
+  - Scheme `preActions` (`Prepare Build Version`) run `Scripts/stamp-build-version.sh --prepare "${OBJROOT}/acidscope-build-version.txt"` once per build, and `postActions` (`Cleanup Build Version`) delete the stamp file afterward.
+  - All three targets run `Stamp Build Version` (`basedOnDependencyAnalysis: false`) in `postBuildScripts`, ensuring `AcidScopeMac.app` and the embedded `AcidScopeMacWidget.appex` always share the exact same `CFBundleVersion` and pass `codesign --verify --deep --strict`.
+- **Override Precedence (`Scripts/stamp-build-version.sh`):**
+  1. `ACIDSCOPE_BUILD_VERSION` environment variable (if non-empty).
+  2. Explicit `xcodebuild CURRENT_PROJECT_VERSION=<value>` override (when non-empty and `!= "1"`).
+  3. Shared scheme stamp file `${OBJROOT}/acidscope-build-version.txt` (if present and non-empty).
+  4. Fallback for direct `-target` builds without scheme pre-actions: adopt today's UTC-dated `CFBundleVersion` from the embedded `AcidScopeMacWidget.appex` if already stamped, otherwise generate a fresh `YYYYMMDD.<secs>` value.
 
 ---
 

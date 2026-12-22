@@ -11,6 +11,8 @@ settings:
   base:
     SWIFT_VERSION: "6.0"
     ENABLE_USER_SCRIPT_SANDBOXING: NO
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
 
 packages:
   AcidScopeProtocol:
@@ -34,6 +36,8 @@ targets:
     info:
       path: Apps/AcidScopeMac/Resources/Info.plist
       properties:
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSAudioCaptureUsageDescription: "AcidScope captures macOS system and per-application audio to drive real-time MilkDrop audio visualizations."
         NSMicrophoneUsageDescription: "AcidScope captures audio from microphones and audio input interfaces to drive real-time MilkDrop audio visualizations."
         NSLocalNetworkUsageDescription: "AcidScope uses the local network for NDI audio/video discovery and streaming and for LAN remote control API discovery."
@@ -88,6 +92,10 @@ targets:
             echo "warning: ThirdParty/NDI/libndi.dylib not found; run Scripts/stage-ndi-sdk.sh"
           fi
         basedOnDependencyAnalysis: false
+      - name: Stamp Build Version
+        script: |
+          "${SRCROOT}/Scripts/stamp-build-version.sh"
+        basedOnDependencyAnalysis: false
 
   AcidScopeMacWidget:
     type: app-extension
@@ -100,6 +108,9 @@ targets:
           - Resources/AcidScopeMacWidget.entitlements
     info:
       path: Apps/AcidScopeMacWidget/Resources/Info.plist
+      properties:
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
     entitlements:
       path: Apps/AcidScopeMacWidget/Resources/AcidScopeMacWidget.entitlements
       properties:
@@ -115,6 +126,11 @@ targets:
     dependencies:
       - package: AcidScopeProtocol
         product: AcidScopeProtocol
+    postBuildScripts:
+      - name: Stamp Build Version
+        script: |
+          "${SRCROOT}/Scripts/stamp-build-version.sh"
+        basedOnDependencyAnalysis: false
 
   AcidScopeiOS:
     type: application
@@ -126,6 +142,9 @@ targets:
           - Resources/Info.plist
     info:
       path: Apps/AcidScopeiOS/Resources/Info.plist
+      properties:
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.acidscope.ios
@@ -135,17 +154,52 @@ targets:
     dependencies:
       - package: AcidScopeProtocol
         product: AcidScopeProtocol
+    postBuildScripts:
+      - name: Stamp Build Version
+        script: |
+          "${SRCROOT}/Scripts/stamp-build-version.sh"
+        basedOnDependencyAnalysis: false
 
 schemes:
   AcidScopeMac:
     build:
+      preActions:
+        - name: Prepare Build Version
+          script: |
+            "${SRCROOT}/Scripts/stamp-build-version.sh" --prepare "${OBJROOT}/acidscope-build-version.txt"
+          settingsTarget: AcidScopeMac
+      postActions:
+        - name: Cleanup Build Version
+          script: |
+            rm -f "${OBJROOT}/acidscope-build-version.txt"
+          settingsTarget: AcidScopeMac
       targets:
         AcidScopeMac: all
   AcidScopeMacWidget:
     build:
+      preActions:
+        - name: Prepare Build Version
+          script: |
+            "${SRCROOT}/Scripts/stamp-build-version.sh" --prepare "${OBJROOT}/acidscope-build-version.txt"
+          settingsTarget: AcidScopeMacWidget
+      postActions:
+        - name: Cleanup Build Version
+          script: |
+            rm -f "${OBJROOT}/acidscope-build-version.txt"
+          settingsTarget: AcidScopeMacWidget
       targets:
         AcidScopeMacWidget: all
   AcidScopeiOS:
     build:
+      preActions:
+        - name: Prepare Build Version
+          script: |
+            "${SRCROOT}/Scripts/stamp-build-version.sh" --prepare "${OBJROOT}/acidscope-build-version.txt"
+          settingsTarget: AcidScopeiOS
+      postActions:
+        - name: Cleanup Build Version
+          script: |
+            rm -f "${OBJROOT}/acidscope-build-version.txt"
+          settingsTarget: AcidScopeiOS
       targets:
         AcidScopeiOS: all

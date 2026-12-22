@@ -42,6 +42,22 @@ struct AcidScopeMacApp: App {
             ControlWindowView(controller: appDelegate.controller)
         }
         .defaultSize(width: 900, height: 620)
+        .commands {
+            CommandGroup(replacing: .appInfo) {
+                Button("About AcidScope") {
+                    let info = Bundle.main.infoDictionary
+                    let build = info?["CFBundleVersion"] as? String ?? "0"
+                    let sha = info?["GitCommitSHA"] as? String
+                    let versionDetail: String
+                    if let sha, !sha.isEmpty, sha != "unknown" {
+                        versionDetail = "\(build) • \(sha)"
+                    } else {
+                        versionDetail = build
+                    }
+                    NSApplication.shared.orderFrontStandardAboutPanel(options: [.version: versionDetail])
+                }
+            }
+        }
 
         MenuBarExtra("AcidScope", systemImage: appDelegate.controller.isVisualizerOpen ? "waveform.circle.fill" : "waveform") {
             Text(appDelegate.controller.currentPreset?.title ?? "No Preset")
