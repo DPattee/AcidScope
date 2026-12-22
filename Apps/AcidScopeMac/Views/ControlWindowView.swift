@@ -14,6 +14,8 @@ struct ControlWindowView: View {
         case presets = "Presets"
         case audio = "Inputs"
         case outputs = "Outputs"
+        case network = "Network"
+        case settings = "Settings"
 
         var id: String { rawValue }
         var icon: String {
@@ -21,6 +23,8 @@ struct ControlWindowView: View {
             case .presets: return "sparkles"
             case .audio: return "waveform"
             case .outputs: return "display"
+            case .network: return "network"
+            case .settings: return "gearshape"
             }
         }
     }
@@ -184,8 +188,6 @@ struct ControlWindowView: View {
                     }
 
                     Spacer()
-
-                    themeSelectorBox(palette: palette)
                 }
                 .padding(10)
                 .frame(width: 168)
@@ -206,6 +208,10 @@ struct ControlWindowView: View {
                             selectedOutputTab: $selectedOutputTab,
                             isEngineTuningExpanded: $isEngineTuningExpanded
                         )
+                    case .network:
+                        NetworkPanelView(controller: controller)
+                    case .settings:
+                        SettingsPanelView(controller: controller)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -216,92 +222,6 @@ struct ControlWindowView: View {
         .tint(palette.accent)
         .preferredColorScheme(controller.appearanceMode.preferredColorScheme)
         .frame(minWidth: 880, minHeight: 540)
-    }
-
-    private func themeSelectorBox(palette: AcidScopePalette) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 6) {
-                Text("COLOR SCHEME")
-                    .font(.system(size: 9, weight: .bold, design: .monospaced))
-                    .foregroundStyle(palette.secondaryText)
-                Spacer(minLength: 0)
-                HStack(spacing: 3) {
-                    ForEach(Array(palette.swatchColors.enumerated()), id: \.offset) { _, color in
-                        Circle()
-                            .fill(color)
-                            .frame(width: 7, height: 7)
-                            .overlay(
-                                Circle()
-                                    .stroke(palette.primaryText.opacity(0.22), lineWidth: 0.5)
-                            )
-                    }
-                }
-            }
-
-            Menu {
-                ForEach(UIThemeMode.allCases) { mode in
-                    Button {
-                        controller.themeMode = mode
-                    } label: {
-                        HStack {
-                            Text(mode.label)
-                            if controller.themeMode == mode {
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-                }
-            } label: {
-                HStack(spacing: 6) {
-                    Text(controller.themeMode.shortLabel)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(palette.primaryText)
-                        .lineLimit(1)
-                    Spacer(minLength: 0)
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(palette.secondaryText)
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(palette.controlFill)
-                .clipShape(RoundedRectangle(cornerRadius: 5))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 5)
-                        .stroke(palette.bezel, lineWidth: 1)
-                )
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .accessibilityLabel("Color Scheme")
-
-            Picker("Appearance", selection: $controller.appearanceMode) {
-                ForEach(UIAppearanceMode.allCases) { mode in
-                    Image(systemName: appearanceIcon(for: mode))
-                        .accessibilityLabel(mode.label)
-                        .help("\(mode.label) Mode")
-                        .tag(mode)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .controlSize(.small)
-        }
-        .padding(8)
-        .background(palette.cardSurface.opacity(palette.usesNativeChrome ? 0.65 : 1.0))
-        .clipShape(RoundedRectangle(cornerRadius: 7))
-        .overlay(
-            RoundedRectangle(cornerRadius: 7)
-                .stroke(palette.bezel, lineWidth: 1)
-        )
-    }
-
-    private func appearanceIcon(for mode: UIAppearanceMode) -> String {
-        switch mode {
-        case .dark: return "moon.fill"
-        case .light: return "sun.max.fill"
-        case .system: return "circle.lefthalf.filled"
-        }
     }
 
     private var subtitleText: String {
