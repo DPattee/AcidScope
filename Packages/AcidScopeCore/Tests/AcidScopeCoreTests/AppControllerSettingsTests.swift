@@ -315,4 +315,80 @@ struct AppControllerSettingsTests {
         #expect(controller.playlists.isEmpty)
         #expect(controller.activePlaylistId == nil)
     }
+
+    @Test func shouldUseDisplaySyncDisengagesWhenNDIFPSExceedsLocalFPS() {
+        let suiteName = "com.acidscope.tests.displaysync.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            Issue.record("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let controller = AcidScopeAppController(userDefaults: defaults)
+        defer { controller.shutdown() }
+
+        #expect(controller.shouldUseDisplaySync == false)
+        controller.setVisualizerVisible(true)
+        controller.setTargetFPS(30)
+        #expect(controller.shouldUseDisplaySync == true)
+
+        // Enabling NDI at 60 fps while local display runs at 30 fps must disengage display sync
+        controller.updateNDIVideo { current in
+            NDIVideoState(
+                enabled: true,
+                streamName: current.streamName,
+                groups: current.groups,
+                width: 1280,
+                height: 720,
+                fps: 60.0,
+                pixelFormat: current.pixelFormat,
+                includeAudio: current.includeAudio,
+                hudBurnIn: current.hudBurnIn,
+                pauseWhenNoReceivers: false,
+                receiverCount: 0
+            )
+        }
+        #expect(controller.shouldUseDisplaySync == false)
+
+        // Raising local FPS to match NDI re-enables display sync
+        controller.setTargetFPS(60)
+        #expect(controller.shouldUseDisplaySync == true)
+
+        // Dropping local FPS back to 30 and disabling NDI keeps display sync enabled
+        controller.setTargetFPS(30)
+        #expect(controller.shouldUseDisplaySync == false)
+        controller.setNDIVideoEnabled(false)
+        #expect(controller.shouldUseDisplaySync == true)
+    }
+
+    @Test func ndiMatchCanvasResolutionPersistsAndSyncs() {
+        let suiteName = "com.acidscope.tests.matchcanvas.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            Issue.record("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let controller1 = AcidScopeAppController(userDefaults: defaults)
+        defer { controller1.shutdown() }
+
+        #expect(controller1.ndiMatchCanvasResolution == false)
+        controller1.setNDIMatchCanvasResolution(true)
+        #expect(controller1.ndiMatchCanvasResolution == true)
+        #expect(controller1.ndiVideo.width == (controller1.renderWidth & ~1))
+        #expect(controller1.ndiVideo.height == (controller1.renderHeight & ~1))
+
+        controller1.setRenderResolutionPreset(.qhd1440)
+        #expect(controller1.ndiVideo.width == 2560)
+        #expect(controller1.ndiVideo.height == 1440)
+
+        let controller2 = AcidScopeAppController(userDefaults: defaults)
+        defer { controller2.shutdown() }
+        #expect(controller2.ndiMatchCanvasResolution == true)
+        #expect(controller2.ndiVideo.width == 2560)
+        #expect(controller2.ndiVideo.height == 1440)
+
+        controller2.setNDIMatchCanvasResolution(false)
+        #expect(controller2.ndiMatchCanvasResolution == false)
+    }
 }

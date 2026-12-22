@@ -175,7 +175,15 @@ public final class AcidScopeAppController {
     private let userDefaults: UserDefaults
     private var isRestoringSettings = false
     private var savedAudioSource: (type: AudioSourceType, identifier: String?, displayName: String?, channelOffset: Int)?
+    private enum NDIActivityMode: Equatable {
+        case none
+        case standby
+        case streaming
+    }
+
     private var ndiActivityToken: NSObjectProtocol?
+    private var ndiActivityMode: NDIActivityMode = .none
+    private var visualizerDisplaySyncRequested = false
 
     nonisolated private static let logger = Logger(subsystem: "com.acidscope.mac", category: "controller")
     private static let themeModeDefaultsKey = "AcidScope.uiThemeMode"
@@ -242,6 +250,9 @@ public final class AcidScopeAppController {
     public private(set) var isControlPreviewVisible: Bool = false
     public private(set) var isVisualizerVisible: Bool = false
     public var isRenderIdle: Bool { !isControlPreviewVisible && !isVisualizerVisible && !isNDIStreamingActive }
+    public var shouldUseDisplaySync: Bool {
+        isVisualizerVisible && !(ndiVideo.enabled && ndiVideo.fps > Double(localVideo.fps))
+    }
     public var hudVisible: Bool = false
     public var hudDurationSec: Double = 4.0
     public var hudScanlinesEnabled: Bool = true
@@ -922,7 +933,8 @@ public final class AcidScopeAppController {
             onApplyVisualizerMode?(localVideo.mode, localVideo.displayId)
         } else {
             isVisualizerVisible = false
-            renderCoordinator?.setDisplaySyncActive(false)
+            visualizerDisplaySyncRequested = false
+            updateDisplaySyncState()
             renderCoordinator?.setTargetFPS(effectiveTargetFPS())
             applyResolvedRenderSize(immediate: true)
             updateRenderIdleState()
@@ -940,6 +952,7 @@ public final class AcidScopeAppController {
     public func setVisualizerVisible(_ visible: Bool) {
         guard isVisualizerVisible != visible else { return }
         isVisualizerVisible = visible
+        updateDisplaySyncState()
         updateRenderIdleState()
     }
 
@@ -988,6 +1001,7 @@ public final class AcidScopeAppController {
         applyNDIVideoConfiguration()
         applyResolvedRenderSize(immediate: true)
         renderCoordinator?.setTargetFPS(effectiveTargetFPS())
+        updateDisplaySyncState()
         updateRenderIdleState()
         updateNDIActivityAssertion()
         syncNDIHUDBurnIn()
@@ -1068,16 +1082,38 @@ public final class AcidScopeAppController {
         return Double(localVideo.fps)
     }
 
+    private func updateDisplaySyncState() {
+        renderCoordinator?.setDisplaySyncActive(visualizerDisplaySyncRequested && shouldUseDisplaySync)
+    }
+
     private func updateNDIActivityAssertion() {
-        if ndiVideo.enabled {
-            if ndiActivityToken == nil {
-                ndiActivityToken = ProcessInfo.processInfo.beginActivity(
-                    options: [.userInitiated, .latencyCritical],
-                    reason: "AcidScope NDI streaming"
-                )
-            }
+        let desiredMode: NDIActivityMode
+        if isNDIStreamingActive {
+            desiredMode = .streaming
+        } else if ndiVideo.enabled {
+            desiredMode = .standby
         } else {
-            releaseNDIActivityAssertion()
+            desiredMode = .none
+        }
+
+        guard desiredMode != ndiActivityMode else { return }
+        releaseNDIActivityAssertion()
+
+        switch desiredMode {
+        case .none:
+            break
+        case .standby:
+            ndiActivityToken = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiatedAllowingIdleSystemSleep],
+                reason: "AcidScope NDI standby receiver polling"
+            )
+            ndiActivityMode = .standby
+        case .streaming:
+            ndiActivityToken = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiated, .latencyCritical],
+                reason: "AcidScope active NDI video streaming"
+            )
+            ndiActivityMode = .streaming
         }
     }
 
@@ -1086,6 +1122,7 @@ public final class AcidScopeAppController {
             ProcessInfo.processInfo.endActivity(token)
             ndiActivityToken = nil
         }
+        ndiActivityMode = .none
     }
 
     private func syncNDIHUDBurnIn() {
@@ -1160,7 +1197,8 @@ public final class AcidScopeAppController {
     }
 
     public func setVisualizerDisplaySyncActive(_ active: Bool) {
-        renderCoordinator?.setDisplaySyncActive(active)
+        visualizerDisplaySyncRequested = active
+        updateDisplaySyncState()
     }
 
     public func notifyVisualizerDidPresentFrame() {
@@ -1266,6 +1304,7 @@ public final class AcidScopeAppController {
             fps: fps
         )
         persistAppSettings()
+        updateDisplaySyncState()
         renderCoordinator?.setTargetFPS(effectiveTargetFPS())
     }
 

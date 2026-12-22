@@ -78,22 +78,41 @@ struct AcidScopeMacApp: App {
             }
         }
 
-        MenuBarExtra(
-            "AcidScope",
-            systemImage: menuBarSystemImage
-        ) {
+        MenuBarExtra {
             MenuBarMenuView(controller: appDelegate.controller)
+        } label: {
+            MenuBarStatusLabel(controller: appDelegate.controller)
         }
     }
+}
 
-    private var menuBarSystemImage: String {
-        if appDelegate.controller.ndiVideo.enabled {
+@MainActor
+private struct MenuBarStatusLabel: View {
+    @Bindable var controller: AcidScopeAppController
+
+    private var iconName: String {
+        if controller.isNDIStreamingActive {
             return "dot.radiowaves.left.and.right"
         }
-        if appDelegate.controller.isVisualizerOpen {
+        if controller.ndiVideo.enabled {
+            return "dot.radiowaves.right"
+        }
+        if controller.isVisualizerOpen {
             return "waveform.circle.fill"
         }
         return "waveform"
+    }
+
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: iconName)
+            if controller.ndiVideo.enabled && controller.ndiVideo.receiverCount > 0 {
+                Text("\(controller.ndiVideo.receiverCount)")
+                    .font(.caption2.weight(.semibold))
+                    .monospacedDigit()
+            }
+        }
+        .accessibilityLabel("AcidScope")
     }
 }
 
