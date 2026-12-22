@@ -21,7 +21,7 @@ public enum AspectScalingMode: String, Codable, CaseIterable, Identifiable, Send
 }
 
 /// Zero-copy Metal renderer displaying `IOSurfacePool`'s latest `MTLTexture` inside any `MTKView`.
-/// Performs vertical Y-flip (OpenGL bottom-left -> Metal top-left) and aspect scaling in a single pass.
+/// Maps OpenGL bottom-left `IOSurface` rows into Metal screen coordinates with aspect scaling in a single pass.
 public final class MetalDisplayRenderer: NSObject, MTKViewDelegate, @unchecked Sendable {
     private struct Uniforms {
         var scale: SIMD2<Float>
@@ -59,8 +59,12 @@ public final class MetalDisplayRenderer: NSObject, MTKViewDelegate, @unchecked S
         // Fullscreen triangle covering NDC [-1, 1]
         float2 pos = float2((vid == 1) ? 3.0 : -1.0,
                             (vid == 2) ? 3.0 : -1.0);
+        // OpenGL FBOs store row 0 at visual bottom and row H-1 at visual top.
+        // Metal NDC is Y-up (pos.y = +1 at screen top) while Metal texture V is
+        // top-down (uv.y = 0 at row 0, uv.y = 1 at row H-1), so (pos.y + 1.0) * 0.5
+        // places OpenGL top (row H-1) at screen top and matches MetalUYVYConverter (NDI).
         float2 uv = float2((pos.x + 1.0) * 0.5,
-                           1.0 - (pos.y + 1.0) * 0.5); // Y-flip from GL bottom-left
+                           (pos.y + 1.0) * 0.5);
         VertexOut out;
         out.position = float4(pos * u.scale, 0.0, 1.0);
         out.uv = uv;
@@ -152,24 +156,14 @@ public final class MetalDisplayRenderer: NSObject, MTKViewDelegate, @unchecked S
         }
 
         lease = surfacePool.acquireLatestTexture()
-        if let pipelineState,
-           let samplerState,
-           let activeLease = lease {
-            let drawableSize = view.drawableSize
-            let scale = Self.aspectScale(
-                sourceWidth: Double(activeLease.width),
-                sourceHeight: Double(activeLease.height),
-                targetWidth: Double(max(drawableSize.width, 1)),
-                targetHeight: Double(max(drawableSize.height, 1)),
-                mode: scalingMode
+        if let activeLease = lease {
+            encode(
+                into: encoder,
+                texture: activeLease.texture,
+                sourceWidth: activeLease.width,
+                sourceHeight: activeLease.height,
+                targetSize: view.drawableSize
             )
-            var uniforms = Uniforms(scale: scale)
-
-            encoder.setRenderPipelineState(pipelineState)
-            encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.size, index: 0)
-            encoder.setFragmentTexture(activeLease.texture, index: 0)
-            encoder.setFragmentSamplerState(samplerState, index: 0)
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         }
 
         encoder.endEncoding()
@@ -183,6 +177,32 @@ public final class MetalDisplayRenderer: NSObject, MTKViewDelegate, @unchecked S
         commandBuffer.commit()
         committed = true
         onDidPresentFrame?()
+    }
+
+    @discardableResult
+    func encode(
+        into encoder: MTLRenderCommandEncoder,
+        texture: MTLTexture,
+        sourceWidth: Int,
+        sourceHeight: Int,
+        targetSize: CGSize
+    ) -> Bool {
+        guard let pipelineState, let samplerState else { return false }
+        let scale = Self.aspectScale(
+            sourceWidth: Double(sourceWidth),
+            sourceHeight: Double(sourceHeight),
+            targetWidth: Double(max(targetSize.width, 1)),
+            targetHeight: Double(max(targetSize.height, 1)),
+            mode: scalingMode
+        )
+        var uniforms = Uniforms(scale: scale)
+
+        encoder.setRenderPipelineState(pipelineState)
+        encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.size, index: 0)
+        encoder.setFragmentTexture(texture, index: 0)
+        encoder.setFragmentSamplerState(samplerState, index: 0)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        return true
     }
 
     private static func aspectScale(

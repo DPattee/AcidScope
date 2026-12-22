@@ -397,4 +397,264 @@ struct MetalUYVYConverterTests {
         #expect(fillPtr[topIdx + 2] > 240 && fillPtr[topIdx + 0] < 10)
         #expect(fillPtr[botIdx + 2] > 240 && fillPtr[botIdx + 0] < 10)
     }
+
+    @Test func metalDisplayRendererAndNDIConverterMatchInAllFourQuadrants() throws {
+        guard let pool = IOSurfacePool(),
+              let queue = pool.device.makeCommandQueue() else {
+            Issue.record("No Metal device available")
+            return
+        }
+        let device = pool.device
+        let converter = try MetalUYVYConverter(device: device)
+        let displayRenderer = MetalDisplayRenderer(surfacePool: pool, scalingMode: .stretch)
+
+        func makeRenderTarget(width: Int, height: Int) -> MTLTexture? {
+            let desc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .bgra8Unorm,
+                width: width,
+                height: height,
+                mipmapped: false
+            )
+            desc.storageMode = .shared
+            desc.usage = [.renderTarget, .shaderRead]
+            return device.makeTexture(descriptor: desc)
+        }
+
+        func renderWithDisplay(source: MTLTexture, target: MTLTexture) -> Bool {
+            let rpd = MTLRenderPassDescriptor()
+            rpd.colorAttachments[0].texture = target
+            rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+            rpd.colorAttachments[0].loadAction = .clear
+            rpd.colorAttachments[0].storeAction = .store
+
+            guard let cb = queue.makeCommandBuffer(),
+                  let encoder = cb.makeRenderCommandEncoder(descriptor: rpd) else {
+                return false
+            }
+            let encoded = displayRenderer.encode(
+                into: encoder,
+                texture: source,
+                sourceWidth: source.width,
+                sourceHeight: source.height,
+                targetSize: CGSize(width: target.width, height: target.height)
+            )
+            encoder.endEncoding()
+            cb.commit()
+            cb.waitUntilCompleted()
+            return encoded && cb.status == .completed
+        }
+
+        func readBGRA(texture: MTLTexture) -> [UInt8] {
+            let bytesPerRow = texture.width * 4
+            var bytes = [UInt8](repeating: 0, count: bytesPerRow * texture.height)
+            bytes.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                texture.getBytes(
+                    base,
+                    bytesPerRow: bytesPerRow,
+                    from: MTLRegionMake2D(0, 0, texture.width, texture.height),
+                    mipmapLevel: 0
+                )
+            }
+            return bytes
+        }
+
+        // Part 1: Synthetic 4-quadrant parity check in OpenGL IOSurface row order:
+        // y < 64 is visual bottom, y >= 64 is visual top; x < 64 is left, x >= 64 is right.
+        let size = 128
+        var srcPixels = [UInt8](repeating: 255, count: size * size * 4)
+        for y in 0..<size {
+            for x in 0..<size {
+                let idx = (y * size + x) * 4
+                let r: UInt8
+                let g: UInt8
+                let b: UInt8
+                if y >= size / 2 && x < size / 2 {
+                    // Top-left: Red
+                    (r, g, b) = (255, 0, 0)
+                } else if y >= size / 2 && x >= size / 2 {
+                    // Top-right: Green
+                    (r, g, b) = (0, 255, 0)
+                } else if y < size / 2 && x < size / 2 {
+                    // Bottom-left: Blue
+                    (r, g, b) = (0, 0, 255)
+                } else {
+                    // Bottom-right: Yellow
+                    (r, g, b) = (255, 255, 0)
+                }
+                srcPixels[idx + 0] = b
+                srcPixels[idx + 1] = g
+                srcPixels[idx + 2] = r
+                srcPixels[idx + 3] = 255
+            }
+        }
+
+        guard let srcTex = Self.makeBGRA8Texture(device: device, width: size, height: size, pixels: srcPixels),
+              let displayRT = makeRenderTarget(width: size, height: size),
+              let ndiBuf = device.makeBuffer(length: size * size * 4, options: .storageModeShared),
+              let ndiCB = queue.makeCommandBuffer() else {
+            Issue.record("Failed to allocate 4-quadrant parity resources")
+            return
+        }
+
+        #expect(renderWithDisplay(source: srcTex, target: displayRT))
+        #expect(converter.encodeBGRA(
+            commandBuffer: ndiCB,
+            source: srcTex,
+            destination: ndiBuf,
+            outWidth: size,
+            outHeight: size,
+            flipY: true,
+            scalingMode: .stretch,
+            hudState: nil
+        ))
+        ndiCB.commit()
+        ndiCB.waitUntilCompleted()
+
+        let displayBytes = readBGRA(texture: displayRT)
+        let ndiPtr = ndiBuf.contents().assumingMemoryBound(to: UInt8.self)
+
+        let expectedQuadrants: [(label: String, x: Int, y: Int, r: UInt8, g: UInt8, b: UInt8)] = [
+            ("Top-Left (Red)", 32, 32, 255, 0, 0),
+            ("Top-Right (Green)", 96, 32, 0, 255, 0),
+            ("Bottom-Left (Blue)", 32, 96, 0, 0, 255),
+            ("Bottom-Right (Yellow)", 96, 96, 255, 255, 0)
+        ]
+
+        for q in expectedQuadrants {
+            let idx = (q.y * size + q.x) * 4
+            Self.assertClose(displayBytes[idx + 2], q.r, label: "Display \(q.label) R")
+            Self.assertClose(displayBytes[idx + 1], q.g, label: "Display \(q.label) G")
+            Self.assertClose(displayBytes[idx + 0], q.b, label: "Display \(q.label) B")
+
+            Self.assertClose(ndiPtr[idx + 2], q.r, label: "NDI \(q.label) R")
+            Self.assertClose(ndiPtr[idx + 1], q.g, label: "NDI \(q.label) G")
+            Self.assertClose(ndiPtr[idx + 0], q.b, label: "NDI \(q.label) B")
+
+            Self.assertClose(displayBytes[idx + 2], ndiPtr[idx + 2], label: "Parity \(q.label) R")
+            Self.assertClose(displayBytes[idx + 1], ndiPtr[idx + 1], label: "Parity \(q.label) G")
+            Self.assertClose(displayBytes[idx + 0], ndiPtr[idx + 0], label: "Parity \(q.label) B")
+        }
+
+        // Part 2: Empirical ProjectMOffscreenEngine top-left check (x=0.200, y=0.800).
+        let engine = try ProjectMOffscreenEngine(width: 256, height: 256)
+        let syntheticPreset = """
+        MILKDROP_PRESET_VERSION=201
+        [preset00]
+        fRating=5.000
+        fGammaAdj=1.000
+        fDecay=0.500
+        fVideoEchoZoom=1.000
+        fVideoEchoAlpha=0.000
+        fWaveAlpha=0.000
+        ob_a=0.000
+        ib_a=0.000
+        mv_a=0.000
+        shapecode_0_enabled=1
+        shapecode_0_sides=4
+        shapecode_0_additive=0
+        shapecode_0_thickOutline=0
+        shapecode_0_textured=0
+        shapecode_0_num_inst=1
+        shapecode_0_x=0.200
+        shapecode_0_y=0.800
+        shapecode_0_rad=0.150
+        shapecode_0_ang=0.000
+        shapecode_0_r=0.000
+        shapecode_0_g=1.000
+        shapecode_0_b=0.000
+        shapecode_0_a=1.000
+        shapecode_0_r2=0.000
+        shapecode_0_g2=1.000
+        shapecode_0_b2=0.000
+        shapecode_0_a2=1.000
+        shapecode_0_border_a=0.000
+        """
+
+        let presetURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("acidscope-orient-quad-\(UUID().uuidString).milk")
+        try syntheticPreset.write(to: presetURL, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: presetURL) }
+
+        engine.loadPreset(at: presetURL.path, smoothTransition: false)
+        for _ in 0..<5 {
+            try engine.render(intoSlot: 0)
+        }
+        pool.updateSurfaces(from: engine, initialPublishedSlot: 0)
+        guard let lease = pool.acquireLatestTexture() else {
+            Issue.record("Failed to acquire IOSurface texture")
+            return
+        }
+        defer { lease.release() }
+
+        let w = 256
+        let h = 256
+        guard let pmDisplayRT = makeRenderTarget(width: w, height: h),
+              let pmBgraBuf = device.makeBuffer(length: w * h * 4, options: .storageModeShared),
+              let pmUyvyBuf = device.makeBuffer(length: w * h * 2, options: .storageModeShared),
+              let pmCB = queue.makeCommandBuffer() else {
+            Issue.record("Failed to allocate ProjectM parity resources")
+            return
+        }
+
+        #expect(renderWithDisplay(source: lease.texture, target: pmDisplayRT))
+        #expect(converter.encodeBGRA(commandBuffer: pmCB, source: lease.texture, destination: pmBgraBuf, outWidth: w, outHeight: h, flipY: true, scalingMode: .stretch, hudState: nil))
+        #expect(converter.encodeUYVY(commandBuffer: pmCB, source: lease.texture, destination: pmUyvyBuf, outWidth: w, outHeight: h, flipY: true, scalingMode: .stretch, hudState: nil))
+        pmCB.commit()
+        pmCB.waitUntilCompleted()
+
+        func countGreenQuadrantsBGRA(_ ptr: UnsafePointer<UInt8>) -> (tl: Int, tr: Int, bl: Int, br: Int) {
+            var tl = 0, tr = 0, bl = 0, br = 0
+            for y in 0..<h {
+                for x in 0..<w {
+                    let idx = (y * w + x) * 4
+                    let b = Int(ptr[idx + 0])
+                    let g = Int(ptr[idx + 1])
+                    let r = Int(ptr[idx + 2])
+                    if g > 120 && g > r + 40 && g > b + 40 {
+                        if y < h / 2 {
+                            if x < w / 2 { tl += 1 } else { tr += 1 }
+                        } else {
+                            if x < w / 2 { bl += 1 } else { br += 1 }
+                        }
+                    }
+                }
+            }
+            return (tl, tr, bl, br)
+        }
+
+        let pmDisplayBytes = readBGRA(texture: pmDisplayRT)
+        let dispCounts = pmDisplayBytes.withUnsafeBufferPointer { countGreenQuadrantsBGRA($0.baseAddress!) }
+        let ndiBgraCounts = countGreenQuadrantsBGRA(pmBgraBuf.contents().assumingMemoryBound(to: UInt8.self))
+
+        #expect(dispCounts.tl > 100, "Expected green shape in top-left of display output: \(dispCounts)")
+        #expect(dispCounts.tl > dispCounts.tr * 4 && dispCounts.tl > dispCounts.bl * 4 && dispCounts.tl > dispCounts.br * 4,
+                "Expected top-left dominance in display output: \(dispCounts)")
+
+        #expect(ndiBgraCounts.tl > 100, "Expected green shape in top-left of NDI BGRA output: \(ndiBgraCounts)")
+        #expect(ndiBgraCounts.tl > ndiBgraCounts.tr * 4 && ndiBgraCounts.tl > ndiBgraCounts.bl * 4 && ndiBgraCounts.tl > ndiBgraCounts.br * 4,
+                "Expected top-left dominance in NDI BGRA output: \(ndiBgraCounts)")
+
+        let uyvyPtr = pmUyvyBuf.contents().assumingMemoryBound(to: UInt8.self)
+        var uTL = 0, uTR = 0, uBL = 0, uBR = 0
+        for y in 0..<h {
+            for pxPair in 0..<(w / 2) {
+                let idx = (y * (w / 2) + pxPair) * 4
+                let u = Int(uyvyPtr[idx + 0])
+                let y0 = Int(uyvyPtr[idx + 1])
+                let v = Int(uyvyPtr[idx + 2])
+                if y0 > 80 && u < 100 && v < 100 {
+                    let x = pxPair * 2
+                    if y < h / 2 {
+                        if x < w / 2 { uTL += 1 } else { uTR += 1 }
+                    } else {
+                        if x < w / 2 { uBL += 1 } else { uBR += 1 }
+                    }
+                }
+            }
+        }
+        #expect(uTL > 50, "Expected green shape in top-left of NDI UYVY output: tl=\(uTL) tr=\(uTR) bl=\(uBL) br=\(uBR)")
+        #expect(uTL > uTR * 4 && uTL > uBL * 4 && uTL > uBR * 4,
+                "Expected top-left dominance in NDI UYVY output: tl=\(uTL) tr=\(uTR) bl=\(uBL) br=\(uBR)")
+    }
 }
