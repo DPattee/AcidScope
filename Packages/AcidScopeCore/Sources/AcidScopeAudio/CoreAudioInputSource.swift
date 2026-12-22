@@ -5,6 +5,7 @@ import Synchronization
 
 public enum CoreAudioInputError: Error, Sendable {
     case deviceNotFound(String)
+    case unsupportedFormat(String)
     case osStatus(String, OSStatus)
 }
 
@@ -155,14 +156,24 @@ public final class CoreAudioInputSource: @unchecked Sendable {
             let sr = Self.nominalSampleRate(for: resolvedID) ?? 48_000.0
             let uid = Self.stringProperty(resolvedID, selector: kAudioDevicePropertyDeviceUID)
             let deviceName = Self.stringProperty(resolvedID, selector: kAudioObjectPropertyName) ?? uid ?? "Audio Input"
+            if let asbd = Self.inputStreamFormat(for: resolvedID) {
+                let isFloat32PCM = asbd.mFormatID == kAudioFormatLinearPCM
+                    && (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+                    && asbd.mBitsPerChannel == 32
+                guard isFloat32PCM else {
+                    throw CoreAudioInputError.unsupportedFormat(
+                        "\(deviceName) uses unsupported stream format (id=\(asbd.mFormatID), bits=\(asbd.mBitsPerChannel), flags=\(asbd.mFormatFlags))"
+                    )
+                }
+            }
             let ring = self.ringBuffer
             let offset = max(0, channelOffset)
 
             var ioProcID: AudioDeviceIOProcID?
             let createStatus = AudioDeviceCreateIOProcIDWithBlock(&ioProcID, resolvedID, nil) { _, inInputData, _, _, _ in
                 let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inInputData))
-                guard abl.count > 0, let first = abl.first, first.mNumberChannels > 0 else { return }
-                let frameCount = Int(first.mDataByteSize) / (MemoryLayout<Float>.size * Int(first.mNumberChannels))
+                guard let firstValid = abl.first(where: { $0.mNumberChannels > 0 && $0.mDataByteSize > 0 }) else { return }
+                let frameCount = Int(firstValid.mDataByteSize) / (MemoryLayout<Float>.size * Int(firstValid.mNumberChannels))
                 ring.writeAudioBufferList(inInputData, frameCount: frameCount, channelOffset: offset)
             }
             guard createStatus == noErr, let createdProc = ioProcID else {
@@ -365,6 +376,20 @@ public final class CoreAudioInputSource: @unchecked Sendable {
             return false
         }
         return alive != 0
+    }
+
+    private static func inputStreamFormat(for deviceID: AudioDeviceID) -> AudioStreamBasicDescription? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamFormat,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var asbd = AudioStreamBasicDescription()
+        var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &asbd) == noErr else {
+            return nil
+        }
+        return asbd
     }
 
     private static func nominalSampleRate(for deviceID: AudioDeviceID) -> Double? {

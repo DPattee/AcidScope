@@ -8,6 +8,28 @@ struct AudioPanelView: View {
     @Environment(\.colorScheme) private var systemColorScheme
     @State private var channelOffset: Int = 0
 
+    private var activeInputChannelCount: Int {
+        if controller.activeAudioSource.type == .inputDevice,
+           let id = controller.activeAudioSource.identifier,
+           let device = controller.audioDevices.first(where: { $0.uid == id }) {
+            return max(2, device.channelCount)
+        }
+        return max(2, controller.audioDevices.map(\.channelCount).max() ?? 2)
+    }
+
+    private var availableChannelOffsets: [Int] {
+        let count = activeInputChannelCount
+        let pairCount = max(1, (count + 1) / 2)
+        return (0..<pairCount).map { $0 * 2 }
+    }
+
+    private func channelPairLabel(offset: Int, totalChannels: Int) -> String {
+        if offset + 1 < totalChannels {
+            return "Ch \(offset + 1)–\(offset + 2)"
+        }
+        return "Ch \(offset + 1)"
+    }
+
     var body: some View {
         let palette = AcidScopeTheme.palette(
             for: controller.themeMode,
@@ -229,11 +251,11 @@ struct AudioPanelView: View {
                             Text("Channel Pair Offset:")
                                 .font(.caption)
                                 .foregroundStyle(palette.secondaryText)
+                            let totalChannels = activeInputChannelCount
                             Picker("", selection: $channelOffset) {
-                                Text("Ch 1–2").tag(0)
-                                Text("Ch 3–4").tag(2)
-                                Text("Ch 5–6").tag(4)
-                                Text("Ch 7–8").tag(6)
+                                ForEach(availableChannelOffsets, id: \.self) { offset in
+                                    Text(channelPairLabel(offset: offset, totalChannels: totalChannels)).tag(offset)
+                                }
                             }
                             .frame(width: 110)
                             .controlSize(.small)
@@ -256,7 +278,11 @@ struct AudioPanelView: View {
                                 let isActive = controller.activeAudioSource.type == .inputDevice
                                     && controller.activeAudioSource.identifier == device.uid
                                 Button {
-                                    controller.selectInputDevice(uid: device.uid, channelOffset: channelOffset)
+                                    let clampedOffset = channelOffset < device.channelCount ? channelOffset : 0
+                                    if channelOffset != clampedOffset {
+                                        channelOffset = clampedOffset
+                                    }
+                                    controller.selectInputDevice(uid: device.uid, channelOffset: clampedOffset)
                                 } label: {
                                     HStack {
                                         Image(systemName: isActive ? "checkmark.circle.fill" : "mic")
@@ -306,6 +332,11 @@ struct AudioPanelView: View {
                controller.activeAudioSource.displayName != "Stopped",
                newOffset != controller.activeAudioSource.channelOffset {
                 controller.selectInputDevice(uid: controller.activeAudioSource.identifier, channelOffset: newOffset)
+            }
+        }
+        .onChange(of: activeInputChannelCount) { _, newCount in
+            if channelOffset >= newCount {
+                channelOffset = 0
             }
         }
     }

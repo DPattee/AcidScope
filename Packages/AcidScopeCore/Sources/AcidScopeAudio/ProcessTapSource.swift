@@ -6,6 +6,7 @@ import Synchronization
 
 public enum ProcessTapError: Error, Sendable {
     case processNotFound(String)
+    case unsupportedFormat(String)
     case osStatus(String, OSStatus)
 }
 
@@ -351,6 +352,19 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
             throw ProcessTapError.osStatus("AudioHardwareCreateAggregateDevice", aggStatus)
         }
 
+        if let asbd = Self.inputStreamFormat(for: aggregateID) {
+            let isFloat32PCM = asbd.mFormatID == kAudioFormatLinearPCM
+                && (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+                && asbd.mBitsPerChannel == 32
+            guard isFloat32PCM else {
+                AudioHardwareDestroyAggregateDevice(aggregateID)
+                AudioHardwareDestroyProcessTap(tapID)
+                throw ProcessTapError.unsupportedFormat(
+                    "\(displayName) tap uses unsupported stream format (id=\(asbd.mFormatID), bits=\(asbd.mBitsPerChannel), flags=\(asbd.mFormatFlags))"
+                )
+            }
+        }
+
         let sr = Self.nominalSampleRate(for: aggregateID) ?? 48_000.0
         let ring = self.ringBuffer
         let wd = self.watchdog
@@ -359,8 +373,8 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
         var ioProcID: AudioDeviceIOProcID?
         let procStatus = AudioDeviceCreateIOProcIDWithBlock(&ioProcID, aggregateID, nil) { _, inInputData, _, _, _ in
             let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inInputData))
-            guard abl.count > 0, let first = abl.first, first.mNumberChannels > 0 else { return }
-            let frameCount = Int(first.mDataByteSize) / (MemoryLayout<Float>.size * Int(first.mNumberChannels))
+            guard let firstValid = abl.first(where: { $0.mNumberChannels > 0 && $0.mDataByteSize > 0 }) else { return }
+            let frameCount = Int(firstValid.mDataByteSize) / (MemoryLayout<Float>.size * Int(firstValid.mNumberChannels))
             let maxAbs = ring.writeAudioBufferList(inInputData, frameCount: frameCount, channelOffset: 0)
             wd.recordBuffer(maxAbsSample: maxAbs)
         }
@@ -602,6 +616,20 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
         var size = UInt32(MemoryLayout<UInt32>.size)
         guard AudioObjectGetPropertyData(objectID, &address, 0, nil, &size, &running) == noErr else { return false }
         return running != 0
+    }
+
+    private static func inputStreamFormat(for deviceID: AudioDeviceID) -> AudioStreamBasicDescription? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamFormat,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var asbd = AudioStreamBasicDescription()
+        var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &asbd) == noErr else {
+            return nil
+        }
+        return asbd
     }
 
     private static func nominalSampleRate(for deviceID: AudioDeviceID) -> Double? {
