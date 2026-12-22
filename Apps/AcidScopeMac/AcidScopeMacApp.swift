@@ -75,89 +75,103 @@ struct AcidScopeMacApp: App {
         }
 
         MenuBarExtra("AcidScope", systemImage: appDelegate.controller.isVisualizerOpen ? "waveform.circle.fill" : "waveform") {
-            Text(appDelegate.controller.currentPreset?.title ?? "No Preset")
-            Text("Audio: \(appDelegate.controller.activeAudioSource.displayName)")
-            Divider()
-            Button("Previous Preset") { appDelegate.controller.previousPreset() }
-            Button("Next Preset") { appDelegate.controller.nextPreset() }
-            Button("Random Preset") { appDelegate.controller.randomPreset() }
-            Button(appDelegate.controller.playback.isPresetLocked ? "Unlock Preset" : "Lock Preset") {
-                appDelegate.controller.toggleLock()
+            MenuBarMenuView(controller: appDelegate.controller)
+        }
+    }
+}
+
+@MainActor
+private struct MenuBarMenuView: View {
+    @Bindable var controller: AcidScopeAppController
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Text(controller.currentPreset?.title ?? "No Preset")
+        Text("Audio: \(controller.activeAudioSource.displayName)")
+        Divider()
+        Button("Previous Preset") { controller.previousPreset() }
+        Button("Next Preset") { controller.nextPreset() }
+        Button("Random Preset") { controller.randomPreset() }
+        Button(controller.playback.isPresetLocked ? "Unlock Preset" : "Lock Preset") {
+            controller.toggleLock()
+        }
+        Divider()
+        Menu("Audio Source") {
+            let active = controller.activeAudioSource
+            Toggle(
+                "All System Audio",
+                isOn: Binding(
+                    get: { active.type == .systemTap },
+                    set: { _ in controller.selectSystemAudioTap() }
+                )
+            )
+            if !controller.runningAudioApps.isEmpty {
+                Section("Running Apps") {
+                    ForEach(controller.runningAudioApps) { app in
+                        let key = app.bundleId ?? String(app.pid)
+                        Toggle(
+                            app.name,
+                            isOn: Binding(
+                                get: { active.type == .appTap && active.identifier == key },
+                                set: { _ in controller.selectAppAudioTap(bundleIdOrPid: key, displayName: app.name) }
+                            )
+                        )
+                    }
+                }
             }
-            Divider()
-            Menu("Audio Source") {
-                let active = appDelegate.controller.activeAudioSource
+            if !controller.audioDevices.isEmpty {
+                Section("Input Devices") {
+                    ForEach(controller.audioDevices) { device in
+                        Toggle(
+                            device.name,
+                            isOn: Binding(
+                                get: { active.type == .inputDevice && active.identifier == device.uid },
+                                set: { _ in controller.selectInputDevice(uid: device.uid) }
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        Button(controller.audioSettings.isMuted ? "Unmute Audio" : "Mute Audio") {
+            controller.toggleMute()
+        }
+        Divider()
+        Menu("Color Scheme") {
+            ForEach(UIThemeMode.allCases) { mode in
                 Toggle(
-                    "All System Audio",
+                    mode.label,
                     isOn: Binding(
-                        get: { active.type == .systemTap },
-                        set: { _ in appDelegate.controller.selectSystemAudioTap() }
+                        get: { controller.themeMode == mode },
+                        set: { _ in controller.themeMode = mode }
                     )
                 )
-                if !appDelegate.controller.runningAudioApps.isEmpty {
-                    Section("Running Apps") {
-                        ForEach(appDelegate.controller.runningAudioApps) { app in
-                            let key = app.bundleId ?? String(app.pid)
-                            Toggle(
-                                app.name,
-                                isOn: Binding(
-                                    get: { active.type == .appTap && active.identifier == key },
-                                    set: { _ in appDelegate.controller.selectAppAudioTap(bundleIdOrPid: key, displayName: app.name) }
-                                )
-                            )
-                        }
-                    }
-                }
-                if !appDelegate.controller.audioDevices.isEmpty {
-                    Section("Input Devices") {
-                        ForEach(appDelegate.controller.audioDevices) { device in
-                            Toggle(
-                                device.name,
-                                isOn: Binding(
-                                    get: { active.type == .inputDevice && active.identifier == device.uid },
-                                    set: { _ in appDelegate.controller.selectInputDevice(uid: device.uid) }
-                                )
-                            )
-                        }
-                    }
-                }
-            }
-            Button(appDelegate.controller.audioSettings.isMuted ? "Unmute Audio" : "Mute Audio") {
-                appDelegate.controller.toggleMute()
             }
             Divider()
-            Menu("Color Scheme") {
-                ForEach(UIThemeMode.allCases) { mode in
+            Section("Appearance") {
+                ForEach(UIAppearanceMode.allCases) { mode in
                     Toggle(
                         mode.label,
                         isOn: Binding(
-                            get: { appDelegate.controller.themeMode == mode },
-                            set: { _ in appDelegate.controller.themeMode = mode }
+                            get: { controller.appearanceMode == mode },
+                            set: { _ in controller.appearanceMode = mode }
                         )
                     )
                 }
-                Divider()
-                Section("Appearance") {
-                    ForEach(UIAppearanceMode.allCases) { mode in
-                        Toggle(
-                            mode.label,
-                            isOn: Binding(
-                                get: { appDelegate.controller.appearanceMode == mode },
-                                set: { _ in appDelegate.controller.appearanceMode = mode }
-                            )
-                        )
-                    }
-                }
             }
-            Divider()
-            Button(appDelegate.controller.isVisualizerOpen ? "Hide Visualizer" : "Show Visualizer") {
-                appDelegate.controller.setVisualizerOpen(!appDelegate.controller.isVisualizerOpen)
-            }
-            Divider()
-            Button("Quit AcidScope") {
-                NSApplication.shared.terminate(nil)
-            }
-            .keyboardShortcut("q")
         }
+        Divider()
+        Button("Show Controls") {
+            NSApplication.shared.activate(ignoringOtherApps: true)
+            openWindow(id: "controls")
+        }
+        Button(controller.isVisualizerOpen ? "Hide Visualizer" : "Show Visualizer") {
+            controller.setVisualizerOpen(!controller.isVisualizerOpen)
+        }
+        Divider()
+        Button("Quit AcidScope") {
+            NSApplication.shared.terminate(nil)
+        }
+        .keyboardShortcut("q")
     }
 }

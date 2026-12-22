@@ -291,6 +291,23 @@ struct AudioPanelView: View {
         }
         .groupBoxStyle(AcidScopeGroupBoxStyle(palette: palette))
         .tint(palette.accent)
+        .onAppear {
+            if controller.activeAudioSource.type == .inputDevice {
+                channelOffset = controller.activeAudioSource.channelOffset
+            }
+        }
+        .onChange(of: controller.activeAudioSource.channelOffset) { _, newOffset in
+            if controller.activeAudioSource.type == .inputDevice && channelOffset != newOffset {
+                channelOffset = newOffset
+            }
+        }
+        .onChange(of: channelOffset) { _, newOffset in
+            if controller.activeAudioSource.type == .inputDevice,
+               controller.activeAudioSource.displayName != "Stopped",
+               newOffset != controller.activeAudioSource.channelOffset {
+                controller.selectInputDevice(uid: controller.activeAudioSource.identifier, channelOffset: newOffset)
+            }
+        }
     }
 
     private func appIcon(for pid: Int32) -> Image {

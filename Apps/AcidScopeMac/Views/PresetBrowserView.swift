@@ -59,6 +59,44 @@ struct PresetBrowserView: View {
             }
             .padding(10)
 
+            if !controller.userPresetFolders.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(controller.userPresetFolders, id: \.path) { url in
+                            HStack(spacing: 4) {
+                                Image(systemName: "folder.fill")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(palette.accent)
+                                Text(url.lastPathComponent)
+                                    .font(.caption2)
+                                    .foregroundStyle(palette.primaryText)
+                                    .lineLimit(1)
+                                Button {
+                                    controller.removePresetFolder(url)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(palette.secondaryText)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Remove \(url.path)")
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(palette.controlFill)
+                            .clipShape(Capsule())
+                            .overlay(
+                                Capsule()
+                                    .stroke(palette.bezel.opacity(0.8), lineWidth: 0.75)
+                            )
+                            .help(url.path)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 8)
+                }
+            }
+
             Divider()
                 .overlay(palette.bezel.opacity(0.6))
 
