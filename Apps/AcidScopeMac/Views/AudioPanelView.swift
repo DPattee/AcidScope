@@ -7,6 +7,9 @@ struct AudioPanelView: View {
     @Bindable var controller: AcidScopeAppController
     @Environment(\.colorScheme) private var systemColorScheme
     @State private var channelOffset: Int = 0
+    @State private var ndiChannelOffset: Int = 0
+    @State private var ndiGroupsDraft: String = ""
+    @State private var ndiExtraIPsDraft: String = ""
 
     private var activeInputChannelCount: Int {
         if controller.activeAudioSource.type == .inputDevice,
@@ -19,6 +22,17 @@ struct AudioPanelView: View {
 
     private var availableChannelOffsets: [Int] {
         let count = activeInputChannelCount
+        let pairCount = max(1, (count + 1) / 2)
+        return (0..<pairCount).map { $0 * 2 }
+    }
+
+    private var activeNDIChannelCount: Int {
+        guard controller.activeAudioSource.type == .ndi else { return 0 }
+        return controller.activeAudioSource.channels ?? 0
+    }
+
+    private var availableNDIChannelOffsets: [Int] {
+        let count = max(2, activeNDIChannelCount)
         let pairCount = max(1, (count + 1) / 2)
         return (0..<pairCount).map { $0 * 2 }
     }
@@ -328,6 +342,23 @@ struct AudioPanelView: View {
                         }
                         .padding(.bottom, 2)
 
+                        if controller.activeAudioSource.type == .ndi && activeNDIChannelCount > 2 {
+                            HStack {
+                                Text("Channel Pair:")
+                                    .font(.caption)
+                                    .foregroundStyle(palette.secondaryText)
+                                let totalChannels = activeNDIChannelCount
+                                Picker("", selection: $ndiChannelOffset) {
+                                    ForEach(availableNDIChannelOffsets, id: \.self) { offset in
+                                        Text(channelPairLabel(offset: offset, totalChannels: totalChannels)).tag(offset)
+                                    }
+                                }
+                                .frame(width: 110)
+                                .controlSize(.small)
+                                Spacer()
+                            }
+                        }
+
                         if controller.ndiSources.isEmpty {
                             Text("Searching for NDI sources on the local network…")
                                 .font(.caption)
@@ -338,7 +369,8 @@ struct AudioPanelView: View {
                                 let isActive = controller.activeAudioSource.type == .ndi
                                     && controller.activeAudioSource.identifier == source.name
                                 Button {
-                                    controller.selectNDIAudioSource(name: source.name, urlAddress: source.urlAddress)
+                                    let requestedOffset = isActive ? ndiChannelOffset : 0
+                                    controller.selectNDIAudioSource(name: source.name, urlAddress: source.urlAddress, channelOffset: requestedOffset)
                                 } label: {
                                     HStack(spacing: 8) {
                                         Image(systemName: isActive ? "checkmark.circle.fill" : "dot.radiowaves.left.and.right")
@@ -377,6 +409,45 @@ struct AudioPanelView: View {
                                 .buttonStyle(.plain)
                             }
                         }
+
+                        Divider()
+                            .overlay(palette.bezel.opacity(0.6))
+
+                        DisclosureGroup("Discovery Settings (Groups / Extra IPs)") {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text("Groups")
+                                        .font(.caption)
+                                        .foregroundStyle(palette.secondaryText)
+                                        .frame(width: 72, alignment: .leading)
+                                    TextField("Default (public)", text: $ndiGroupsDraft)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.caption)
+                                }
+                                HStack {
+                                    Text("Extra IPs")
+                                        .font(.caption)
+                                        .foregroundStyle(palette.secondaryText)
+                                        .frame(width: 72, alignment: .leading)
+                                    TextField("e.g. 192.168.1.50, 10.0.0.12", text: $ndiExtraIPsDraft)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.caption)
+                                }
+                                HStack {
+                                    Text("Comma-separated NDI groups or unicast host IPs.")
+                                        .font(.caption2)
+                                        .foregroundStyle(palette.secondaryText)
+                                    Spacer()
+                                    Button("Apply") {
+                                        controller.updateNDIDiscovery(groups: ndiGroupsDraft, extraIPs: ndiExtraIPsDraft)
+                                    }
+                                    .controlSize(.small)
+                                }
+                            }
+                            .padding(.top, 4)
+                        }
+                        .font(.caption)
+                        .foregroundStyle(palette.secondaryText)
                     }
                     .padding(6)
                 } label: {
@@ -390,11 +461,24 @@ struct AudioPanelView: View {
         .onAppear {
             if controller.activeAudioSource.type == .inputDevice {
                 channelOffset = controller.activeAudioSource.channelOffset
+            } else if controller.activeAudioSource.type == .ndi {
+                ndiChannelOffset = controller.activeAudioSource.channelOffset
             }
+            ndiGroupsDraft = controller.ndiDiscoveryGroups ?? ""
+            ndiExtraIPsDraft = controller.ndiDiscoveryExtraIPs ?? ""
         }
         .onChange(of: controller.activeAudioSource.channelOffset) { _, newOffset in
             if controller.activeAudioSource.type == .inputDevice && channelOffset != newOffset {
                 channelOffset = newOffset
+            } else if controller.activeAudioSource.type == .ndi && ndiChannelOffset != newOffset {
+                ndiChannelOffset = newOffset
+            }
+        }
+        .onChange(of: controller.activeAudioSource.type) { _, newType in
+            if newType == .ndi {
+                ndiChannelOffset = controller.activeAudioSource.channelOffset
+            } else if newType == .inputDevice {
+                channelOffset = controller.activeAudioSource.channelOffset
             }
         }
         .onChange(of: channelOffset) { _, newOffset in
@@ -404,9 +488,35 @@ struct AudioPanelView: View {
                 controller.selectInputDevice(uid: controller.activeAudioSource.identifier, channelOffset: newOffset)
             }
         }
+        .onChange(of: ndiChannelOffset) { _, newOffset in
+            if controller.activeAudioSource.type == .ndi,
+               let sourceName = controller.activeAudioSource.identifier,
+               !sourceName.isEmpty,
+               newOffset != controller.activeAudioSource.channelOffset {
+                let url = controller.ndiSources.first(where: { $0.name == sourceName })?.urlAddress
+                controller.selectNDIAudioSource(name: sourceName, urlAddress: url, channelOffset: newOffset)
+            }
+        }
         .onChange(of: activeInputChannelCount) { _, newCount in
             if channelOffset >= newCount {
                 channelOffset = 0
+            }
+        }
+        .onChange(of: activeNDIChannelCount) { _, newCount in
+            if newCount > 0 && ndiChannelOffset >= newCount {
+                ndiChannelOffset = 0
+            }
+        }
+        .onChange(of: controller.ndiDiscoveryGroups) { _, newValue in
+            let next = newValue ?? ""
+            if ndiGroupsDraft != next {
+                ndiGroupsDraft = next
+            }
+        }
+        .onChange(of: controller.ndiDiscoveryExtraIPs) { _, newValue in
+            let next = newValue ?? ""
+            if ndiExtraIPsDraft != next {
+                ndiExtraIPsDraft = next
             }
         }
     }

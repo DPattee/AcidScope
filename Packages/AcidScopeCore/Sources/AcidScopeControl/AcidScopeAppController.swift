@@ -71,6 +71,8 @@ public struct PersistedAppSettings: Codable, Equatable, Sendable {
     public var hudDurationSec: Double
     public var hudScanlinesEnabled: Bool
     public var targetFPS: Int
+    public var ndiDiscoveryGroups: String?
+    public var ndiDiscoveryExtraIPs: String?
 
     public init(
         playback: PlaybackState = PlaybackState(),
@@ -86,7 +88,9 @@ public struct PersistedAppSettings: Codable, Equatable, Sendable {
         hudMode: HUDMode = .auto,
         hudDurationSec: Double = 4.0,
         hudScanlinesEnabled: Bool = true,
-        targetFPS: Int = 60
+        targetFPS: Int = 60,
+        ndiDiscoveryGroups: String? = nil,
+        ndiDiscoveryExtraIPs: String? = nil
     ) {
         self.playback = playback
         self.audioSettings = audioSettings
@@ -102,6 +106,8 @@ public struct PersistedAppSettings: Codable, Equatable, Sendable {
         self.hudDurationSec = hudDurationSec
         self.hudScanlinesEnabled = hudScanlinesEnabled
         self.targetFPS = targetFPS
+        self.ndiDiscoveryGroups = ndiDiscoveryGroups
+        self.ndiDiscoveryExtraIPs = ndiDiscoveryExtraIPs
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -119,6 +125,8 @@ public struct PersistedAppSettings: Codable, Equatable, Sendable {
         case hudDurationSec
         case hudScanlinesEnabled
         case targetFPS
+        case ndiDiscoveryGroups
+        case ndiDiscoveryExtraIPs
     }
 
     public init(from decoder: Decoder) throws {
@@ -137,6 +145,8 @@ public struct PersistedAppSettings: Codable, Equatable, Sendable {
         self.hudDurationSec = try container.decodeIfPresent(Double.self, forKey: .hudDurationSec) ?? 4.0
         self.hudScanlinesEnabled = try container.decodeIfPresent(Bool.self, forKey: .hudScanlinesEnabled) ?? true
         self.targetFPS = try container.decode(Int.self, forKey: .targetFPS)
+        self.ndiDiscoveryGroups = try container.decodeIfPresent(String.self, forKey: .ndiDiscoveryGroups)
+        self.ndiDiscoveryExtraIPs = try container.decodeIfPresent(String.self, forKey: .ndiDiscoveryExtraIPs)
     }
 }
 
@@ -188,6 +198,8 @@ public final class AcidScopeAppController {
     public var audioDevices: [AudioInputDevice] = []
     public var runningAudioApps: [RunningAudioApp] = []
     public var ndiSources: [NDISourceDescriptor] = []
+    public var ndiDiscoveryGroups: String?
+    public var ndiDiscoveryExtraIPs: String?
     public var audioPermissionStatus: AudioPermissionStatus = .unknown
     public var activeAudioSource: ActiveAudioSource = ActiveAudioSource(type: .inputDevice, displayName: "Stopped")
     public var audioSettings = AudioSettings()
@@ -293,6 +305,8 @@ public final class AcidScopeAppController {
             )
             self.hudDurationSec = min(max(saved.hudDurationSec, 1.0), 15.0)
             self.hudScanlinesEnabled = saved.hudScanlinesEnabled
+            self.ndiDiscoveryGroups = Self.normalizedOptionalString(saved.ndiDiscoveryGroups)
+            self.ndiDiscoveryExtraIPs = Self.normalizedOptionalString(saved.ndiDiscoveryExtraIPs)
         }
 
         let pool = IOSurfacePool()
@@ -321,6 +335,7 @@ public final class AcidScopeAppController {
         refreshDisplays()
         refreshAudioDevices()
         rescanPresets()
+        audioEngine.updateNDIDiscovery(groups: ndiDiscoveryGroups, extraIPs: ndiDiscoveryExtraIPs)
         audioEngine.startNDIDiscovery()
         ndiSources = audioEngine.availableNDISources()
 
@@ -686,11 +701,19 @@ public final class AcidScopeAppController {
         ndiSources = audioEngine.availableNDISources()
     }
 
+    public func updateNDIDiscovery(groups: String?, extraIPs: String?) {
+        let normalizedGroups = Self.normalizedOptionalString(groups)
+        let normalizedExtraIPs = Self.normalizedOptionalString(extraIPs)
+        ndiDiscoveryGroups = normalizedGroups
+        ndiDiscoveryExtraIPs = normalizedExtraIPs
+        audioEngine.updateNDIDiscovery(groups: normalizedGroups, extraIPs: normalizedExtraIPs)
+        persistAppSettings()
+    }
+
     public func selectNDIAudioSource(name: String, urlAddress: String? = nil, channelOffset: Int = 0) {
         do {
             let source = try audioEngine.selectNDISource(name: name, urlAddress: urlAddress, channelOffset: channelOffset)
             activeAudioSource = source
-            audioPermissionStatus = .granted
             lastError = nil
             persistAppSettings()
             triggerHUDToast()
@@ -1066,7 +1089,9 @@ public final class AcidScopeAppController {
             hudMode: localVideo.hudMode,
             hudDurationSec: hudDurationSec,
             hudScanlinesEnabled: hudScanlinesEnabled,
-            targetFPS: localVideo.fps
+            targetFPS: localVideo.fps,
+            ndiDiscoveryGroups: ndiDiscoveryGroups,
+            ndiDiscoveryExtraIPs: ndiDiscoveryExtraIPs
         )
         if let encoded = try? JSONEncoder().encode(payload) {
             userDefaults.set(encoded, forKey: Self.appSettingsDefaultsKey)
@@ -1214,6 +1239,13 @@ public final class AcidScopeAppController {
                 self?.lastError = msg
             }
         }
+    }
+
+    private static func normalizedOptionalString(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
     }
 
     private static func findBundledPresetsDirectory() -> URL? {

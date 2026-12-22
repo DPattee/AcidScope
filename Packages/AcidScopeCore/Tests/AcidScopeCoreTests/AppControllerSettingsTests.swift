@@ -96,6 +96,44 @@ struct AppControllerSettingsTests {
         let decoded = try JSONDecoder().decode(PersistedAppSettings.self, from: Data(legacyJSON.utf8))
         #expect(decoded.hudDurationSec == 4.0)
         #expect(decoded.hudScanlinesEnabled == true)
+        #expect(decoded.ndiDiscoveryGroups == nil)
+        #expect(decoded.ndiDiscoveryExtraIPs == nil)
+    }
+
+    @Test func ndiDiscoverySettingsPersistNormalizeAndPreservePermissionStatus() {
+        let suiteName = "com.acidscope.tests.ndidiscovery.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            Issue.record("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let controller1 = AcidScopeAppController(userDefaults: defaults)
+        defer { controller1.shutdown() }
+
+        controller1.updateNDIDiscovery(groups: "  stage, monitor  ", extraIPs: "  192.168.1.40  ")
+        #expect(controller1.ndiDiscoveryGroups == "stage, monitor")
+        #expect(controller1.ndiDiscoveryExtraIPs == "192.168.1.40")
+
+        // Verify selecting an NDI audio source does not overwrite TCC audioPermissionStatus
+        controller1.audioPermissionStatus = .deniedOrSilent
+        controller1.selectNDIAudioSource(name: "NonExistent-TCC-Test-Feed", channelOffset: 0)
+        #expect(controller1.audioPermissionStatus == .deniedOrSilent)
+        controller1.audioEngine.stopAll()
+
+        let controller2 = AcidScopeAppController(userDefaults: defaults)
+        defer { controller2.shutdown() }
+        #expect(controller2.ndiDiscoveryGroups == "stage, monitor")
+        #expect(controller2.ndiDiscoveryExtraIPs == "192.168.1.40")
+
+        controller2.updateNDIDiscovery(groups: "   ", extraIPs: "")
+        #expect(controller2.ndiDiscoveryGroups == nil)
+        #expect(controller2.ndiDiscoveryExtraIPs == nil)
+
+        let controller3 = AcidScopeAppController(userDefaults: defaults)
+        defer { controller3.shutdown() }
+        #expect(controller3.ndiDiscoveryGroups == nil)
+        #expect(controller3.ndiDiscoveryExtraIPs == nil)
     }
 
     @Test func setVisualizerOpenReappliesPersistedDisplayMode() {

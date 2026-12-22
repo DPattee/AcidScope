@@ -203,6 +203,10 @@ public final class AudioEngineManager: @unchecked Sendable {
         ndiDiscovery.refreshNow()
     }
 
+    public func updateNDIDiscovery(groups: String?, extraIPs: String?) {
+        ndiDiscovery.updateConfiguration(groups: groups, extraIPs: extraIPs)
+    }
+
     public func selectNDISource(name: String, urlAddress: String? = nil, channelOffset: Int = 0) throws -> ActiveAudioSource {
         try lifecycleLock.withLock { _ in
             stopAllLocked()

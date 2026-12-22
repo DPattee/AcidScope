@@ -61,4 +61,37 @@ struct NDIAudioReceiveTests {
         #expect(!manager.ndiAudioSource.isRunning)
         #expect(manager.activeSource.displayName == "Stopped")
     }
+
+    @Test func discoveryServiceUpdatesConfigurationWhileStoppedAndRunning() async {
+        let manager = AudioEngineManager()
+        defer {
+            manager.stopAll()
+            manager.stopNDIDiscovery()
+        }
+
+        // Update while stopped
+        manager.updateNDIDiscovery(groups: "studio-a", extraIPs: "192.168.1.50")
+        #expect(!manager.ndiDiscovery.isRunning)
+
+        // Start with configured groups/extraIPs
+        manager.startNDIDiscovery()
+        #expect(manager.ndiDiscovery.isRunning)
+
+        try? await Task.sleep(for: .milliseconds(150))
+
+        // Reconfigure while running triggers clean restart without crashing
+        manager.ndiDiscovery.updateConfiguration(groups: "studio-b", extraIPs: "10.0.0.12")
+        #expect(manager.ndiDiscovery.isRunning)
+
+        // No-op identical update keeps service running
+        manager.ndiDiscovery.updateConfiguration(groups: "studio-b", extraIPs: "10.0.0.12")
+        #expect(manager.ndiDiscovery.isRunning)
+
+        // Clearing back to nil succeeds cleanly
+        manager.updateNDIDiscovery(groups: nil, extraIPs: nil)
+        #expect(manager.ndiDiscovery.isRunning)
+
+        manager.stopNDIDiscovery()
+        #expect(!manager.ndiDiscovery.isRunning)
+    }
 }
