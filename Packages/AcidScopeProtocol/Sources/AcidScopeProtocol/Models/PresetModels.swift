@@ -131,22 +131,6 @@ public struct PresetRandomRequest: Codable, Equatable, Sendable {
     }
 }
 
-public struct PresetPatchRequest: Codable, Equatable, Sendable {
-    public let isFavorite: Bool?
-    public let isQuarantined: Bool?
-    public let tags: [String]?
-
-    public init(
-        isFavorite: Bool? = nil,
-        isQuarantined: Bool? = nil,
-        tags: [String]? = nil
-    ) {
-        self.isFavorite = isFavorite
-        self.isQuarantined = isQuarantined
-        self.tags = tags
-    }
-}
-
 public struct PresetRescanResponse: Codable, Equatable, Sendable {
     public let totalCount: Int
     public let addedCount: Int
@@ -203,37 +187,6 @@ public struct PresetPlaylist: Codable, Equatable, Identifiable, Sendable {
         self.presetIds = try container.decodeIfPresent([String].self, forKey: .presetIds) ?? []
         self.createdAt = try container.decode(Date.self, forKey: .createdAt)
         self.updatedAt = try container.decode(Date.self, forKey: .updatedAt)
-    }
-}
-
-public struct PlaylistCreateRequest: Codable, Equatable, Sendable {
-    public let name: String
-    public let presetIds: [String]
-
-    public init(name: String, presetIds: [String] = []) {
-        self.name = name
-        self.presetIds = presetIds
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case name
-        case presetIds
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.name = try container.decode(String.self, forKey: .name)
-        self.presetIds = try container.decodeIfPresent([String].self, forKey: .presetIds) ?? []
-    }
-}
-
-public struct PlaylistPatchRequest: Codable, Equatable, Sendable {
-    public let name: String?
-    public let presetIds: [String]?
-
-    public init(name: String? = nil, presetIds: [String]? = nil) {
-        self.name = name
-        self.presetIds = presetIds
     }
 }
 

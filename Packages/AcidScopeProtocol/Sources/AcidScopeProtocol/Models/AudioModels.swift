@@ -178,40 +178,11 @@ public struct AudioSourcesResponse: Codable, Equatable, Sendable {
     }
 }
 
-public struct AudioSourceSelectRequest: Codable, Equatable, Sendable {
-    public let type: AudioSourceType
-    public let identifier: String?
-    public let channelOffset: Int?
+public struct AudioMuteRequest: Codable, Equatable, Sendable {
+    public let isMuted: Bool
 
-    public init(type: AudioSourceType, identifier: String? = nil, channelOffset: Int? = nil) {
-        self.type = type
-        self.identifier = identifier
-        self.channelOffset = channelOffset
-    }
-}
-
-public struct AudioSettingsPatchRequest: Codable, Equatable, Sendable {
-    public let gainDb: Double?
-    public let agcEnabled: Bool?
-    public let isMuted: Bool?
-    public let bassSensitivity: Double?
-    public let midSensitivity: Double?
-    public let trebleSensitivity: Double?
-
-    public init(
-        gainDb: Double? = nil,
-        agcEnabled: Bool? = nil,
-        isMuted: Bool? = nil,
-        bassSensitivity: Double? = nil,
-        midSensitivity: Double? = nil,
-        trebleSensitivity: Double? = nil
-    ) {
-        self.gainDb = gainDb
-        self.agcEnabled = agcEnabled
+    public init(isMuted: Bool) {
         self.isMuted = isMuted
-        self.bassSensitivity = bassSensitivity
-        self.midSensitivity = midSensitivity
-        self.trebleSensitivity = trebleSensitivity
     }
 }
 

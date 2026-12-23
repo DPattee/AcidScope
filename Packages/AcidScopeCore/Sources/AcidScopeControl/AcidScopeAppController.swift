@@ -1100,6 +1100,56 @@ public final class AcidScopeAppController {
         broadcastWebSocketEvent(.videoUpdated(VideoState(local: localVideo, ndi: ndiVideo)))
     }
 
+    public func startVisualizer(local: Bool? = nil, ndi: Bool? = nil) {
+        if local == nil && ndi == nil {
+            if !isVisualizerOpen {
+                setVisualizerOpen(true)
+            }
+        } else {
+            if local == true && !isVisualizerOpen {
+                setVisualizerOpen(true)
+            }
+            if ndi == true && !ndiVideo.enabled {
+                setNDIVideoEnabled(true)
+            }
+        }
+        if playback.isPaused {
+            updatePlayback { p in
+                PlaybackState(
+                    isPaused: false,
+                    isPresetLocked: p.isPresetLocked,
+                    isShuffled: p.isShuffled,
+                    presetDurationSec: p.presetDurationSec,
+                    softCutDurationSec: p.softCutDurationSec,
+                    beatSensitivity: p.beatSensitivity,
+                    hardCutEnabled: p.hardCutEnabled,
+                    hardCutSensitivity: p.hardCutSensitivity,
+                    hardCutDurationSec: p.hardCutDurationSec,
+                    meshWidth: p.meshWidth,
+                    meshHeight: p.meshHeight
+                )
+            }
+        }
+    }
+
+    public func stopVisualizer(local: Bool? = nil, ndi: Bool? = nil) {
+        if local == nil && ndi == nil {
+            if isVisualizerOpen || localVideo.enabled {
+                setVisualizerOpen(false)
+            }
+            if ndiVideo.enabled {
+                setNDIVideoEnabled(false)
+            }
+        } else {
+            if local == true && (isVisualizerOpen || localVideo.enabled) {
+                setVisualizerOpen(false)
+            }
+            if ndi == true && ndiVideo.enabled {
+                setNDIVideoEnabled(false)
+            }
+        }
+    }
+
     public func setControlPreviewVisible(_ visible: Bool) {
         guard isControlPreviewVisible != visible else { return }
         isControlPreviewVisible = visible
@@ -1766,14 +1816,40 @@ public final class AcidScopeAppController {
                     return self.currentSnapshot()
                 }
             },
-            listPresets: { [weak self] query, folder, favoritesOnly, tag, playlistId, limit, offset in
+            startVisualizer: { [weak self] request in
+                await MainActor.run {
+                    guard let self else {
+                        return AppStateSnapshot(
+                            serverId: "unknown",
+                            serverName: "AcidScope",
+                            audio: AudioState(activeSource: ActiveAudioSource(type: .inputDevice, displayName: "Stopped"))
+                        )
+                    }
+                    self.startVisualizer(local: request.local, ndi: request.ndi)
+                    return self.currentSnapshot()
+                }
+            },
+            stopVisualizer: { [weak self] request in
+                await MainActor.run {
+                    guard let self else {
+                        return AppStateSnapshot(
+                            serverId: "unknown",
+                            serverName: "AcidScope",
+                            audio: AudioState(activeSource: ActiveAudioSource(type: .inputDevice, displayName: "Stopped"))
+                        )
+                    }
+                    self.stopVisualizer(local: request.local, ndi: request.ndi)
+                    return self.currentSnapshot()
+                }
+            },
+            listPresets: { [weak self] query, favoritesOnly, tag, playlistId, limit, offset in
                 await MainActor.run {
                     guard let self else {
                         return PresetListResponse(items: [], totalCount: 0, limit: limit, offset: offset)
                     }
                     let filtered = self.presetManager.list(
                         query: query,
-                        folder: folder,
+                        folder: nil,
                         favoritesOnly: favoritesOnly,
                         tag: tag,
                         playlistId: playlistId
@@ -1859,101 +1935,8 @@ public final class AcidScopeAppController {
                     return self.currentSnapshot()
                 }
             },
-            patchPreset: { [weak self] idOrSlug, request in
-                try await MainActor.run {
-                    guard let self else {
-                        throw ControlAPIError.serviceUnavailable("Controller unavailable.")
-                    }
-                    guard let existing = self.presetManager.preset(matching: idOrSlug) else {
-                        throw ControlAPIError.notFound("Preset '\(idOrSlug)' not found.")
-                    }
-                    if let tags = request.tags {
-                        _ = self.presetManager.setTags(tags, for: existing.id)
-                    }
-                    if let isFavorite = request.isFavorite {
-                        _ = self.presetManager.setFavorite(id: existing.id, isFavorite: isFavorite)
-                    }
-                    if let isQuarantined = request.isQuarantined {
-                        if isQuarantined {
-                            _ = self.presetManager.quarantine(pathOrId: existing.id, reason: "Quarantined via API")
-                        } else {
-                            _ = self.presetManager.unquarantine(id: existing.id)
-                        }
-                    }
-                    self.syncPresetLibraryState()
-                    guard let updated = self.presetManager.preset(matching: existing.id) else {
-                        throw ControlAPIError.notFound("Preset '\(idOrSlug)' not found.")
-                    }
-                    if updated.id == self.currentPreset?.id {
-                        self.broadcastWebSocketEvent(.stateSnapshot(self.currentSnapshot()))
-                    }
-                    return updated
-                }
-            },
-            rescanPresets: { [weak self] in
-                await MainActor.run {
-                    guard let self else {
-                        return PresetRescanResponse(totalCount: 0, addedCount: 0)
-                    }
-                    let response = self.presetManager.rescan()
-                    self.syncPresetLibraryState()
-                    return response
-                }
-            },
             listPlaylists: { [weak self] in
                 await MainActor.run { self?.playlists ?? [] }
-            },
-            createPlaylist: { [weak self] request in
-                try await MainActor.run {
-                    guard let self else {
-                        throw ControlAPIError.serviceUnavailable("Controller unavailable.")
-                    }
-                    let trimmed = request.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty else {
-                        throw ControlAPIError.badRequest("Playlist name must not be empty.")
-                    }
-                    let resolvedIds = request.presetIds.compactMap { self.presetManager.resolvePresetId($0) }
-                    guard let created = self.createPlaylist(name: trimmed, presetIds: resolvedIds) else {
-                        throw ControlAPIError.badRequest("Failed to create playlist.")
-                    }
-                    return created
-                }
-            },
-            patchPlaylist: { [weak self] idOrSlug, request in
-                try await MainActor.run {
-                    guard let self else {
-                        throw ControlAPIError.serviceUnavailable("Controller unavailable.")
-                    }
-                    guard let existing = self.presetManager.playlist(matching: idOrSlug) else {
-                        throw ControlAPIError.notFound("Playlist '\(idOrSlug)' not found.")
-                    }
-                    if let name = request.name {
-                        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !trimmed.isEmpty else {
-                            throw ControlAPIError.badRequest("Playlist name must not be empty.")
-                        }
-                        self.renamePlaylist(id: existing.id, name: trimmed)
-                    }
-                    if let presetIds = request.presetIds {
-                        let resolvedIds = presetIds.compactMap { self.presetManager.resolvePresetId($0) }
-                        self.setPlaylistPresets(playlistId: existing.id, presetIds: resolvedIds)
-                    }
-                    guard let updated = self.presetManager.playlist(id: existing.id) else {
-                        throw ControlAPIError.notFound("Playlist '\(idOrSlug)' not found.")
-                    }
-                    return updated
-                }
-            },
-            deletePlaylist: { [weak self] idOrSlug in
-                try await MainActor.run {
-                    guard let self else {
-                        throw ControlAPIError.serviceUnavailable("Controller unavailable.")
-                    }
-                    guard let existing = self.presetManager.playlist(matching: idOrSlug) else {
-                        throw ControlAPIError.notFound("Playlist '\(idOrSlug)' not found.")
-                    }
-                    self.deletePlaylist(id: existing.id)
-                }
             },
             setActivePlaylist: { [weak self] request in
                 try await MainActor.run {
@@ -1987,209 +1970,35 @@ public final class AcidScopeAppController {
                             presetDurationSec: request.presetDurationSec.map { max(1.0, min($0, 3600.0)) } ?? p.presetDurationSec,
                             softCutDurationSec: request.softCutDurationSec.map { max(0.0, min($0, 30.0)) } ?? p.softCutDurationSec,
                             beatSensitivity: request.beatSensitivity.map { max(0.0, min($0, 5.0)) } ?? p.beatSensitivity,
-                            hardCutEnabled: request.hardCutEnabled ?? p.hardCutEnabled,
-                            hardCutSensitivity: request.hardCutSensitivity.map { max(0.1, min($0, 10.0)) } ?? p.hardCutSensitivity,
-                            hardCutDurationSec: request.hardCutDurationSec.map { max(1.0, min($0, 600.0)) } ?? p.hardCutDurationSec,
-                            meshWidth: request.meshWidth.map { max(8, min($0, 256)) } ?? p.meshWidth,
-                            meshHeight: request.meshHeight.map { max(8, min($0, 256)) } ?? p.meshHeight
+                            hardCutEnabled: p.hardCutEnabled,
+                            hardCutSensitivity: p.hardCutSensitivity,
+                            hardCutDurationSec: p.hardCutDurationSec,
+                            meshWidth: p.meshWidth,
+                            meshHeight: p.meshHeight
                         )
                     }
                     return self.playback
                 }
             },
-            listAudioSources: { [weak self] in
-                await MainActor.run {
-                    guard let self else {
-                        return AudioSourcesResponse(
-                            systemTapAvailable: false,
-                            permissionStatus: .unavailable,
-                            runningApps: [],
-                            inputDevices: [],
-                            ndiSources: []
-                        )
-                    }
-                    self.refreshAudioDevices()
-                    return self.currentAudioSourcesResponse()
-                }
-            },
-            selectAudioSource: { [weak self] request in
-                try await MainActor.run {
-                    guard let self else {
-                        throw ControlAPIError.serviceUnavailable("Controller unavailable.")
-                    }
-                    do {
-                        let source: ActiveAudioSource
-                        switch request.type {
-                        case .systemTap:
-                            source = try self.audioEngine.selectSystemTap()
-                        case .appTap:
-                            guard let identifier = request.identifier?.trimmingCharacters(in: .whitespacesAndNewlines),
-                                  !identifier.isEmpty else {
-                                throw ControlAPIError.badRequest("App tap requires an identifier (bundleId, PID, or app name).")
-                            }
-                            let matchedApp = self.runningAudioApps.first { app in
-                                app.bundleId == identifier
-                                    || String(app.pid) == identifier
-                                    || app.name.caseInsensitiveCompare(identifier) == .orderedSame
-                            }
-                            let targetIdentifier = matchedApp.map { $0.bundleId ?? String($0.pid) } ?? identifier
-                            source = try self.audioEngine.selectAppTap(
-                                bundleIdOrPid: targetIdentifier,
-                                displayName: matchedApp?.name
-                            )
-                        case .inputDevice:
-                            source = try self.audioEngine.selectInputDevice(
-                                uid: request.identifier,
-                                channelOffset: request.channelOffset ?? 0
-                            )
-                        case .ndi:
-                            guard let identifier = request.identifier?.trimmingCharacters(in: .whitespacesAndNewlines),
-                                  !identifier.isEmpty else {
-                                throw ControlAPIError.badRequest("NDI audio source requires a source name identifier.")
-                            }
-                            let urlAddress = self.ndiSources.first(where: { $0.name == identifier })?.urlAddress
-                            source = try self.audioEngine.selectNDISource(
-                                name: identifier,
-                                urlAddress: urlAddress,
-                                channelOffset: request.channelOffset ?? 0
-                            )
-                        }
-                        self.activeAudioSource = source
-                        if request.type == .systemTap || request.type == .appTap {
-                            self.audioPermissionStatus = self.audioEngine.permissionStatus
-                        }
-                        if let sr = source.sampleRate {
-                            self.renderCoordinator?.setAudioSampleRate(sr)
-                        }
-                        self.lastError = nil
-                        self.persistAppSettings()
-                        self.triggerHUDToast()
-                        self.syncNDIHUDBurnIn()
-                        self.broadcastWebSocketEvent(.audioUpdated(self.currentAudioState()))
-                        return self.currentAudioState()
-                    } catch let apiError as ControlAPIError {
-                        throw apiError
-                    } catch let tapError as ProcessTapError {
-                        self.activeAudioSource = self.audioEngine.activeSource
-                        self.audioPermissionStatus = self.audioEngine.permissionStatus
-                        self.lastError = "Failed to tap app audio: \(tapError)"
-                        if case .processNotFound(let id) = tapError {
-                            throw ControlAPIError.notFound("Audio app '\(id)' not found.")
-                        }
-                        throw ControlAPIError.serviceUnavailable("Failed to tap app audio: \(tapError)")
-                    } catch let inputError as CoreAudioInputError {
-                        self.activeAudioSource = self.audioEngine.activeSource
-                        self.audioPermissionStatus = self.audioEngine.permissionStatus
-                        self.lastError = "Failed to start audio input: \(inputError)"
-                        if case .deviceNotFound(let id) = inputError {
-                            throw ControlAPIError.notFound("Audio input device '\(id)' not found.")
-                        }
-                        throw ControlAPIError.serviceUnavailable("Failed to start audio input: \(inputError)")
-                    } catch {
-                        self.activeAudioSource = self.audioEngine.activeSource
-                        if request.type == .systemTap || request.type == .appTap {
-                            self.audioPermissionStatus = self.audioEngine.permissionStatus
-                        }
-                        self.lastError = "Failed to switch audio source: \(error)"
-                        throw ControlAPIError.serviceUnavailable("Failed to switch audio source: \(error)")
-                    }
-                }
-            },
-            patchAudioSettings: { [weak self] request in
+            setAudioMuted: { [weak self] request in
                 await MainActor.run {
                     guard let self else { return AudioSettings().asFallbackState() }
-                    let current = self.audioSettings
-                    self.updateAudioSettings(
+                    self.updateAudioSettings { current in
                         AudioSettings(
-                            gainDb: request.gainDb ?? current.gainDb,
-                            agcEnabled: request.agcEnabled ?? current.agcEnabled,
-                            isMuted: request.isMuted ?? current.isMuted,
-                            bassSensitivity: request.bassSensitivity ?? current.bassSensitivity,
-                            midSensitivity: request.midSensitivity ?? current.midSensitivity,
-                            trebleSensitivity: request.trebleSensitivity ?? current.trebleSensitivity
+                            gainDb: current.gainDb,
+                            agcEnabled: current.agcEnabled,
+                            isMuted: request.isMuted,
+                            bassSensitivity: current.bassSensitivity,
+                            midSensitivity: current.midSensitivity,
+                            trebleSensitivity: current.trebleSensitivity
                         )
-                    )
+                    }
                     return self.currentAudioState()
                 }
             },
-            listDisplays: { [weak self] in
-                await MainActor.run {
-                    self?.refreshDisplays()
-                    return self?.displays ?? []
-                }
-            },
-            patchLocalVideo: { [weak self] request in
-                try await MainActor.run {
-                    guard let self else {
-                        throw ControlAPIError.serviceUnavailable("Controller unavailable.")
-                    }
-                    if let displayId = request.displayId, !displayId.isEmpty {
-                        self.refreshDisplays()
-                        guard self.displays.contains(where: { $0.displayId == displayId }) else {
-                            throw ControlAPIError.notFound("Display '\(displayId)' not found.")
-                        }
-                    }
-                    if let hudMode = request.hudMode {
-                        self.setHUDMode(hudMode)
-                    }
-                    if let fps = request.fps {
-                        self.setTargetFPS(max(1, min(fps, 120)))
-                    }
-                    let desiredEnabled = request.enabled ?? self.isVisualizerOpen
-                    if desiredEnabled {
-                        if request.mode != nil || request.displayId != nil {
-                            self.setDisplayMode(
-                                request.mode ?? self.localVideo.mode,
-                                displayId: request.displayId ?? self.localVideo.displayId
-                            )
-                        } else if !self.isVisualizerOpen {
-                            self.setVisualizerOpen(true)
-                        }
-                    } else {
-                        self.localVideo = LocalVideoState(
-                            enabled: false,
-                            mode: request.mode ?? self.localVideo.mode,
-                            displayId: request.displayId ?? self.localVideo.displayId,
-                            hudMode: self.localVideo.hudMode,
-                            fps: self.localVideo.fps
-                        )
-                        self.persistAppSettings()
-                        if self.isVisualizerOpen {
-                            self.setVisualizerOpen(false)
-                        } else {
-                            self.broadcastWebSocketEvent(.videoUpdated(VideoState(local: self.localVideo, ndi: self.ndiVideo)))
-                        }
-                    }
-                    return self.localVideo
-                }
-            },
-            patchNDIVideo: { [weak self] request in
-                await MainActor.run {
-                    guard let self else { return NDIVideoState() }
-                    if request.width != nil || request.height != nil {
-                        self.setNDIMatchCanvasResolution(false)
-                    }
-                    self.updateNDIVideo { current in
-                        NDIVideoState(
-                            enabled: request.enabled ?? current.enabled,
-                            streamName: request.streamName ?? current.streamName,
-                            groups: request.groups ?? current.groups,
-                            width: request.width.map { max(320, min($0, 7680)) } ?? current.width,
-                            height: request.height.map { max(180, min($0, 4320)) } ?? current.height,
-                            fps: request.fps.map { max(1.0, min($0, 120.0)) } ?? current.fps,
-                            pixelFormat: request.pixelFormat ?? current.pixelFormat,
-                            includeAudio: request.includeAudio ?? current.includeAudio,
-                            hudBurnIn: request.hudBurnIn ?? current.hudBurnIn,
-                            pauseWhenNoReceivers: request.pauseWhenNoReceivers ?? current.pauseWhenNoReceivers,
-                            receiverCount: current.receiverCount
-                        )
-                    }
-                    return self.ndiVideo
-                }
-            },
-            fetchSnapshotJPEG: { [weak self] width, quality in
+            fetchSnapshotJPEG: { [weak self] width in
                 let encoder = await MainActor.run { self?.snapshotEncoder }
-                return encoder?.encodeJPEG(width: width, quality: quality)
+                return encoder?.encodeJPEG(width: width, quality: 75)
             }
         )
     }

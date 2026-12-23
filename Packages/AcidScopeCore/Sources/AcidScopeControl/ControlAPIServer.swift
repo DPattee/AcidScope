@@ -19,9 +19,10 @@ public enum ControlAPIError: Error, Sendable {
 public struct ControlAPIHandlers: Sendable {
     public var getHealth: @Sendable () async -> HealthResponse
     public var getState: @Sendable () async -> AppStateSnapshot
+    public var startVisualizer: @Sendable (VisualizerLifecycleRequest) async -> AppStateSnapshot
+    public var stopVisualizer: @Sendable (VisualizerLifecycleRequest) async -> AppStateSnapshot
     public var listPresets: @Sendable (
         _ query: String?,
-        _ folder: String?,
         _ favoritesOnly: Bool,
         _ tag: String?,
         _ playlistId: String?,
@@ -32,70 +33,44 @@ public struct ControlAPIHandlers: Sendable {
     public var nextPreset: @Sendable (TransitionType) async -> AppStateSnapshot
     public var previousPreset: @Sendable (TransitionType) async -> AppStateSnapshot
     public var randomPreset: @Sendable (PresetRandomRequest) async throws -> AppStateSnapshot
-    public var patchPreset: @Sendable (String, PresetPatchRequest) async throws -> PresetInfo
-    public var rescanPresets: @Sendable () async -> PresetRescanResponse
     public var listPlaylists: @Sendable () async -> [PresetPlaylist]
-    public var createPlaylist: @Sendable (PlaylistCreateRequest) async throws -> PresetPlaylist
-    public var patchPlaylist: @Sendable (String, PlaylistPatchRequest) async throws -> PresetPlaylist
-    public var deletePlaylist: @Sendable (String) async throws -> Void
     public var setActivePlaylist: @Sendable (ActivePlaylistSelectRequest) async throws -> AppStateSnapshot
     public var listTags: @Sendable () async -> [TagSummary]
     public var patchPlayback: @Sendable (PlaybackPatchRequest) async throws -> PlaybackState
-    public var listAudioSources: @Sendable () async -> AudioSourcesResponse
-    public var selectAudioSource: @Sendable (AudioSourceSelectRequest) async throws -> AudioState
-    public var patchAudioSettings: @Sendable (AudioSettingsPatchRequest) async -> AudioState
-    public var listDisplays: @Sendable () async -> [DisplayDescriptor]
-    public var patchLocalVideo: @Sendable (LocalVideoPatchRequest) async throws -> LocalVideoState
-    public var patchNDIVideo: @Sendable (NDIVideoPatchRequest) async -> NDIVideoState
-    public var fetchSnapshotJPEG: @Sendable (_ width: Int, _ quality: Int) async -> Data?
+    public var setAudioMuted: @Sendable (AudioMuteRequest) async -> AudioState
+    public var fetchSnapshotJPEG: @Sendable (_ width: Int) async -> Data?
 
     public init(
         getHealth: @escaping @Sendable () async -> HealthResponse,
         getState: @escaping @Sendable () async -> AppStateSnapshot,
-        listPresets: @escaping @Sendable (String?, String?, Bool, String?, String?, Int, Int) async -> PresetListResponse,
+        startVisualizer: @escaping @Sendable (VisualizerLifecycleRequest) async -> AppStateSnapshot,
+        stopVisualizer: @escaping @Sendable (VisualizerLifecycleRequest) async -> AppStateSnapshot,
+        listPresets: @escaping @Sendable (String?, Bool, String?, String?, Int, Int) async -> PresetListResponse,
         selectPreset: @escaping @Sendable (PresetSelectRequest) async throws -> AppStateSnapshot,
         nextPreset: @escaping @Sendable (TransitionType) async -> AppStateSnapshot,
         previousPreset: @escaping @Sendable (TransitionType) async -> AppStateSnapshot,
         randomPreset: @escaping @Sendable (PresetRandomRequest) async throws -> AppStateSnapshot,
-        patchPreset: @escaping @Sendable (String, PresetPatchRequest) async throws -> PresetInfo,
-        rescanPresets: @escaping @Sendable () async -> PresetRescanResponse,
         listPlaylists: @escaping @Sendable () async -> [PresetPlaylist],
-        createPlaylist: @escaping @Sendable (PlaylistCreateRequest) async throws -> PresetPlaylist,
-        patchPlaylist: @escaping @Sendable (String, PlaylistPatchRequest) async throws -> PresetPlaylist,
-        deletePlaylist: @escaping @Sendable (String) async throws -> Void,
         setActivePlaylist: @escaping @Sendable (ActivePlaylistSelectRequest) async throws -> AppStateSnapshot,
         listTags: @escaping @Sendable () async -> [TagSummary],
         patchPlayback: @escaping @Sendable (PlaybackPatchRequest) async throws -> PlaybackState,
-        listAudioSources: @escaping @Sendable () async -> AudioSourcesResponse,
-        selectAudioSource: @escaping @Sendable (AudioSourceSelectRequest) async throws -> AudioState,
-        patchAudioSettings: @escaping @Sendable (AudioSettingsPatchRequest) async -> AudioState,
-        listDisplays: @escaping @Sendable () async -> [DisplayDescriptor],
-        patchLocalVideo: @escaping @Sendable (LocalVideoPatchRequest) async throws -> LocalVideoState,
-        patchNDIVideo: @escaping @Sendable (NDIVideoPatchRequest) async -> NDIVideoState,
-        fetchSnapshotJPEG: @escaping @Sendable (Int, Int) async -> Data?
+        setAudioMuted: @escaping @Sendable (AudioMuteRequest) async -> AudioState,
+        fetchSnapshotJPEG: @escaping @Sendable (Int) async -> Data?
     ) {
         self.getHealth = getHealth
         self.getState = getState
+        self.startVisualizer = startVisualizer
+        self.stopVisualizer = stopVisualizer
         self.listPresets = listPresets
         self.selectPreset = selectPreset
         self.nextPreset = nextPreset
         self.previousPreset = previousPreset
         self.randomPreset = randomPreset
-        self.patchPreset = patchPreset
-        self.rescanPresets = rescanPresets
         self.listPlaylists = listPlaylists
-        self.createPlaylist = createPlaylist
-        self.patchPlaylist = patchPlaylist
-        self.deletePlaylist = deletePlaylist
         self.setActivePlaylist = setActivePlaylist
         self.listTags = listTags
         self.patchPlayback = patchPlayback
-        self.listAudioSources = listAudioSources
-        self.selectAudioSource = selectAudioSource
-        self.patchAudioSettings = patchAudioSettings
-        self.listDisplays = listDisplays
-        self.patchLocalVideo = patchLocalVideo
-        self.patchNDIVideo = patchNDIVideo
+        self.setAudioMuted = setAudioMuted
         self.fetchSnapshotJPEG = fetchSnapshotJPEG
     }
 }
@@ -248,7 +223,6 @@ public actor ControlAPIServer {
             let authenticatedClientId: String?
             if authProvider.authRequired {
                 let token = Self.extractBearerToken(from: head.headerFields)
-                    ?? Self.extractTokenFromQuery(uri: head.path ?? "")
                 guard let token,
                       let client = await authProvider.authenticate(bearerToken: token) else {
                     // HummingbirdWebSocket writes HTTP 400 on declined upgrades; flag this channel
@@ -336,28 +310,35 @@ public actor ControlAPIServer {
             }
         }
 
-        router.get("/api/v1/auth/clients") { request, _ in
-            if let denied = await Self.requireAuth(request, authProvider: authProvider) { return denied }
-            let clients = await authProvider.listClients()
-            return Self.jsonResponse(clients, status: .ok)
-        }
-
-        router.delete("/api/v1/auth/clients/:id") { request, context in
-            if let denied = await Self.requireAuth(request, authProvider: authProvider) { return denied }
-            guard let id = context.parameters.get("id") else {
-                return Self.errorResponse(status: .badRequest, code: "bad_request", message: "Missing client id.")
-            }
-            let revoked = await authProvider.revokeClient(id: Self.decodePathParameter(id))
-            guard revoked else {
-                return Self.errorResponse(status: .notFound, code: "not_found", message: "Client not found.")
-            }
-            return Response(status: .noContent)
-        }
-
         // State
         router.get("/api/v1/state") { request, _ in
             if let denied = await Self.requireAuth(request, authProvider: authProvider) { return denied }
             let state = await handlers.getState()
+            return Self.jsonResponse(state, status: .ok)
+        }
+
+        // Visualizer Lifecycle
+        router.post("/api/v1/visualizer/start") { request, _ in
+            if let denied = await Self.requireAuth(request, authProvider: authProvider) { return denied }
+            let body: VisualizerLifecycleRequest?
+            do {
+                body = try await Self.decodeOptionalBody(VisualizerLifecycleRequest.self, from: request)
+            } catch {
+                return Self.errorResponse(status: .badRequest, code: "bad_request", message: "Invalid visualizer start payload.")
+            }
+            let state = await handlers.startVisualizer(body ?? VisualizerLifecycleRequest())
+            return Self.jsonResponse(state, status: .ok)
+        }
+
+        router.post("/api/v1/visualizer/stop") { request, _ in
+            if let denied = await Self.requireAuth(request, authProvider: authProvider) { return denied }
+            let body: VisualizerLifecycleRequest?
+            do {
+                body = try await Self.decodeOptionalBody(VisualizerLifecycleRequest.self, from: request)
+            } catch {
+                return Self.errorResponse(status: .badRequest, code: "bad_request", message: "Invalid visualizer stop payload.")
+            }
+            let state = await handlers.stopVisualizer(body ?? VisualizerLifecycleRequest())
             return Self.jsonResponse(state, status: .ok)
         }
 
@@ -366,13 +347,12 @@ public actor ControlAPIServer {
             if let denied = await Self.requireAuth(request, authProvider: authProvider) { return denied }
             let queryItems = Self.parseQueryItems(from: request.uri.string)
             let q = queryItems["q"]
-            let folder = queryItems["folder"]
             let favoritesOnly = Self.parseBool(queryItems["favoritesOnly"])
             let tag = queryItems["tag"]
             let playlistId = queryItems["playlistId"]
             let limit = max(1, min(Int(queryItems["limit"] ?? "") ?? 50, 500))
             let offset = max(0, Int(queryItems["offset"] ?? "") ?? 0)
-            let result = await handlers.listPresets(q, folder, favoritesOnly, tag, playlistId, limit, offset)
+            let result = await handlers.listPresets(q, favoritesOnly, tag, playlistId, limit, offset)
             return Self.jsonResponse(result, status: .ok)
         }
 
@@ -432,52 +412,11 @@ public actor ControlAPIServer {
             }
         }
 
-        router.post("/api/v1/presets/rescan") { request, _ in
-            if let denied = await Self.requireAuth(request, authProvider: authProvider) { return denied }
-            let result = await handlers.rescanPresets()
-            return Self.jsonResponse(result, status: .ok)
-        }
-
-        router.patch("/api/v1/presets/:id") { request, context in
-            if let denied = await Self.requireAuth(request, authProvider: authProvider) { return denied }
-            guard let id = context.parameters.get("id") else {
-                return Self.errorResponse(status: .badRequest, code: "bad_request", message: "Missing preset id.")
-            }
-            let body: PresetPatchRequest
-            do {
-                body = try await Self.decodeRequiredBody(PresetPatchRequest.self, from: request)
-            } catch {
-                return Self.errorResponse(status: .badRequest, code: "bad_request", message: "Invalid preset patch payload.")
-            }
-            do {
-                let preset = try await handlers.patchPreset(Self.decodePathParameter(id), body)
-                return Self.jsonResponse(preset, status: .ok)
-            } catch {
-                return Self.mapControlError(error)
-            }
-        }
-
         // Playlists & Tags
         router.get("/api/v1/playlists") { request, _ in
             if let denied = await Self.requireAuth(request, authProvider: authProvider) { return denied }
             let playlists = await handlers.listPlaylists()
             return Self.jsonResponse(playlists, status: .ok)
-        }
-
-        router.post("/api/v1/playlists") { request, _ in
-            if let denied = await Self.requireAuth(request, authProvider: authProvider) { return denied }
-            let body: PlaylistCreateRequest
-            do {
-                body = try await Self.decodeRequiredBody(PlaylistCreateRequest.self, from: request)
-            } catch {
-                return Self.errorResponse(status: .badRequest, code: "bad_request", message: "Invalid playlist create payload.")
-            }
-            do {
-                let created = try await handlers.createPlaylist(body)
-                return Self.jsonResponse(created, status: .created)
-            } catch {
-                return Self.mapControlError(error)
-            }
         }
 
         router.put("/api/v1/playlists/active") { request, _ in
@@ -491,38 +430,6 @@ public actor ControlAPIServer {
             do {
                 let state = try await handlers.setActivePlaylist(body)
                 return Self.jsonResponse(state, status: .ok)
-            } catch {
-                return Self.mapControlError(error)
-            }
-        }
-
-        router.patch("/api/v1/playlists/:id") { request, context in
-            if let denied = await Self.requireAuth(request, authProvider: authProvider) { return denied }
-            guard let id = context.parameters.get("id") else {
-                return Self.errorResponse(status: .badRequest, code: "bad_request", message: "Missing playlist id.")
-            }
-            let body: PlaylistPatchRequest
-            do {
-                body = try await Self.decodeRequiredBody(PlaylistPatchRequest.self, from: request)
-            } catch {
-                return Self.errorResponse(status: .badRequest, code: "bad_request", message: "Invalid playlist patch payload.")
-            }
-            do {
-                let updated = try await handlers.patchPlaylist(Self.decodePathParameter(id), body)
-                return Self.jsonResponse(updated, status: .ok)
-            } catch {
-                return Self.mapControlError(error)
-            }
-        }
-
-        router.delete("/api/v1/playlists/:id") { request, context in
-            if let denied = await Self.requireAuth(request, authProvider: authProvider) { return denied }
-            guard let id = context.parameters.get("id") else {
-                return Self.errorResponse(status: .badRequest, code: "bad_request", message: "Missing playlist id.")
-            }
-            do {
-                try await handlers.deletePlaylist(Self.decodePathParameter(id))
-                return Response(status: .noContent)
             } catch {
                 return Self.mapControlError(error)
             }
@@ -552,72 +459,15 @@ public actor ControlAPIServer {
         }
 
         // Audio
-        router.get("/api/v1/audio/sources") { request, _ in
+        router.put("/api/v1/audio/mute") { request, _ in
             if let denied = await Self.requireAuth(request, authProvider: authProvider) { return denied }
-            let sources = await handlers.listAudioSources()
-            return Self.jsonResponse(sources, status: .ok)
-        }
-
-        router.put("/api/v1/audio/source") { request, _ in
-            if let denied = await Self.requireAuth(request, authProvider: authProvider) { return denied }
-            let body: AudioSourceSelectRequest
+            let body: AudioMuteRequest
             do {
-                body = try await Self.decodeRequiredBody(AudioSourceSelectRequest.self, from: request)
+                body = try await Self.decodeRequiredBody(AudioMuteRequest.self, from: request)
             } catch {
-                return Self.errorResponse(status: .badRequest, code: "bad_request", message: "Invalid audio source payload.")
+                return Self.errorResponse(status: .badRequest, code: "bad_request", message: "Invalid audio mute payload.")
             }
-            do {
-                let state = try await handlers.selectAudioSource(body)
-                return Self.jsonResponse(state, status: .ok)
-            } catch {
-                return Self.mapControlError(error)
-            }
-        }
-
-        router.patch("/api/v1/audio/settings") { request, _ in
-            if let denied = await Self.requireAuth(request, authProvider: authProvider) { return denied }
-            let body: AudioSettingsPatchRequest
-            do {
-                body = try await Self.decodeRequiredBody(AudioSettingsPatchRequest.self, from: request)
-            } catch {
-                return Self.errorResponse(status: .badRequest, code: "bad_request", message: "Invalid audio settings payload.")
-            }
-            let state = await handlers.patchAudioSettings(body)
-            return Self.jsonResponse(state, status: .ok)
-        }
-
-        // Video
-        router.get("/api/v1/video/displays") { request, _ in
-            if let denied = await Self.requireAuth(request, authProvider: authProvider) { return denied }
-            let displays = await handlers.listDisplays()
-            return Self.jsonResponse(displays, status: .ok)
-        }
-
-        router.patch("/api/v1/video/local") { request, _ in
-            if let denied = await Self.requireAuth(request, authProvider: authProvider) { return denied }
-            let body: LocalVideoPatchRequest
-            do {
-                body = try await Self.decodeRequiredBody(LocalVideoPatchRequest.self, from: request)
-            } catch {
-                return Self.errorResponse(status: .badRequest, code: "bad_request", message: "Invalid local video payload.")
-            }
-            do {
-                let state = try await handlers.patchLocalVideo(body)
-                return Self.jsonResponse(state, status: .ok)
-            } catch {
-                return Self.mapControlError(error)
-            }
-        }
-
-        router.patch("/api/v1/video/ndi") { request, _ in
-            if let denied = await Self.requireAuth(request, authProvider: authProvider) { return denied }
-            let body: NDIVideoPatchRequest
-            do {
-                body = try await Self.decodeRequiredBody(NDIVideoPatchRequest.self, from: request)
-            } catch {
-                return Self.errorResponse(status: .badRequest, code: "bad_request", message: "Invalid NDI video payload.")
-            }
-            let state = await handlers.patchNDIVideo(body)
+            let state = await handlers.setAudioMuted(body)
             return Self.jsonResponse(state, status: .ok)
         }
 
@@ -626,9 +476,8 @@ public actor ControlAPIServer {
             if let denied = await Self.requireAuth(request, authProvider: authProvider) { return denied }
             let queryItems = Self.parseQueryItems(from: request.uri.string)
             let width = max(64, min(Int(queryItems["width"] ?? "") ?? 480, 1920))
-            let quality = max(10, min(Int(queryItems["quality"] ?? "") ?? 75, 100))
 
-            guard let jpeg = await handlers.fetchSnapshotJPEG(width, quality) else {
+            guard let jpeg = await handlers.fetchSnapshotJPEG(width) else {
                 return Self.errorResponse(
                     status: .serviceUnavailable,
                     code: "no_frame",
@@ -648,7 +497,7 @@ public actor ControlAPIServer {
 
         // WebSocket fallback when upgrade was declined (returns 401 when unauthorized)
         router.get("/api/v1/ws") { request, _ in
-            if let denied = await Self.requireAuth(request, authProvider: authProvider, allowQueryToken: true) {
+            if let denied = await Self.requireAuth(request, authProvider: authProvider) {
                 return denied
             }
             return Self.errorResponse(
@@ -663,10 +512,9 @@ public actor ControlAPIServer {
 
     // MARK: - Auth & Encoding Helpers
 
-    private static func requireAuth(_ request: Request, authProvider: any ControlAuthProvider, allowQueryToken: Bool = false) async -> Response? {
+    private static func requireAuth(_ request: Request, authProvider: any ControlAuthProvider) async -> Response? {
         guard authProvider.authRequired else { return nil }
         let token = Self.extractBearerToken(from: request.headers)
-            ?? (allowQueryToken ? Self.extractTokenFromQuery(uri: request.uri.string) : nil)
         guard let token, await authProvider.authenticate(bearerToken: token) != nil else {
             return errorResponse(
                 status: .unauthorized,
@@ -770,15 +618,6 @@ public actor ControlAPIServer {
         return String(uri[..<qIndex])
     }
 
-    static func extractTokenFromQuery(uri: String) -> String? {
-        let items = parseQueryItems(from: uri)
-        guard let token = items["token"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !token.isEmpty else {
-            return nil
-        }
-        return token
-    }
-
     static func parseQueryItems(from uri: String) -> [String: String] {
         guard let components = URLComponents(string: uri) ?? URLComponents(string: "http://localhost" + uri),
               let items = components.queryItems else {
@@ -799,10 +638,6 @@ public actor ControlAPIServer {
         case "1", "true", "yes": return true
         default: return false
         }
-    }
-
-    static func decodePathParameter(_ value: String) -> String {
-        value.removingPercentEncoding ?? value
     }
 }
 
