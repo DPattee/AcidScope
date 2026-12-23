@@ -14,7 +14,7 @@
 
 ## Status
 
-Early development — project scaffolding in progress.
+Core app, NDI support, and APIs implemented.
 
 ## Licenses & Trademarks
 
