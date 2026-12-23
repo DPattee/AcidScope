@@ -14,7 +14,6 @@ public final class NDIAudioReceiveSource: @unchecked Sendable {
     private struct State: @unchecked Sendable {
         var thread: Thread?
         var isRunning: Bool = false
-        var stopRequested: Bool = false
         var connectionState: NDIConnectionState = .disconnected
         var sampleRate: Double?
         var channels: Int?
@@ -28,6 +27,7 @@ public final class NDIAudioReceiveSource: @unchecked Sendable {
     private let ringBuffer: LockFreeAudioRingBuffer
     private let lifecycleLock = Mutex<Void>(())
     private let stateBox = Mutex<State>(State())
+    private let stopRequestedAtomic = Atomic<Bool>(false)
     private let exitSemaphore = DispatchSemaphore(value: 0)
 
     public var isRunning: Bool {
@@ -77,9 +77,9 @@ public final class NDIAudioReceiveSource: @unchecked Sendable {
                 throw NDIAudioReceiveError.runtimeUnavailable
             }
 
+            stopRequestedAtomic.store(false, ordering: .releasing)
             stateBox.withLock { state in
                 state.isRunning = true
-                state.stopRequested = false
                 state.sourceName = trimmed
                 state.sourceURL = urlAddress?.isEmpty == true ? nil : urlAddress
                 state.channelOffset = max(0, channelOffset)
@@ -92,7 +92,7 @@ public final class NDIAudioReceiveSource: @unchecked Sendable {
                 self?.receiveLoop(sourceName: trimmed, urlAddress: urlAddress?.isEmpty == true ? nil : urlAddress, channelOffset: max(0, channelOffset))
             }
             thread.name = "com.acidscope.audio.ndi.recv"
-            thread.qualityOfService = .userInitiated
+            thread.qualityOfService = .userInteractive
             stateBox.withLock { $0.thread = thread }
             thread.start()
         }
@@ -107,15 +107,15 @@ public final class NDIAudioReceiveSource: @unchecked Sendable {
     private func stopLocked() {
         let shouldWait = stateBox.withLock { state -> Bool in
             guard state.isRunning else { return false }
-            state.stopRequested = true
             return true
         }
         if shouldWait {
+            stopRequestedAtomic.store(true, ordering: .releasing)
             exitSemaphore.wait()
+            stopRequestedAtomic.store(false, ordering: .releasing)
             stateBox.withLock { state in
                 state.thread = nil
                 state.isRunning = false
-                state.stopRequested = false
                 state.sampleRate = nil
                 state.channels = nil
             }
@@ -146,14 +146,14 @@ public final class NDIAudioReceiveSource: @unchecked Sendable {
     private func sleepInterruptible(milliseconds: Int) -> Bool {
         var remaining = milliseconds
         while remaining > 0 {
-            if stateBox.withLock({ $0.stopRequested }) {
+            if stopRequestedAtomic.load(ordering: .acquiring) {
                 return false
             }
             let slice = min(remaining, 100)
             Thread.sleep(forTimeInterval: Double(slice) / 1000.0)
             remaining -= slice
         }
-        return !stateBox.withLock({ $0.stopRequested })
+        return !stopRequestedAtomic.load(ordering: .acquiring)
     }
 
     private func makeReceiver(sourceName: String, urlAddress: String?) -> acidscope_ndi_receiver_t? {
@@ -192,6 +192,9 @@ public final class NDIAudioReceiveSource: @unchecked Sendable {
         var frame = acidscope_ndi_audio_frame_t()
         var lastAudioNanos = DispatchTime.now().uptimeNanoseconds
         let staleTimeoutNanos: UInt64 = 3_000_000_000
+        var reportedState: NDIConnectionState = .connecting
+        var reportedSampleRate: Double?
+        var reportedChannels: Int?
 
         defer {
             if let receiver {
@@ -199,10 +202,13 @@ public final class NDIAudioReceiveSource: @unchecked Sendable {
             }
         }
 
-        while !stateBox.withLock({ $0.stopRequested }) {
+        while !stopRequestedAtomic.load(ordering: .acquiring) {
             if receiver == nil {
                 guard let created = makeReceiver(sourceName: sourceName, urlAddress: urlAddress) else {
-                    updateConnectionState(.reconnecting)
+                    if reportedState != .reconnecting {
+                        reportedState = .reconnecting
+                        updateConnectionState(.reconnecting)
+                    }
                     let delay = backoffScheduleMs[min(backoffIndex, backoffScheduleMs.count - 1)]
                     backoffIndex = min(backoffIndex + 1, backoffScheduleMs.count - 1)
                     if !sleepInterruptible(milliseconds: delay) {
@@ -237,13 +243,23 @@ public final class NDIAudioReceiveSource: @unchecked Sendable {
                     }
                     lastAudioNanos = DispatchTime.now().uptimeNanoseconds
                     backoffIndex = 0
-                    updateFormat(sampleRate: sampleRate, channels: channels)
-                    updateConnectionState(.connected)
+                    if reportedSampleRate != sampleRate || reportedChannels != channels {
+                        reportedSampleRate = sampleRate
+                        reportedChannels = channels
+                        updateFormat(sampleRate: sampleRate, channels: channels)
+                    }
+                    if reportedState != .connected {
+                        reportedState = .connected
+                        updateConnectionState(.connected)
+                    }
                 }
                 acidscope_ndi_receiver_free_audio(activeReceiver)
 
             case ACIDSCOPE_NDI_CAPTURE_ERROR:
-                updateConnectionState(.reconnecting)
+                if reportedState != .reconnecting {
+                    reportedState = .reconnecting
+                    updateConnectionState(.reconnecting)
+                }
                 acidscope_ndi_receiver_destroy(activeReceiver)
                 receiver = nil
                 let delay = backoffScheduleMs[min(backoffIndex, backoffScheduleMs.count - 1)]
@@ -255,7 +271,10 @@ public final class NDIAudioReceiveSource: @unchecked Sendable {
             case ACIDSCOPE_NDI_CAPTURE_NONE:
                 let now = DispatchTime.now().uptimeNanoseconds
                 if (now &- lastAudioNanos) > staleTimeoutNanos && acidscope_ndi_receiver_get_connections(activeReceiver) == 0 {
-                    updateConnectionState(.reconnecting)
+                    if reportedState != .reconnecting {
+                        reportedState = .reconnecting
+                        updateConnectionState(.reconnecting)
+                    }
                     reconnectReceiver(activeReceiver, sourceName: sourceName, urlAddress: urlAddress)
                     let delay = backoffScheduleMs[min(backoffIndex, backoffScheduleMs.count - 1)]
                     backoffIndex = min(backoffIndex + 1, backoffScheduleMs.count - 1)
