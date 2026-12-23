@@ -76,11 +76,6 @@ public struct PlaybackPatchRequest: Codable, Equatable, Sendable {
     public let presetDurationSec: Double?
     public let softCutDurationSec: Double?
     public let beatSensitivity: Double?
-    public let hardCutEnabled: Bool?
-    public let hardCutSensitivity: Double?
-    public let hardCutDurationSec: Double?
-    public let meshWidth: Int?
-    public let meshHeight: Int?
 
     public init(
         isPaused: Bool? = nil,
@@ -88,12 +83,7 @@ public struct PlaybackPatchRequest: Codable, Equatable, Sendable {
         isShuffled: Bool? = nil,
         presetDurationSec: Double? = nil,
         softCutDurationSec: Double? = nil,
-        beatSensitivity: Double? = nil,
-        hardCutEnabled: Bool? = nil,
-        hardCutSensitivity: Double? = nil,
-        hardCutDurationSec: Double? = nil,
-        meshWidth: Int? = nil,
-        meshHeight: Int? = nil
+        beatSensitivity: Double? = nil
     ) {
         self.isPaused = isPaused
         self.isPresetLocked = isPresetLocked
@@ -101,10 +91,5 @@ public struct PlaybackPatchRequest: Codable, Equatable, Sendable {
         self.presetDurationSec = presetDurationSec
         self.softCutDurationSec = softCutDurationSec
         self.beatSensitivity = beatSensitivity
-        self.hardCutEnabled = hardCutEnabled
-        self.hardCutSensitivity = hardCutSensitivity
-        self.hardCutDurationSec = hardCutDurationSec
-        self.meshWidth = meshWidth
-        self.meshHeight = meshHeight
     }
 }

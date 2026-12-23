@@ -443,33 +443,23 @@ All JSON payloads use `camelCase`, ISO-8601 timestamps, and standard HTTP status
 | :--- | :--- | :--- | :--- |
 | `GET` | `/api/v1/health` | Unauthenticated liveness & server metadata | Returns `{ serverId, serverName, version, apiVersion, authRequired }` |
 | `POST` | `/api/v1/auth/pair` | Exchange active 6-digit PIN for Bearer token | `{ pin, clientName, clientType }` → `{ clientId, token, serverId, serverName }` |
-| `GET` | `/api/v1/auth/clients` | List paired remote clients | Returns `[ClientInfo]` |
-| `DELETE` | `/api/v1/auth/clients/{id}` | Revoke a paired client's token | `204 No Content` |
 | `GET` | `/api/v1/state` | Complete canonical state snapshot | Returns `AppStateSnapshot` (playback, preset, audio, local video, NDI video, telemetry) |
-| `GET` | `/api/v1/presets` | List/search presets | Query: `?q=`, `?folder=`, `?favoritesOnly=true`, `?tag=`, `?playlistId=`, `?limit=50`, `?offset=0` |
+| `POST` | `/api/v1/visualizer/start` | Start visualizer output and resume playback | Optional `{ local?: Bool, ndi?: Bool }` → `AppStateSnapshot` (omitting both starts local) |
+| `POST` | `/api/v1/visualizer/stop` | Stop visualizer output(s) | Optional `{ local?: Bool, ndi?: Bool }` → `AppStateSnapshot` (omitting both stops all) |
+| `GET` | `/api/v1/presets` | List/search presets | Query: `?q=`, `?favoritesOnly=true`, `?tag=`, `?playlistId=`, `?limit=50`, `?offset=0` |
 | `POST` | `/api/v1/presets/select` | Load specific preset | `{ presetId, transition: "soft" \| "hard" }` |
-| `POST` | `/api/v1/presets/next` | Advance to next preset | `{ transition?: "soft" \| "hard" }` |
-| `POST` | `/api/v1/presets/previous` | Return to previous preset in history | `{ transition?: "soft" \| "hard" }` |
+| `POST` | `/api/v1/presets/next` | Advance to next preset | Optional `{ transition?: "soft" \| "hard" }` → `AppStateSnapshot` |
+| `POST` | `/api/v1/presets/previous` | Return to previous preset in history | Optional `{ transition?: "soft" \| "hard" }` → `AppStateSnapshot` |
 | `POST` | `/api/v1/presets/random` | Jump to random preset | `{ favoritesOnly?: Bool, playlistId?: String, tag?: String, transition?: "soft" \| "hard" }` |
-| `PATCH` | `/api/v1/presets/{id}` | Update preset metadata | `{ isFavorite?: Bool, isQuarantined?: Bool, tags?: [String] }` |
-| `POST` | `/api/v1/presets/rescan` | Trigger library folder rescan | Returns `{ totalCount, addedCount }` |
 | `GET` | `/api/v1/playlists` | List custom playlists | Returns `[PresetPlaylist]` |
-| `POST` | `/api/v1/playlists` | Create a playlist | `{ name, presetIds? }` → `PresetPlaylist` |
-| `PATCH` | `/api/v1/playlists/{id}` | Rename or replace playlist items | `{ name?, presetIds? }` → `PresetPlaylist` |
-| `DELETE` | `/api/v1/playlists/{id}` | Delete a playlist | `204 No Content` |
 | `PUT` | `/api/v1/playlists/active` | Activate/clear playback playlist | `{ playlistId: String \| null }` → `AppStateSnapshot` |
 | `GET` | `/api/v1/tags` | List tags with preset counts | Returns `[{ tag, count }]` |
-| `PATCH` | `/api/v1/playback` | Modify visualizer playback settings | `{ isPaused?, isPresetLocked?, isShuffled?, presetDurationSec?, softCutDurationSec?, beatSensitivity?, hardCutEnabled?, meshWidth?, meshHeight? }` |
-| `GET` | `/api/v1/audio/sources` | Enumerate all available audio sources | Returns `{ systemTapAvailable, permissionStatus, runningApps: [...], inputDevices: [...], ndiSources: [...] }` |
-| `PUT` | `/api/v1/audio/source` | Switch active audio source | `{ type: "systemTap" \| "appTap" \| "inputDevice" \| "ndi", identifier?: String, channelOffset?: Int }` |
-| `PATCH` | `/api/v1/audio/settings` | Adjust audio conditioning | `{ gainDb?, agcEnabled?, isMuted?, bassSensitivity?, midSensitivity?, trebleSensitivity? }` |
-| `GET` | `/api/v1/video/displays` | List connected macOS screens | Returns `[{ displayId, name, width, height, scaleFactor, isMain }]` |
-| `PATCH` | `/api/v1/video/local` | Control local visualizer window | `{ enabled?, mode?: "windowed" \| "fullscreen" \| "borderlessFullscreen", displayId?, hudMode?: "auto" \| "always" \| "off", fps? }` |
-| `PATCH` | `/api/v1/video/ndi` | Control NDI video output | `{ enabled?, streamName?, groups?, width?, height?, fps?, pixelFormat?: "uyvy" \| "bgra", includeAudio?, hudBurnIn?, pauseWhenNoReceivers? }` |
-| `GET` | `/api/v1/snapshot.jpg` | Live downscaled JPEG preview of output | Query: `?width=480&quality=75` → `image/jpeg` |
+| `PATCH` | `/api/v1/playback` | Modify visualizer playback settings | `{ isPaused?, isPresetLocked?, isShuffled?, presetDurationSec?, softCutDurationSec?, beatSensitivity? }` |
+| `PUT` | `/api/v1/audio/mute` | Mute or unmute audio reactivity | `{ isMuted: Bool }` → `AudioState` |
+| `GET` | `/api/v1/snapshot.jpg` | Live downscaled JPEG preview of output | Query: `?width=480` → `image/jpeg` (`503` if no frame, fixed quality `75`) |
 
 #### 5.5.5 WebSocket Protocol (`/api/v1/ws`)
-- Auth via `Authorization: Bearer <token>` header (or `?token=<token>` fallback if needed, preferring header).
+- Auth via `Authorization: Bearer <token>` header.
 - Upon connect, server immediately pushes `state.snapshot`.
 - **Server → Client Events:**
   - `state.snapshot` — full `AppStateSnapshot`
@@ -512,25 +502,24 @@ acidscope discover                              # Lists AcidScope instances on L
 acidscope pair [--host <ip:port>] [--pin <pin>] # Pairs and saves profile to ~/.config/acidscope/config.json
 acidscope status [--json]                       # Prints playback, preset, audio, local & NDI video status
 
-acidscope preset list [--search <q>] [--fav] [--json]
+acidscope visualizer start [--local] [--ndi]    # Starts visualizer output(s) and resumes playback
+acidscope visualizer stop [--local] [--ndi]     # Stops visualizer output(s) (defaults to all)
+
+acidscope preset list [--search <q>] [--fav] [--tag <t>] [--playlist <id>] [--json]
 acidscope preset next [--hard]
 acidscope preset prev [--hard]
-acidscope preset random [--fav] [--hard]
-acidscope preset select <id-or-name> [--hard]
-acidscope preset lock | unlock | fav | unfav
+acidscope preset random [--fav] [--tag <t>] [--playlist <id>] [--hard]
+acidscope preset select <id-or-slug> [--hard]
 
-acidscope audio list [--json]                   # Shows system tap, running apps, devices, NDI sources
-acidscope audio use system
-acidscope audio use app <bundle-id-or-name>
-acidscope audio use device <name-or-uid>
-acidscope audio use ndi <source-name>
-acidscope audio gain <dB> | agc <on|off> | mute | unmute
+acidscope playlist list [--json]
+acidscope playlist use <id-or-slug> | clear
+acidscope tag list [--json]
 
-acidscope video local <on|off> [--fullscreen | --borderless | --windowed] [--display <id>]
-acidscope video ndi <on|off> [--name <str>] [--res 1920x1080] [--fps 60] [--format uyvy|bgra] [--audio on|off]
+acidscope playback pause | resume | lock | unlock | shuffle <on|off> | duration <sec> | beat <mult>
+acidscope audio mute | unmute
 
 acidscope watch [--levels] [--json]             # Streams live WebSocket events to stdout
-acidscope snapshot -o preview.jpg               # Saves current visual frame thumbnail
+acidscope snapshot [--width <px>] -o preview.jpg # Saves current visual frame thumbnail
 ```
 
 - **Global flags:** `--host <url>`, `--profile <name>`, `--token <bearer>`, `--json` (for automation, Stream Deck, Alfred/Raycast, Shortcuts).
@@ -550,8 +539,8 @@ acidscope snapshot -o preview.jpg               # Saves current visual frame thu
 - **Always Sandboxed** (`com.apple.security.app-sandbox = true`, `com.apple.security.network.client = true`, shared App Group).
 - **Widget Families (macOS 14+ Interactive Widgets):**
   - **Small (`systemSmall`):** Live frame thumbnail backdrop (dimmed) + current preset title + audio/NDI status dot + 2 interactive `AppIntent` buttons (`Lock`, `Next`).
-  - **Medium (`systemMedium`):** Thumbnail + Preset name & author + active Audio Source & NDI receiver count + 4 interactive buttons (`Prev`, `Lock`, `Next`, `NDI On/Off`).
-  - **Large (`systemLarge`):** Everything in Medium + 4 pinned Favorite Preset quick-launch buttons + Audio Source quick toggle.
+  - **Medium (`systemMedium`):** Thumbnail + Preset name & author + active Audio Source & NDI receiver count + 4 interactive buttons (`Prev`, `Lock`, `Next`, `Start/Stop` via `/api/v1/visualizer/{start,stop}`).
+  - **Large (`systemLarge`):** Everything in Medium + 4 pinned Favorite Preset quick-launch buttons + Audio Mute toggle.
 - **State Sync & Action Execution:**
   - **Read path (instant, zero network):** Whenever `AppState` changes preset, lock state, audio source, or NDI status, `AppGroupBridge` atomically writes `widget-state.json` and a downscaled `widget-thumb.jpg` into the shared App Group container and calls `WidgetCenter.shared.reloadAllTimelines()` (debounced to respect WidgetKit's daily reload budget, ~max once per 5–10s during rapid skipping).
   - **Write path (`AppIntent.perform()`):** Interactive buttons read `localToken` + port from the shared App Group and fire a fast HTTP `POST`/`PATCH` to `http://127.0.0.1:<port>/api/v1/...` (timeout 1.5s). If the API server is disabled by user preference, `AppIntent` falls back to writing a timestamped command file into the App Group watched by the host app via `DispatchSource`.
@@ -566,9 +555,9 @@ acidscope snapshot -o preview.jpg               # Saves current visual frame thu
   - Tap a Mac → enter 6-digit PIN or tap **"Scan QR Code"** (camera scans QR displayed on Mac) → Bearer token stored in iOS **Keychain**.
   - Supports manual `host:port` entry (works over Tailscale/VPN too!) and switching between multiple paired Macs.
 - **Core Screens:**
-  1. **Remote Deck (Primary Tab):** Large touch-friendly visualizer preview (throttled `/api/v1/snapshot.jpg` at 1–2 fps, toggleable to save battery), preset title/author, live WebSocket VU meters, big transport controls (`Prev`, `Lock`, `Random`, `Next`, `Favorite`), quick sliders for Beat Sensitivity & Preset Duration.
-  2. **Presets Tab:** Instant search, Favorites filter, folder grouping, tap for soft-cut, long-press for hard-cut or favorite.
-  3. **Sources & Outputs Tab:** Live list of Mac's System Audio, Running Apps, Audio Input Devices, and Discovered NDI Audio Sources; toggles for Local Display (Windowed/Fullscreen + Display picker) and NDI Output (On/Off, receiver badge, resolution/FPS).
+  1. **Remote Deck (Primary Tab):** Large touch-friendly visualizer preview (throttled `/api/v1/snapshot.jpg` at 1–2 fps, toggleable to save battery), preset title/author, live WebSocket VU meters, big transport controls (`Start/Stop`, `Pause`, `Prev`, `Lock`, `Random`, `Next`, `Mute`), quick sliders for Beat Sensitivity & Preset Duration.
+  2. **Presets Tab:** Instant search, Favorites filter, Tags & Playlists filters, tap for soft-cut, long-press for hard-cut.
+  3. **Outputs & Controls Tab:** Start/Stop controls for Local Visualizer & NDI Output (`/api/v1/visualizer/{start,stop}`), Audio Mute toggle, and read-only host status (audio routing, display setup, and NDI resolution/FPS remain configured on the Mac host).
   4. **Hosts & Settings Tab:** Paired Macs, reconnect status, haptic feedback toggle, preview refresh rate.
 
 ---
@@ -851,37 +840,3 @@ AcidScope uses a **trunk-based workflow with short-lived branches off `main`** (
 | **Wi-Fi Multicast / Bonjour Drops:** Some consumer routers drop mDNS/multicast packets, affecting NDI or `_acidscope._tcp` discovery. | Medium | Medium | Support manual IP/port entry in CLI & iOS app, expose NDI Access Manager extra-IP support, and keep WebSocket auto-reconnect with exponential backoff. |
 | **WidgetKit Reload Throttling:** Excessive `WidgetCenter.reloadAllTimelines()` calls get throttled by macOS. | Medium | Low | Debounce host-side widget updates (coalesce rapid preset skips) and only trigger timeline reload on user-meaningful state transitions (never on 15 Hz audio meters!). |
 | **LGPL-2.1 Compliance for `libprojectM`:** Static linking complicates closed-source/App Store redistribution. | Low | Medium | Build and bundle `libprojectM` as a **dynamic library (`libprojectM.dylib`)** inside `Contents/Frameworks/` alongside LGPL notice and build script. |
-
----
-
-## 9. Handoff Notes for Future Neon Orchestrator Sessions
-
-When invoking **Neon Orchestrator** to implement AcidScope:
-1. Reference `docs/DESIGN.md` and specify the exact **Phase or Slice** (e.g., *"Implement Slice 3A (`feat/ndi-audio-receive`) from docs/DESIGN.md"* or *"Execute Phase 4 using parallel workstreams"*), working on the corresponding short-lived branch off `main` (see §7.0).
-2. Always keep `AcidScopeProtocol` free of macOS-only or C-library imports and cross-platform safe across macOS, iOS, Linux, and Windows (`#if canImport(FoundationNetworking)`, `#if canImport(Darwin)` for Apple-only APIs) so `AcidScopeMac`, `AcidScopeMacWidget`, `AcidScopeCLI`, and `AcidScopeiOS` compile cleanly against the exact same API contract.
-3. Run the **Slice / Phase Verification Criteria** at the end of every slice or phase, merge each verified branch via PR to `main` (re-running `./Scripts/generate-project.sh` after switching/rebasing branches that touch `project.yml`) before advancing to dependent slices, and record any deviations or learned build quirks back into `docs/DESIGN.md`.
-
-### Phase 0 Implementation Notes & Build Quirks
-- **`libprojectM` v4.2.0 Required for Custom FBO Rendering:** All `v4.1.x` releases (including `v4.1.4` through `v4.1.8`) lack `projectm_opengl_render_frame_fbo()` and hardcode `glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);`. `Scripts/build-projectm.sh` is pinned to upstream `master` commit `569b46e305eeb7c4c23ba09cd24a471c1e940d90` (v4.2.0 dev, submodule `projectm-eval` at `22fb0cf`) to use native `projectm_opengl_render_frame_fbo(pm, fbo)` with zero local patches.
-- **Flat Umbrella Framework Layout:** `libprojectM.xcframework` copies headers flat into `Versions/A/Headers/` with rewritten `#include "foo.h"` and `umbrella header "projectM.h"` + `module * { export * }` so both SwiftPM and Xcode 26 explicit modules compile cleanly with zero `-Wnon-modular-include-in-framework-module` errors.
-- **NDI Runtime Staging Fallback:** When `/Library/NDI SDK for Apple` is not installed, `Scripts/stage-ndi-sdk.sh` falls back to the Universal (`x86_64`+`arm64`) `libndi.dylib` bundled in NDI Tools (`/Applications/NDI Scan Converter.app/Contents/Frameworks/libndi.dylib`, verified runtime version `6.4.0.2`; falls back to `NDI Virtual Input.app` on older NDI 6.2 installs where it had not yet switched to `libndi_advanced.dylib`), re-ids to `@rpath/libndi.dylib`, and ad-hoc signs. `CNDIBridge` loads it dynamically via `dlopen`/`dlsym` without requiring official SDK headers for Phase 0.
-- **iOS Platform Component Check:** `AcidScopeProtocol` passes strict Swift 6 typechecking against `iPhoneOS26.2.sdk` (`-target arm64-apple-ios17.0`). Full `xcodebuild` for `AcidScopeiOS` requires installing the iOS 26.2 platform component in *Xcode → Settings → Components* (not preinstalled on this machine).
-- **Build Environment Note:** Inside sandboxed shells where `/var/db/xcode_select_link` is unreadable, scripts auto-export `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`. Running `ProjectMSmokeTests` requires `IOSurface` / GPU access outside Seatbelt sandboxing.
-
-### Phase 1 & Phase 2 Implementation Notes
-- **Swift 6 Built-In Atomics:** `LockFreeAudioRingBuffer`, `AudioRouter`, `IOSurfacePool`, `RenderCoordinator`, `DisplaySleepManager`, and `SilenceWatchdog` use Swift 6's standard `Synchronization` module (`Atomic`, `Mutex`) on macOS 15+, requiring zero external SwiftPM packages.
-- **Triple-Buffered `IOSurface` Pool:** `CProjectMBridge` manages 3 `IOSurfaceRef`/FBO slots (`acidscope_pm_render_next_slot`) with a `generation` counter so `IOSurfacePool` rebuilds zero-copy `MTLTexture`s seamlessly on resize while preserving Phase 0 API compatibility.
-- **Core Audio Process Tap Async HAL Cleanup:** `AudioHardwareDestroyAggregateDevice` returns `noErr` immediately while `coreaudiod` removes the destroyed private aggregate device from `kAudioHardwarePropertyDevices` asynchronously (~5–50 ms). `ProcessTapTests` polls up to 500 ms post-`stopAll()` to confirm zero leaked `com.acidscope.tap.aggregate.*` devices across repeated runtime switch cycles.
-- **App Launch:** Build and run `AcidScopeMac` from `AcidScope.xcodeproj` (regenerated via `./Scripts/generate-project.sh`) or via `xcodebuild ... CODE_SIGN_IDENTITY="-" DEVELOPMENT_TEAM="" build && open .../AcidScopeMac.app`. Note: live audio playback verification with Apple Music/Safari and TCC System Audio permission prompts should be exercised interactively on the running app.
-
-### Phase 3 Implementation Notes & Build Quirks
-- **NDI 6 `libndi.dylib` Dynamic ABI Gotchas:**
-  - `libndi.dylib` (6.4.0.2) exports `NDIlib_send_create` (not `NDIlib_send_create_v2`).
-  - Planar Float32 audio FourCC is `'F','L','T','p'` (**lowercase `'p'`**).
-  - `NDIlib_recv_capture_v3` emits `NDIlib_frame_type_source_change = 101` on initial connection in NDI 6.x; `CNDIBridge` maps both `100` (`status_change`) and `101` (`source_change`) — as well as future informational values `>= 100` — to `ACIDSCOPE_NDI_CAPTURE_STATUS_CHANGE` rather than tearing down the receiver as an error.
-  - `acidscope_ndi_initialize()` / `acidscope_ndi_destroy()` are ref-counted so `NDIDiscoveryService`, `NDIAudioReceiveSource`, and `NDIVideoSendSink` can overlap safely.
-- **Zero-Copy GPU Y-Orientation & Rec.709 UYVY:** Verified empirically with `ProjectMOffscreenEngine` + a synthetic top-half green `.milk` shape that `IOSurface` row `0` corresponds to OpenGL bottom (`y = 0`); `MetalUYVYConverter` applies `vSrc = 1.0 - vOut` (with `flipY = true`) and `AspectScalingMode` UV scaling (`.aspectFill`, `.aspectFit` with black bars, `.stretch`) for both UYVY 4:2:2 (Rec.709 Studio Swing `[16, 235]` / `[16, 240]`) and BGRA 4:4:4 output, and composites a compact-strip cached CoreText/CoreGraphics HUD burn-in (including playlist name) using premultiplied-over blending (`hud.rgb + rgb * (1 - hud.a)`) in the same compute pass.
-- **Audio Passthrough & Async Video Buffer Safety:** `RenderCoordinator` loop-drains up to 4 ring-buffer chunks (8,192 frames/tick for 96–192 kHz streams) and invokes `onProcessedPCM` *before* `audioRouter.process(...)` with clean pre-AGC PCM (or zeroed silence when muted). `NDIVideoSendSink` applies configuration asynchronously on `sendQueue` (`onConfigurationApplied` callback + `waitUntilIdle()` helper), submits `NDIlib_send_send_video_async_v2` from a dedicated `submitQueue` (separate from `sendQueue` to prevent deadlocks during `waitForInFlightEncoding()`), guards double-buffer indexing under `senderLock`, emits an initial frame immediately when a published texture exists, and flushes with `NULL` before reallocating buffers or destroying the sender.
-- **NDI Discovery & Multi-Channel Receive:** `AudioEngineManager.updateNDIDiscovery(groups:extraIPs:)` and `AcidScopeAppController` persist and normalize NDI Access Manager groups/extra IPs, exposed in `NetworkPanelView` (on the Network tab), alongside a multi-channel `Channel Pair` offset picker for NDI sources with `> 2` channels. Selecting an NDI source no longer overwrites macOS TCC `audioPermissionStatus`.
-- **Headless Menu-Bar Mode & Mixed-FPS Pacing:** `RenderCoordinator` uses a strict `DispatchSourceTimer` when `displaySyncActive == false` and cancels it immediately when idle/paused (0% GPU/CPU). `AcidScopeAppController.shouldUseDisplaySync` disengages display VSync pacing whenever `ndiVideo.enabled` and either `ndiVideo.fps` exceeds the effective local display refresh rate (min of configured `localVideo.fps` and physical `NSScreen.maximumFramesPerSecond`) or the ratio is non-harmonic (such as `59.94` fps), preventing a lower-refresh display or 60 Hz VSync from throttling or drifting NDI output. `AcidScopeAppDelegate` returns `false` from `applicationShouldTerminateAfterLastWindowClosed(_:)` and manages `ProcessInfo.beginActivity` modes (`[.userInitiated, .latencyCritical]` while streaming vs. `[.userInitiatedAllowingIdleSystemSleep]` in standby). `MenuBarExtra` renders a minimal static template waveform icon (`MenuBarStatusIcon`) and surfaces live streaming/standby/local/idle status and RX receiver count inside the dropdown menu.
-- **Interactive Verification Remaining (`GAP-12`):** Automated tests verify discovery & hot reconfiguration, audio-only & video loopback (`320x180 UYVY` → pause-wake → `640x360 BGRA`), clean pre-AGC passthrough & mute silence, premultiplied HUD burn-in, aspect-fit letterboxing, mixed-FPS pacing logic, and `Match Canvas` persistence. Before merging `Phase3` into `main`, interactively verify against **NDI Test Patterns** (`/Applications/NDI Test Patterns.app`) and **NDI Video Monitor** (`/Applications/NDI Video Monitor.app`) at `1920x1080@60` in both simultaneous and headless (window-closed) modes, and confirm §8.1 Apple Silicon performance budgets.

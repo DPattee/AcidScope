@@ -108,19 +108,22 @@ struct ProtocolCodableTests {
     @Test func presetAudioVideoAuthDTOsRoundTrip() throws {
         let now = Date(timeIntervalSince1970: 1_734_738_000)
         #expect(try roundTrip(PresetSelectRequest(presetId: "p1", transition: .hard)) == PresetSelectRequest(presetId: "p1", transition: .hard))
+        #expect(try roundTrip(PresetStepRequest(transition: .hard)) == PresetStepRequest(transition: .hard))
+        #expect(try roundTrip(PresetStepRequest()) == PresetStepRequest())
         #expect(try roundTrip(PresetRandomRequest(favoritesOnly: true, playlistId: "pl-1", tag: "retro", transition: .soft)) == PresetRandomRequest(favoritesOnly: true, playlistId: "pl-1", tag: "retro", transition: .soft))
-        #expect(try roundTrip(PresetPatchRequest(isFavorite: true, isQuarantined: false, tags: ["retro", "tunnel"])) == PresetPatchRequest(isFavorite: true, isQuarantined: false, tags: ["retro", "tunnel"]))
         #expect(try roundTrip(PresetRescanResponse(totalCount: 15, addedCount: 2)) == PresetRescanResponse(totalCount: 15, addedCount: 2))
         let playlist = PresetPlaylist(id: "pl-1", name: "Warmup", presetIds: ["p1", "p2"], createdAt: now, updatedAt: now)
         #expect(try roundTrip(playlist) == playlist)
-        #expect(try roundTrip(PlaylistCreateRequest(name: "Warmup", presetIds: ["p1"])) == PlaylistCreateRequest(name: "Warmup", presetIds: ["p1"]))
-        #expect(try roundTrip(PlaylistPatchRequest(name: "Main Set", presetIds: ["p2", "p1"])) == PlaylistPatchRequest(name: "Main Set", presetIds: ["p2", "p1"]))
+        let omittedTransition = try decoder.decode(PresetSelectRequest.self, from: Data(#"{"presetId":"alpha-wave"}"#.utf8))
+        #expect(omittedTransition == PresetSelectRequest(presetId: "alpha-wave", transition: .soft))
         #expect(try roundTrip(ActivePlaylistSelectRequest(playlistId: "pl-1")) == ActivePlaylistSelectRequest(playlistId: "pl-1"))
         #expect(try roundTrip(ActivePlaylistSelectRequest(playlistId: nil)) == ActivePlaylistSelectRequest(playlistId: nil))
         #expect(try roundTrip(TagSummary(tag: "retro", count: 4)) == TagSummary(tag: "retro", count: 4))
-        #expect(try roundTrip(PlaybackPatchRequest(isPresetLocked: true, hardCutSensitivity: 2.8, hardCutDurationSec: 15.0, meshWidth: 48)) == PlaybackPatchRequest(isPresetLocked: true, hardCutSensitivity: 2.8, hardCutDurationSec: 15.0, meshWidth: 48))
-        #expect(try roundTrip(AudioSourceSelectRequest(type: .appTap, identifier: "com.apple.Music", channelOffset: 0)) == AudioSourceSelectRequest(type: .appTap, identifier: "com.apple.Music", channelOffset: 0))
-        #expect(try roundTrip(AudioSettingsPatchRequest(gainDb: -3.5, agcEnabled: false, isMuted: true)) == AudioSettingsPatchRequest(gainDb: -3.5, agcEnabled: false, isMuted: true))
+        #expect(try roundTrip(PlaybackPatchRequest(isPaused: false, isPresetLocked: true, isShuffled: true, presetDurationSec: 30.0, softCutDurationSec: 2.5, beatSensitivity: 1.4)) == PlaybackPatchRequest(isPaused: false, isPresetLocked: true, isShuffled: true, presetDurationSec: 30.0, softCutDurationSec: 2.5, beatSensitivity: 1.4))
+        #expect(try roundTrip(AudioMuteRequest(isMuted: true)) == AudioMuteRequest(isMuted: true))
+        #expect(try roundTrip(AudioMuteRequest(isMuted: false)) == AudioMuteRequest(isMuted: false))
+        #expect(try roundTrip(VisualizerLifecycleRequest(local: true, ndi: false)) == VisualizerLifecycleRequest(local: true, ndi: false))
+        #expect(try roundTrip(VisualizerLifecycleRequest()) == VisualizerLifecycleRequest())
         let bandSettings = AudioSettings(
             gainDb: 2.0,
             agcEnabled: true,
@@ -130,15 +133,6 @@ struct ProtocolCodableTests {
             trebleSensitivity: 2.4
         )
         #expect(try roundTrip(bandSettings) == bandSettings)
-        let bandPatch = AudioSettingsPatchRequest(
-            gainDb: -1.5,
-            agcEnabled: true,
-            isMuted: false,
-            bassSensitivity: 1.5,
-            midSensitivity: 0.9,
-            trebleSensitivity: 2.1
-        )
-        #expect(try roundTrip(bandPatch) == bandPatch)
         let legacyAudioSettingsJSON = """
         {
           "gainDb": 1.5,
@@ -148,8 +142,6 @@ struct ProtocolCodableTests {
         """
         let decodedLegacyAudio = try decoder.decode(AudioSettings.self, from: Data(legacyAudioSettingsJSON.utf8))
         #expect(decodedLegacyAudio == AudioSettings(gainDb: 1.5, agcEnabled: false, isMuted: true, bassSensitivity: 1.0, midSensitivity: 1.0, trebleSensitivity: 1.0))
-        #expect(try roundTrip(LocalVideoPatchRequest(enabled: true, mode: .fullscreen, displayId: "1", hudMode: .always, fps: 120)) == LocalVideoPatchRequest(enabled: true, mode: .fullscreen, displayId: "1", hudMode: .always, fps: 120))
-        #expect(try roundTrip(NDIVideoPatchRequest(enabled: true, streamName: "Stage", width: 1920, height: 1080, fps: 60, pixelFormat: .bgra, includeAudio: false)) == NDIVideoPatchRequest(enabled: true, streamName: "Stage", width: 1920, height: 1080, fps: 60, pixelFormat: .bgra, includeAudio: false))
         #expect(try roundTrip(PairingRequest(pin: "123456", clientName: "iPhone", clientType: .ios)) == PairingRequest(pin: "123456", clientName: "iPhone", clientType: .ios))
         #expect(try roundTrip(PairingResponse(clientId: "c1", token: "tok", serverId: "s1", serverName: "Mac")) == PairingResponse(clientId: "c1", token: "tok", serverId: "s1", serverName: "Mac"))
         #expect(try roundTrip(ClientInfo(clientId: "c1", clientName: "CLI", clientType: .cli, createdAt: now, lastSeenAt: now)) == ClientInfo(clientId: "c1", clientName: "CLI", clientType: .cli, createdAt: now, lastSeenAt: now))

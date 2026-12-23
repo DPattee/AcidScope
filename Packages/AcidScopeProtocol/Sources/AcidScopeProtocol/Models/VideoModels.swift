@@ -115,61 +115,12 @@ public struct VideoState: Codable, Equatable, Sendable {
     }
 }
 
-public struct LocalVideoPatchRequest: Codable, Equatable, Sendable {
-    public let enabled: Bool?
-    public let mode: LocalDisplayMode?
-    public let displayId: String?
-    public let hudMode: HUDMode?
-    public let fps: Int?
+public struct VisualizerLifecycleRequest: Codable, Equatable, Sendable {
+    public let local: Bool?
+    public let ndi: Bool?
 
-    public init(
-        enabled: Bool? = nil,
-        mode: LocalDisplayMode? = nil,
-        displayId: String? = nil,
-        hudMode: HUDMode? = nil,
-        fps: Int? = nil
-    ) {
-        self.enabled = enabled
-        self.mode = mode
-        self.displayId = displayId
-        self.hudMode = hudMode
-        self.fps = fps
-    }
-}
-
-public struct NDIVideoPatchRequest: Codable, Equatable, Sendable {
-    public let enabled: Bool?
-    public let streamName: String?
-    public let groups: String?
-    public let width: Int?
-    public let height: Int?
-    public let fps: Double?
-    public let pixelFormat: NDIPixelFormat?
-    public let includeAudio: Bool?
-    public let hudBurnIn: Bool?
-    public let pauseWhenNoReceivers: Bool?
-
-    public init(
-        enabled: Bool? = nil,
-        streamName: String? = nil,
-        groups: String? = nil,
-        width: Int? = nil,
-        height: Int? = nil,
-        fps: Double? = nil,
-        pixelFormat: NDIPixelFormat? = nil,
-        includeAudio: Bool? = nil,
-        hudBurnIn: Bool? = nil,
-        pauseWhenNoReceivers: Bool? = nil
-    ) {
-        self.enabled = enabled
-        self.streamName = streamName
-        self.groups = groups
-        self.width = width
-        self.height = height
-        self.fps = fps
-        self.pixelFormat = pixelFormat
-        self.includeAudio = includeAudio
-        self.hudBurnIn = hudBurnIn
-        self.pauseWhenNoReceivers = pauseWhenNoReceivers
+    public init(local: Bool? = nil, ndi: Bool? = nil) {
+        self.local = local
+        self.ndi = ndi
     }
 }

@@ -13,7 +13,9 @@ let package = Package(
         .library(name: "AcidScopeControl", targets: ["AcidScopeControl"])
     ],
     dependencies: [
-        .package(path: "../AcidScopeProtocol")
+        .package(path: "../AcidScopeProtocol"),
+        .package(url: "https://github.com/hummingbird-project/hummingbird.git", from: "2.0.0"),
+        .package(url: "https://github.com/hummingbird-project/hummingbird-websocket.git", from: "2.0.0")
     ],
     targets: [
         .binaryTarget(
@@ -61,7 +63,9 @@ let package = Package(
                 .linkedFramework("Metal"),
                 .linkedFramework("MetalKit"),
                 .linkedFramework("IOKit"),
-                .linkedFramework("AppKit")
+                .linkedFramework("AppKit"),
+                .linkedFramework("ImageIO"),
+                .linkedFramework("UniformTypeIdentifiers")
             ]
         ),
         .target(
@@ -74,7 +78,14 @@ let package = Package(
         ),
         .target(
             name: "AcidScopeControl",
-            dependencies: ["AcidScopeProtocol", "AcidScopeAudio", "AcidScopeRender", "AcidScopePresets"],
+            dependencies: [
+                "AcidScopeProtocol",
+                "AcidScopeAudio",
+                "AcidScopeRender",
+                "AcidScopePresets",
+                .product(name: "Hummingbird", package: "hummingbird"),
+                .product(name: "HummingbirdWebSocket", package: "hummingbird-websocket")
+            ],
             path: "Sources/AcidScopeControl",
             linkerSettings: [
                 .linkedFramework("AppKit"),
