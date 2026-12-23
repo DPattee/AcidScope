@@ -178,6 +178,86 @@ struct AuthManagerTests {
         #expect(events.values == [true, false])
         #expect(await auth.currentPairingSession() == nil)
     }
+
+    @Test func appGroupCandidatesNormalizeDeduplicateAndFilterPlaceholders() {
+        let candidates = FileLocalAuthTokenStore.appGroupCandidates(
+            entitlementGroups: [
+                "$(TeamIdentifierPrefix)com.acidscope.shared",
+                " ABCDE12345.com.acidscope.shared ",
+                "",
+                "group.com.acidscope.shared"
+            ],
+            teamIdentifierPrefix: "ABCDE12345"
+        )
+        #expect(candidates == [
+            "ABCDE12345.com.acidscope.shared",
+            "group.com.acidscope.shared"
+        ])
+
+        let withPlaceholderPrefix = FileLocalAuthTokenStore.appGroupCandidates(
+            entitlementGroups: [],
+            teamIdentifierPrefix: "$(TeamIdentifierPrefix)"
+        )
+        #expect(withPlaceholderPrefix == ["group.com.acidscope.shared"])
+
+        let withDottedPrefix = FileLocalAuthTokenStore.appGroupCandidates(
+            entitlementGroups: ["TEAM99999.custom.shared"],
+            teamIdentifierPrefix: "TEAM99999."
+        )
+        #expect(withDottedPrefix == [
+            "TEAM99999.custom.shared",
+            "TEAM99999.com.acidscope.shared",
+            "group.com.acidscope.shared"
+        ])
+    }
+
+    @Test func localTokenOnlyAuthenticatesOnLoopbackWhilePairedTokensWorkEverywhere() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("acidscope-auth-loopback-\(UUID().uuidString)", isDirectory: true)
+        let storageURL = tempDir.appendingPathComponent("paired-clients.json")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let auth = AuthManager(serverId: "srv-loop", serverName: "Loop Mac", storageURL: storageURL)
+        await auth.setLocalToken("local-secret-token")
+
+        let t0 = Date(timeIntervalSince1970: 1_750_000_000)
+        #expect(await auth.authenticate(bearerToken: "local-secret-token", isLoopback: true, now: t0) == .local)
+        #expect(await auth.authenticate(bearerToken: "local-secret-token", isLoopback: false, now: t0) == nil)
+
+        let session = await auth.startPairingSession(now: t0)
+        let paired = try await auth.pair(
+            request: PairingRequest(pin: session.pin, clientName: "LAN iPhone", clientType: .ios),
+            now: t0
+        )
+
+        if case .paired(let info) = await auth.authenticate(bearerToken: paired.token, isLoopback: true, now: t0) {
+            #expect(info.clientId == paired.clientId)
+        } else {
+            Issue.record("Expected paired token to authenticate on loopback")
+        }
+
+        if case .paired(let info) = await auth.authenticate(bearerToken: paired.token, isLoopback: false, now: t0) {
+            #expect(info.clientId == paired.clientId)
+        } else {
+            Issue.record("Expected paired token to authenticate on non-loopback")
+        }
+    }
+
+    @Test func loopbackIPCheckMatchesOnlyLoopbackAddresses() {
+        #expect(ControlAPIServer.isLoopbackIP("127.0.0.1") == true)
+        #expect(ControlAPIServer.isLoopbackIP("127.1.2.3") == true)
+        #expect(ControlAPIServer.isLoopbackIP("::1") == true)
+        #expect(ControlAPIServer.isLoopbackIP("0:0:0:0:0:0:0:1") == true)
+        #expect(ControlAPIServer.isLoopbackIP("::ffff:127.0.0.1") == true)
+        #expect(ControlAPIServer.isLoopbackIP("::FFFF:127.0.0.1") == true)
+
+        #expect(ControlAPIServer.isLoopbackIP(nil) == false)
+        #expect(ControlAPIServer.isLoopbackIP("") == false)
+        #expect(ControlAPIServer.isLoopbackIP("192.168.1.42") == false)
+        #expect(ControlAPIServer.isLoopbackIP("10.0.0.5") == false)
+        #expect(ControlAPIServer.isLoopbackIP("fe80::1") == false)
+        #expect(ControlAPIServer.isLoopbackIP("::ffff:192.168.1.42") == false)
+    }
 }
 
 private final class EventBox: @unchecked Sendable {

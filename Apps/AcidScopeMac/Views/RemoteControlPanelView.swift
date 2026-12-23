@@ -227,6 +227,7 @@ struct RemoteControlPanelView: View {
                     .tint(palette.accent)
                     .foregroundStyle(palette.accentForeground)
                     .controlSize(.small)
+                    .disabled(!controller.isControlServerRunning)
 
                     if controller.activePairingSession != nil {
                         Button("Cancel") {
@@ -242,6 +243,20 @@ struct RemoteControlPanelView: View {
                             .font(.caption)
                             .foregroundStyle(palette.warning)
                     }
+                }
+
+                if controller.remoteControlSettings.localhostOnly {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(palette.warning)
+                        Text("Localhost Only (127.0.0.1) is enabled. Remote LAN and iOS devices cannot reach the pairing QR code or manual host until you disable Localhost Only and click Apply & Restart.")
+                            .font(.caption)
+                            .foregroundStyle(palette.primaryText)
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(palette.warning.opacity(0.14))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
                 }
 
                 if let session = controller.activePairingSession {

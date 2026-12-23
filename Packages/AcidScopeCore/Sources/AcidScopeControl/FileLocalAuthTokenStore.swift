@@ -130,13 +130,63 @@ public actor FileLocalAuthTokenStore: LocalAuthTokenStore {
         try fm.setAttributes([.posixPermissions: permissions], ofItemAtPath: url.path)
     }
 
+    static func appGroupCandidates(entitlementGroups: [String], teamIdentifierPrefix: String?) -> [String] {
+        var result: [String] = []
+        var seen: Set<String> = []
+
+        func appendCandidate(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !trimmed.contains("$(") else { return }
+            if seen.insert(trimmed).inserted {
+                result.append(trimmed)
+            }
+        }
+
+        for group in entitlementGroups {
+            appendCandidate(group)
+        }
+
+        if let prefix = teamIdentifierPrefix?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !prefix.isEmpty,
+           !prefix.contains("$(") {
+            let normalizedPrefix = prefix.hasSuffix(".") ? prefix : "\(prefix)."
+            appendCandidate("\(normalizedPrefix)com.acidscope.shared")
+        }
+
+        appendCandidate("group.com.acidscope.shared")
+        return result
+    }
+
+    private static func currentAppGroupEntitlements() -> [String] {
+        var selfCode: SecCode?
+        guard SecCodeCopySelf([], &selfCode) == errSecSuccess, let selfCode else {
+            return []
+        }
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(selfCode, [], &staticCode) == errSecSuccess, let staticCode else {
+            return []
+        }
+        var infoCF: CFDictionary?
+        let status = SecCodeCopySigningInformation(
+            staticCode,
+            SecCSFlags(rawValue: kSecCSSigningInformation),
+            &infoCF
+        )
+        guard status == errSecSuccess,
+              let info = infoCF as? [String: Any],
+              let entitlements = info[kSecCodeInfoEntitlementsDict as String] as? [String: Any],
+              let groups = entitlements["com.apple.security.application-groups"] as? [String] else {
+            return []
+        }
+        return groups
+    }
+
     private static func defaultAppGroupDirectory() -> URL? {
         let entitlementsPrefix = Bundle.main.object(forInfoDictionaryKey: "TeamIdentifierPrefix") as? String
-        var candidates: [String] = []
-        if let entitlementsPrefix, !entitlementsPrefix.isEmpty {
-            candidates.append("\(entitlementsPrefix)com.acidscope.shared")
-        }
-        candidates.append("group.com.acidscope.shared")
+        let candidates = appGroupCandidates(
+            entitlementGroups: currentAppGroupEntitlements(),
+            teamIdentifierPrefix: entitlementsPrefix
+        )
         for groupID in candidates {
             if let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupID) {
                 return url

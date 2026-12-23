@@ -1791,8 +1791,13 @@ public final class AcidScopeAppController {
         controlServerTask?.cancel()
         controlServerTask = nil
         bonjourAdvertiser.stop()
-        guard let server = controlAPIServer else { return }
+        let auth = authManager
+        guard let server = controlAPIServer else {
+            Task { await auth.cancelPairingSession() }
+            return
+        }
         controlServerTask = Task { @MainActor [weak self] in
+            await auth.cancelPairingSession()
             await server.stop()
             self?.isControlServerRunning = false
             self?.controlServerBoundPort = nil
@@ -1803,6 +1808,7 @@ public final class AcidScopeAppController {
         controlServerTask?.cancel()
         controlServerTask = nil
         bonjourAdvertiser.stop()
+        await authManager.cancelPairingSession()
         await controlAPIServer?.stop()
         isControlServerRunning = false
         controlServerBoundPort = nil

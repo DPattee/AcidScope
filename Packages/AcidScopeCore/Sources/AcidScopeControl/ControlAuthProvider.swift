@@ -26,10 +26,16 @@ public enum AuthenticatedClient: Equatable, Sendable {
 /// in localhost-only mode before Slice 4B introduces `AuthManager` and Bonjour.
 public protocol ControlAuthProvider: Sendable {
     var authRequired: Bool { get }
-    func authenticate(bearerToken: String) async -> AuthenticatedClient?
+    func authenticate(bearerToken: String, isLoopback: Bool) async -> AuthenticatedClient?
     func pair(request: PairingRequest) async throws -> PairingResponse
     func listClients() async -> [ClientInfo]
     func revokeClient(id: String) async -> Bool
+}
+
+public extension ControlAuthProvider {
+    func authenticate(bearerToken: String) async -> AuthenticatedClient? {
+        await authenticate(bearerToken: bearerToken, isLoopback: true)
+    }
 }
 
 /// Default Slice 4A auth provider used when full PIN/Bearer authentication is not yet wired.
@@ -38,7 +44,7 @@ public struct LocalDevelopmentAuthProvider: ControlAuthProvider {
 
     public init() {}
 
-    public func authenticate(bearerToken: String) async -> AuthenticatedClient? {
+    public func authenticate(bearerToken: String, isLoopback: Bool) async -> AuthenticatedClient? {
         .local
     }
 

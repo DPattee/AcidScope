@@ -278,17 +278,17 @@ public actor AuthManager: ControlAuthProvider {
 
     // MARK: - Bearer Verification & Client Management
 
-    public func authenticate(bearerToken: String) async -> AuthenticatedClient? {
-        authenticate(bearerToken: bearerToken, now: Date())
+    public func authenticate(bearerToken: String, isLoopback: Bool) async -> AuthenticatedClient? {
+        authenticate(bearerToken: bearerToken, isLoopback: isLoopback, now: Date())
     }
 
-    public func authenticate(bearerToken: String, now: Date) -> AuthenticatedClient? {
+    public func authenticate(bearerToken: String, isLoopback: Bool = true, now: Date) -> AuthenticatedClient? {
         let trimmed = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
         let candidateHash = Self.sha256Hex(trimmed)
 
-        if let localHash = localTokenHashHex, Self.constantTimeEqual(candidateHash, localHash) {
+        if isLoopback, let localHash = localTokenHashHex, Self.constantTimeEqual(candidateHash, localHash) {
             return .local
         }
 

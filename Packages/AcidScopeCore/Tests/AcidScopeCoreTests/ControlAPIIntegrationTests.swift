@@ -537,4 +537,93 @@ struct ControlAPIIntegrationTests {
             }
         }
     }
+
+    @Test func localTokenIsRejectedOnNonLoopbackPeerWhilePairedTokenSucceeds() async throws {
+        let suiteName = "com.acidscope.tests.api.lan.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            throw NSError(domain: "Test", code: 1)
+        }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("acidscope-api-lan-\(UUID().uuidString)", isDirectory: true)
+        let storeURL = tempDir.appendingPathComponent("preset-library.json")
+        let authURL = tempDir.appendingPathComponent("paired-clients.json")
+        let tokenURL = tempDir.appendingPathComponent("local.token")
+        let appGroupDir = tempDir.appendingPathComponent("appgroup", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let tokenStore = FileLocalAuthTokenStore(localTokenURL: tokenURL, appGroupDirectory: appGroupDir)
+        let controller = AcidScopeAppController(
+            userDefaults: defaults,
+            presetStoreURL: storeURL,
+            autoStartControlServer: false,
+            authStorageURL: authURL,
+            tokenStore: tokenStore
+        )
+
+        var rcSettings = controller.remoteControlSettings
+        rcSettings.enabled = true
+        rcSettings.localhostOnly = false
+        rcSettings.bonjourEnabled = false
+        rcSettings.port = 8765
+        rcSettings.serverName = "LAN Auth Test Mac"
+        controller.updateRemoteControlSettings(rcSettings, restartIfNeeded: false)
+
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        guard let boundPort = await controller.startControlServerAsync(overridePort: 0),
+              let localToken = await tokenStore.currentToken() else {
+            Issue.record("Failed to start LAN test server")
+            return
+        }
+        defer {
+            Task { await controller.stopControlServerAsync() }
+        }
+
+        // Loopback access succeeds with localToken
+        let loopbackClient = AcidScopeAPIClient(
+            baseURL: URL(string: "http://127.0.0.1:\(boundPort)")!,
+            bearerToken: localToken
+        )
+        let loopbackState = try await loopbackClient.getState()
+        #expect(loopbackState.serverId == controller.serverId)
+
+        let lanIP = LocalNetworkAddressResolver.primaryLANIPv4()
+        guard !ControlAPIServer.isLoopbackIP(lanIP) else {
+            return
+        }
+
+        let lanBaseURL = URL(string: "http://\(lanIP):\(boundPort)")!
+        let lanLocalClient = AcidScopeAPIClient(baseURL: lanBaseURL, bearerToken: localToken)
+        do {
+            _ = try await lanLocalClient.getState()
+            Issue.record("Expected 401 for localToken over non-loopback LAN IP \(lanIP)")
+        } catch let error as AcidScopeClientError {
+            if case .unauthorized = error { } else { Issue.record("Expected unauthorized, got \(error)") }
+        }
+
+        // WebSocket upgrade with localToken over LAN IP must also be rejected with 401
+        var wsReq = URLRequest(url: lanBaseURL.appendingPathComponent("api/v1/ws"))
+        wsReq.setValue("Bearer \(localToken)", forHTTPHeaderField: "Authorization")
+        wsReq.setValue("websocket", forHTTPHeaderField: "Upgrade")
+        wsReq.setValue("Upgrade", forHTTPHeaderField: "Connection")
+        wsReq.setValue("13", forHTTPHeaderField: "Sec-WebSocket-Version")
+        wsReq.setValue("dGhlIHNhbXBsZSBub25jZQ==", forHTTPHeaderField: "Sec-WebSocket-Key")
+        let (_, wsResp) = try await URLSession.shared.data(for: wsReq)
+        #expect((wsResp as? HTTPURLResponse)?.statusCode == 401)
+
+        // Paired client token succeeds over LAN IP
+        let anonLANClient = AcidScopeAPIClient(baseURL: lanBaseURL, bearerToken: nil)
+        let session = await controller.authManager.startPairingSession()
+        let pairResp = try await anonLANClient.pair(
+            PairingRequest(pin: session.pin, clientName: "LAN Paired Client", clientType: .ios)
+        )
+        let pairedLANClient = AcidScopeAPIClient(baseURL: lanBaseURL, bearerToken: pairResp.token)
+        let lanState = try await pairedLANClient.getState()
+        #expect(lanState.serverId == controller.serverId)
+
+        await controller.stopControlServerAsync()
+    }
 }
