@@ -47,8 +47,6 @@ struct AudioPanelView: View {
     @Environment(\.colorScheme) private var systemColorScheme
     @State private var channelOffset: Int = 0
     @State private var ndiChannelOffset: Int = 0
-    @State private var ndiGroupsDraft: String = ""
-    @State private var ndiExtraIPsDraft: String = ""
 
     private var effectiveSelectedTab: AudioSourceTab {
         selectedSourceTab
@@ -350,8 +348,6 @@ struct AudioPanelView: View {
             } else if controller.activeAudioSource.type == .ndi {
                 ndiChannelOffset = controller.activeAudioSource.channelOffset
             }
-            ndiGroupsDraft = controller.ndiDiscoveryGroups ?? ""
-            ndiExtraIPsDraft = controller.ndiDiscoveryExtraIPs ?? ""
         }
         .onChange(of: controller.activeAudioSource.channelOffset) { _, newOffset in
             if controller.activeAudioSource.type == .inputDevice && channelOffset != newOffset {
@@ -391,18 +387,6 @@ struct AudioPanelView: View {
         .onChange(of: activeNDIChannelCount) { _, newCount in
             if newCount > 0 && ndiChannelOffset >= newCount {
                 ndiChannelOffset = 0
-            }
-        }
-        .onChange(of: controller.ndiDiscoveryGroups) { _, newValue in
-            let next = newValue ?? ""
-            if ndiGroupsDraft != next {
-                ndiGroupsDraft = next
-            }
-        }
-        .onChange(of: controller.ndiDiscoveryExtraIPs) { _, newValue in
-            let next = newValue ?? ""
-            if ndiExtraIPsDraft != next {
-                ndiExtraIPsDraft = next
             }
         }
     }
@@ -704,45 +688,6 @@ struct AudioPanelView: View {
                     .buttonStyle(.plain)
                 }
             }
-
-            Divider()
-                .overlay(palette.bezel.opacity(0.6))
-
-            DisclosureGroup("Discovery Settings") {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("Groups")
-                            .font(.caption)
-                            .foregroundStyle(palette.secondaryText)
-                            .frame(width: 72, alignment: .leading)
-                        TextField("Default (public)", text: $ndiGroupsDraft)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.caption)
-                    }
-                    HStack {
-                        Text("Extra IPs")
-                            .font(.caption)
-                            .foregroundStyle(palette.secondaryText)
-                            .frame(width: 72, alignment: .leading)
-                        TextField("e.g. 192.168.1.50, 10.0.0.12", text: $ndiExtraIPsDraft)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.caption)
-                    }
-                    HStack {
-                        Text("Comma-separated NDI groups or unicast host IPs.")
-                            .font(.caption2)
-                            .foregroundStyle(palette.secondaryText)
-                        Spacer()
-                        Button("Apply") {
-                            controller.updateNDIDiscovery(groups: ndiGroupsDraft, extraIPs: ndiExtraIPsDraft)
-                        }
-                        .controlSize(.small)
-                    }
-                }
-                .padding(.top, 4)
-            }
-            .font(.caption)
-            .foregroundStyle(palette.secondaryText)
         }
     }
 

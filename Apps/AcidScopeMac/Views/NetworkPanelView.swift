@@ -75,7 +75,7 @@ struct NetworkPanelView: View {
                             }
 
                             HStack(spacing: 8) {
-                                Text("NDI Audio")
+                                Text("NDI Input")
                                     .font(.caption)
                                     .foregroundStyle(palette.secondaryText)
                                     .frame(width: 72, alignment: .leading)

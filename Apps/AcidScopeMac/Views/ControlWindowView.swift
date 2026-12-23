@@ -126,7 +126,7 @@ struct ControlWindowView: View {
                             controller.toggleFavorite()
                         }
                         Spacer()
-                        Button(controller.isVisualizerOpen ? "Hide Visualizer" : "Open Visualizer") {
+                        Button(controller.isVisualizerOpen ? "Hide Visualizer" : "Show Visualizer") {
                             controller.setVisualizerOpen(!controller.isVisualizerOpen)
                         }
                         .buttonStyle(.borderedProminent)
