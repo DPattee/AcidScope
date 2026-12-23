@@ -256,6 +256,11 @@ struct AudioPanelView: View {
                             )
                         }
                         .padding(.top, 2)
+
+                        Text("Gain, AGC, and band sliders affect visualizer reactivity only; NDI audio output stays clean (respects Mute).")
+                            .font(.caption2)
+                            .foregroundStyle(palette.secondaryText)
+                            .padding(.top, 2)
                     }
                     .padding(6)
                 }

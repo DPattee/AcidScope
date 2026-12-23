@@ -558,6 +558,7 @@ struct OutputsPanelView: View {
                         }
                     }
                 ))
+                .help("Streams clean pre-filter stereo audio alongside NDI video (respects Mute; ignores Gain, AGC, and band sliders).")
                 Toggle("Include HUD", isOn: Binding(
                     get: { controller.ndiVideo.hudBurnIn },
                     set: { val in
