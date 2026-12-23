@@ -257,7 +257,7 @@ public final class NDIVideoSendSink: @unchecked Sendable {
         }
     }
 
-    /// Lock-free ingestion of post-`AudioRouter` interleaved stereo PCM from the GL render thread.
+    /// Lock-free ingestion of clean pre-AGC / pre-`AudioRouter` interleaved stereo PCM (or silence when muted) from the GL render thread.
     public func submitProcessedAudio(
         interleavedStereo: UnsafePointer<Float>,
         frameCount: Int,
