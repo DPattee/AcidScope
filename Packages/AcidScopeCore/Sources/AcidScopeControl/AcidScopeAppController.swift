@@ -835,6 +835,7 @@ public final class AcidScopeAppController {
             }
             lastError = nil
             persistAppSettings()
+            triggerHUDToast()
         } catch {
             activeAudioSource = audioEngine.activeSource
             audioPermissionStatus = audioEngine.permissionStatus
@@ -851,9 +852,13 @@ public final class AcidScopeAppController {
             midSensitivity: settings.midSensitivity.isFinite ? min(max(settings.midSensitivity, 0.0), 3.0) : 1.0,
             trebleSensitivity: settings.trebleSensitivity.isFinite ? min(max(settings.trebleSensitivity, 0.0), 3.0) : 1.0
         )
+        let muteChanged = (audioSettings.isMuted != clamped.isMuted)
         audioSettings = clamped
         audioEngine.updateSettings(clamped)
         persistAppSettings()
+        if muteChanged {
+            triggerHUDToast()
+        }
     }
 
     public func updateAudioSettings(_ transform: (AudioSettings) -> AudioSettings) {
@@ -871,7 +876,6 @@ public final class AcidScopeAppController {
                 trebleSensitivity: current.trebleSensitivity
             )
         }
-        triggerHUDToast()
     }
 
     // MARK: - Video & Displays

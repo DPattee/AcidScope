@@ -1,9 +1,9 @@
 import AcidScopePresets
 import AcidScopeProtocol
-import AcidScopeRender
 import Foundation
 import Testing
 @testable import AcidScopeControl
+@testable import AcidScopeRender
 
 @MainActor
 struct AppControllerSettingsTests {
@@ -395,5 +395,58 @@ struct AppControllerSettingsTests {
 
         controller2.setNDIMatchCanvasResolution(false)
         #expect(controller2.ndiMatchCanvasResolution == false)
+    }
+
+    @Test func hudBurnInSyncsOnMuteUpdateAudioSettingsAndInputDeviceSelect() {
+        let suiteName = "com.acidscope.tests.hudsync.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            Issue.record("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let controller = AcidScopeAppController(userDefaults: defaults)
+        defer { controller.shutdown() }
+
+        controller.setHUDMode(.always)
+        controller.updateNDIVideo { current in
+            NDIVideoState(
+                enabled: false,
+                streamName: current.streamName,
+                groups: current.groups,
+                width: current.width,
+                height: current.height,
+                fps: current.fps,
+                pixelFormat: current.pixelFormat,
+                includeAudio: current.includeAudio,
+                hudBurnIn: true,
+                pauseWhenNoReceivers: current.pauseWhenNoReceivers,
+                receiverCount: 0
+            )
+        }
+
+        let toastBeforeMute = controller.presetToastID
+        controller.updateAudioSettings(AudioSettings(gainDb: 0.0, agcEnabled: true, isMuted: true))
+        #expect(controller.presetToastID == toastBeforeMute + 1)
+        #expect(controller.ndiVideoSink?.currentHUDState?.isMuted == true)
+
+        // Non-mute audio update must not re-pulse HUD toast
+        controller.updateAudioSettings(AudioSettings(gainDb: 6.0, agcEnabled: true, isMuted: true))
+        #expect(controller.presetToastID == toastBeforeMute + 1)
+        #expect(controller.ndiVideoSink?.currentHUDState?.isMuted == true)
+
+        controller.updateAudioSettings(AudioSettings(gainDb: 6.0, agcEnabled: true, isMuted: false))
+        #expect(controller.presetToastID == toastBeforeMute + 2)
+        #expect(controller.ndiVideoSink?.currentHUDState?.isMuted == false)
+
+        controller.refreshAudioDevices()
+        if let firstDevice = controller.audioDevices.first {
+            let toastBeforeInput = controller.presetToastID
+            controller.selectInputDevice(uid: firstDevice.uid, channelOffset: 0)
+            if controller.lastError == nil {
+                #expect(controller.presetToastID == toastBeforeInput + 1)
+                #expect(controller.ndiVideoSink?.currentHUDState?.audioSourceName == controller.activeAudioSource.displayName)
+            }
+        }
     }
 }

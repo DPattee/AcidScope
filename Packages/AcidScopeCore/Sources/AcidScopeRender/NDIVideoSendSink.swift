@@ -82,6 +82,10 @@ public final class NDIVideoSendSink: @unchecked Sendable {
         configBox.withLock { $0.sentInitialFrame }
     }
 
+    var currentHUDState: NDIHUDBurnInState? {
+        configBox.withLock { $0.hudState }
+    }
+
     public static func estimatedBandwidthMbps(for config: NDIVideoState) -> Double {
         let pixelsPerSec = Double(max(2, config.width & ~1)) * Double(max(2, config.height)) * max(1.0, config.fps)
         // Conservative empirical estimates matching NDI SpeedHQ compression:
