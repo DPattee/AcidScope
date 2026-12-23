@@ -1,9 +1,9 @@
 import AcidScopePresets
 import AcidScopeProtocol
-import AcidScopeRender
 import Foundation
 import Testing
 @testable import AcidScopeControl
+@testable import AcidScopeRender
 
 @MainActor
 struct AppControllerSettingsTests {
@@ -33,15 +33,31 @@ struct AppControllerSettingsTests {
                 meshHeight: 72
             )
         }
-        controller1.updateAudioSettings(AudioSettings(gainDb: 5.5, agcEnabled: false, isMuted: true))
+        controller1.updateAudioSettings(AudioSettings(gainDb: 5.5, agcEnabled: false, isMuted: true, bassSensitivity: 1.6, midSensitivity: 0.8, trebleSensitivity: 2.2))
         controller1.setRenderResolutionPreset(.qhd1440)
         controller1.aspectScalingMode = .aspectFit
         controller1.setHUDMode(.always)
         controller1.setHUDDuration(7.5)
-        controller1.setHUDScanlinesEnabled(false)
         controller1.setTargetFPS(120)
+        controller1.updateNDIVideo { _ in
+            NDIVideoState(
+                enabled: true,
+                streamName: "Studio Visualizer",
+                groups: "Public,Stage",
+                width: 2560,
+                height: 1440,
+                fps: 59.94,
+                pixelFormat: .bgra,
+                includeAudio: true,
+                hudBurnIn: true,
+                pauseWhenNoReceivers: false,
+                receiverCount: 3
+            )
+        }
+        defer { controller1.shutdown() }
 
         let controller2 = AcidScopeAppController(userDefaults: defaults)
+        defer { controller2.shutdown() }
         #expect(controller2.themeMode == .outrun)
         #expect(controller2.appearanceMode == .light)
         // isPaused resets to false on launch so visualizer does not boot frozen
@@ -57,13 +73,29 @@ struct AppControllerSettingsTests {
         #expect(controller2.playback.meshWidth == 96)
         #expect(controller2.playback.meshHeight == 72)
         #expect(controller2.presetManager.isShuffled == true)
-        #expect(controller2.audioSettings == AudioSettings(gainDb: 5.5, agcEnabled: false, isMuted: true))
+        #expect(controller2.audioSettings == AudioSettings(gainDb: 5.5, agcEnabled: false, isMuted: true, bassSensitivity: 1.6, midSensitivity: 0.8, trebleSensitivity: 2.2))
+        controller2.toggleMute()
+        #expect(controller2.audioSettings.isMuted == false)
+        #expect(controller2.audioSettings.bassSensitivity == 1.6)
+        #expect(controller2.audioSettings.midSensitivity == 0.8)
+        #expect(controller2.audioSettings.trebleSensitivity == 2.2)
         #expect(controller2.renderResolutionPreset == .qhd1440)
         #expect(controller2.aspectScalingMode == .aspectFit)
         #expect(controller2.localVideo.hudMode == .always)
         #expect(controller2.hudDurationSec == 7.5)
-        #expect(controller2.hudScanlinesEnabled == false)
         #expect(controller2.localVideo.fps == 120)
+        #expect(controller2.ndiVideo.enabled == true)
+        #expect(controller2.ndiVideo.streamName == "Studio Visualizer")
+        #expect(controller2.ndiVideo.groups == "Public,Stage")
+        #expect(controller2.ndiVideo.width == 2560)
+        #expect(controller2.ndiVideo.height == 1440)
+        #expect(controller2.ndiVideo.fps == 59.94)
+        #expect(controller2.ndiVideo.pixelFormat == .bgra)
+        #expect(controller2.ndiVideo.includeAudio == true)
+        #expect(controller2.ndiVideo.hudBurnIn == true)
+        #expect(controller2.ndiVideo.pauseWhenNoReceivers == false)
+        // receiverCount always resets to 0 on restore
+        #expect(controller2.ndiVideo.receiverCount == 0)
     }
 
     @Test func legacyPersistedAppSettingsDecodeWithDefaultHUDSettings() throws {
@@ -95,7 +127,48 @@ struct AppControllerSettingsTests {
         """
         let decoded = try JSONDecoder().decode(PersistedAppSettings.self, from: Data(legacyJSON.utf8))
         #expect(decoded.hudDurationSec == 4.0)
-        #expect(decoded.hudScanlinesEnabled == true)
+        #expect(decoded.audioSettings.bassSensitivity == 1.0)
+        #expect(decoded.audioSettings.midSensitivity == 1.0)
+        #expect(decoded.audioSettings.trebleSensitivity == 1.0)
+        #expect(decoded.ndiDiscoveryGroups == nil)
+        #expect(decoded.ndiDiscoveryExtraIPs == nil)
+        #expect(decoded.ndiVideo == NDIVideoState())
+    }
+
+    @Test func ndiDiscoverySettingsPersistNormalizeAndPreservePermissionStatus() {
+        let suiteName = "com.acidscope.tests.ndidiscovery.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            Issue.record("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let controller1 = AcidScopeAppController(userDefaults: defaults)
+        defer { controller1.shutdown() }
+
+        controller1.updateNDIDiscovery(groups: "  stage, monitor  ", extraIPs: "  192.168.1.40  ")
+        #expect(controller1.ndiDiscoveryGroups == "stage, monitor")
+        #expect(controller1.ndiDiscoveryExtraIPs == "192.168.1.40")
+
+        // Verify selecting an NDI audio source does not overwrite TCC audioPermissionStatus
+        controller1.audioPermissionStatus = .deniedOrSilent
+        controller1.selectNDIAudioSource(name: "NonExistent-TCC-Test-Feed", channelOffset: 0)
+        #expect(controller1.audioPermissionStatus == .deniedOrSilent)
+        controller1.audioEngine.stopAll()
+
+        let controller2 = AcidScopeAppController(userDefaults: defaults)
+        defer { controller2.shutdown() }
+        #expect(controller2.ndiDiscoveryGroups == "stage, monitor")
+        #expect(controller2.ndiDiscoveryExtraIPs == "192.168.1.40")
+
+        controller2.updateNDIDiscovery(groups: "   ", extraIPs: "")
+        #expect(controller2.ndiDiscoveryGroups == nil)
+        #expect(controller2.ndiDiscoveryExtraIPs == nil)
+
+        let controller3 = AcidScopeAppController(userDefaults: defaults)
+        defer { controller3.shutdown() }
+        #expect(controller3.ndiDiscoveryGroups == nil)
+        #expect(controller3.ndiDiscoveryExtraIPs == nil)
     }
 
     @Test func setVisualizerOpenReappliesPersistedDisplayMode() {
@@ -176,6 +249,18 @@ struct AppControllerSettingsTests {
 
         controller.setVisualizerVisible(false)
         #expect(controller.isRenderIdle == true)
+
+        // With windows closed, NDI enabled + pauseWhenNoReceivers=true & 0 RX stays idle.
+        controller.ndiVideo = NDIVideoState(enabled: true, pauseWhenNoReceivers: true, receiverCount: 0)
+        #expect(controller.isRenderIdle == true)
+
+        // When a receiver connects, render loop wakes even with all windows closed.
+        controller.ndiVideo = NDIVideoState(enabled: true, pauseWhenNoReceivers: true, receiverCount: 1)
+        #expect(controller.isRenderIdle == false)
+
+        // With pauseWhenNoReceivers=false, render loop stays active even with 0 receivers.
+        controller.ndiVideo = NDIVideoState(enabled: true, pauseWhenNoReceivers: false, receiverCount: 0)
+        #expect(controller.isRenderIdle == false)
     }
 
     @Test func controllerManagesPlaylistsAndTagsWithIsolatedStore() throws {
@@ -234,5 +319,204 @@ struct AppControllerSettingsTests {
         controller.deletePlaylist(id: created.id)
         #expect(controller.playlists.isEmpty)
         #expect(controller.activePlaylistId == nil)
+    }
+
+    @Test func shouldUseDisplaySyncDisengagesWhenNDIFPSExceedsLocalFPS() {
+        let suiteName = "com.acidscope.tests.displaysync.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            Issue.record("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let controller = AcidScopeAppController(userDefaults: defaults)
+        defer { controller.shutdown() }
+
+        #expect(controller.shouldUseDisplaySync == false)
+        controller.setVisualizerVisible(true)
+        controller.setTargetFPS(30)
+        #expect(controller.shouldUseDisplaySync == true)
+
+        // Enabling NDI at 60 fps while local display runs at 30 fps must disengage display sync
+        controller.updateNDIVideo { current in
+            NDIVideoState(
+                enabled: true,
+                streamName: current.streamName,
+                groups: current.groups,
+                width: 1280,
+                height: 720,
+                fps: 60.0,
+                pixelFormat: current.pixelFormat,
+                includeAudio: current.includeAudio,
+                hudBurnIn: current.hudBurnIn,
+                pauseWhenNoReceivers: false,
+                receiverCount: 0
+            )
+        }
+        #expect(controller.shouldUseDisplaySync == false)
+
+        // Raising local FPS to match NDI re-enables display sync
+        controller.setTargetFPS(60)
+        #expect(controller.shouldUseDisplaySync == true)
+
+        // Dropping local FPS back to 30 and disabling NDI keeps display sync enabled
+        controller.setTargetFPS(30)
+        #expect(controller.shouldUseDisplaySync == false)
+        controller.setNDIVideoEnabled(false)
+        #expect(controller.shouldUseDisplaySync == true)
+    }
+
+    @Test func ndiMatchCanvasResolutionPersistsAndSyncs() {
+        let suiteName = "com.acidscope.tests.matchcanvas.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            Issue.record("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let controller1 = AcidScopeAppController(userDefaults: defaults)
+        defer { controller1.shutdown() }
+
+        #expect(controller1.ndiMatchCanvasResolution == false)
+        controller1.setNDIMatchCanvasResolution(true)
+        #expect(controller1.ndiMatchCanvasResolution == true)
+        #expect(controller1.ndiVideo.width == (controller1.renderWidth & ~1))
+        #expect(controller1.ndiVideo.height == (controller1.renderHeight & ~1))
+
+        controller1.setRenderResolutionPreset(.qhd1440)
+        #expect(controller1.ndiVideo.width == 2560)
+        #expect(controller1.ndiVideo.height == 1440)
+
+        let controller2 = AcidScopeAppController(userDefaults: defaults)
+        defer { controller2.shutdown() }
+        #expect(controller2.ndiMatchCanvasResolution == true)
+        #expect(controller2.ndiVideo.width == 2560)
+        #expect(controller2.ndiVideo.height == 1440)
+
+        controller2.setNDIMatchCanvasResolution(false)
+        #expect(controller2.ndiMatchCanvasResolution == false)
+    }
+
+    @Test func hudBurnInSyncsOnMuteUpdateAudioSettingsAndInputDeviceSelect() {
+        let suiteName = "com.acidscope.tests.hudsync.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            Issue.record("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let controller = AcidScopeAppController(userDefaults: defaults)
+        defer { controller.shutdown() }
+
+        controller.setHUDMode(.always)
+        controller.updateNDIVideo { current in
+            NDIVideoState(
+                enabled: false,
+                streamName: current.streamName,
+                groups: current.groups,
+                width: current.width,
+                height: current.height,
+                fps: current.fps,
+                pixelFormat: current.pixelFormat,
+                includeAudio: current.includeAudio,
+                hudBurnIn: true,
+                pauseWhenNoReceivers: current.pauseWhenNoReceivers,
+                receiverCount: 0
+            )
+        }
+
+        let toastBeforeMute = controller.presetToastID
+        controller.updateAudioSettings(AudioSettings(gainDb: 0.0, agcEnabled: true, isMuted: true))
+        #expect(controller.presetToastID == toastBeforeMute + 1)
+        #expect(controller.ndiVideoSink?.currentHUDState?.isMuted == true)
+
+        // Non-mute audio update must not re-pulse HUD toast
+        controller.updateAudioSettings(AudioSettings(gainDb: 6.0, agcEnabled: true, isMuted: true))
+        #expect(controller.presetToastID == toastBeforeMute + 1)
+        #expect(controller.ndiVideoSink?.currentHUDState?.isMuted == true)
+
+        controller.updateAudioSettings(AudioSettings(gainDb: 6.0, agcEnabled: true, isMuted: false))
+        #expect(controller.presetToastID == toastBeforeMute + 2)
+        #expect(controller.ndiVideoSink?.currentHUDState?.isMuted == false)
+
+        controller.refreshAudioDevices()
+        if let firstDevice = controller.audioDevices.first {
+            let toastBeforeInput = controller.presetToastID
+            controller.selectInputDevice(uid: firstDevice.uid, channelOffset: 0)
+            if controller.lastError == nil {
+                #expect(controller.presetToastID == toastBeforeInput + 1)
+                #expect(controller.ndiVideoSink?.currentHUDState?.audioSourceName == controller.activeAudioSource.displayName)
+            }
+        }
+    }
+
+    @Test func shouldUseDisplaySyncRespectsPhysicalScreenMaxFPSAndNonHarmonicRates() {
+        let suiteName = "com.acidscope.tests.displaysynchz.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            Issue.record("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let controller = AcidScopeAppController(userDefaults: defaults)
+        defer { controller.shutdown() }
+
+        controller.setVisualizerOpen(true)
+        controller.setVisualizerVisible(true)
+        controller.setTargetFPS(60)
+
+        func setNDIFPS(_ fps: Double) {
+            controller.updateNDIVideo { current in
+                NDIVideoState(
+                    enabled: true,
+                    streamName: current.streamName,
+                    groups: current.groups,
+                    width: 1280,
+                    height: 720,
+                    fps: fps,
+                    pixelFormat: current.pixelFormat,
+                    includeAudio: current.includeAudio,
+                    hudBurnIn: current.hudBurnIn,
+                    pauseWhenNoReceivers: false,
+                    receiverCount: 0
+                )
+            }
+        }
+
+        // Physical 30 Hz TV with local=60 and ndi=60 must disengage display sync and pace at 60 fps
+        setNDIFPS(60.0)
+        controller.setVisualizerScreenMaxFPS(30)
+        #expect(controller.shouldUseDisplaySync == false)
+        #expect(controller.effectiveTargetFPS() == 60.0)
+
+        // Physical 50 Hz display with ndi=60 must disengage display sync and pace at 60 fps
+        controller.setVisualizerScreenMaxFPS(50)
+        #expect(controller.shouldUseDisplaySync == false)
+        #expect(controller.effectiveTargetFPS() == 60.0)
+
+        // 60 Hz display with 59.94 NDI must disengage display sync and pace at 59.94 fps
+        controller.setVisualizerScreenMaxFPS(60)
+        setNDIFPS(59.94)
+        #expect(controller.shouldUseDisplaySync == false)
+        #expect(abs(controller.effectiveTargetFPS() - 59.94) < 0.01)
+
+        // 120 Hz display with local=120 and 59.94 NDI must disengage display sync and pace at 119.88 fps
+        controller.setTargetFPS(120)
+        controller.setVisualizerScreenMaxFPS(120)
+        #expect(controller.shouldUseDisplaySync == false)
+        #expect(abs(controller.effectiveTargetFPS() - 119.88) < 0.01)
+
+        // Exact harmonic ratios keep display sync enabled
+        controller.setTargetFPS(60)
+        controller.setVisualizerScreenMaxFPS(60)
+        setNDIFPS(30.0)
+        #expect(controller.shouldUseDisplaySync == true)
+        #expect(controller.effectiveTargetFPS() == 60.0)
+
+        controller.setTargetFPS(120)
+        controller.setVisualizerScreenMaxFPS(120)
+        setNDIFPS(60.0)
+        #expect(controller.shouldUseDisplaySync == true)
+        #expect(controller.effectiveTargetFPS() == 120.0)
     }
 }

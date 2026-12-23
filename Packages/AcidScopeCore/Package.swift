@@ -41,7 +41,7 @@ let package = Package(
         ),
         .target(
             name: "AcidScopeAudio",
-            dependencies: ["AcidScopeProtocol"],
+            dependencies: ["AcidScopeProtocol", "CNDIBridge"],
             path: "Sources/AcidScopeAudio",
             linkerSettings: [
                 .linkedFramework("CoreAudio"),
@@ -57,6 +57,7 @@ let package = Package(
                 .linkedFramework("IOSurface"),
                 .linkedFramework("OpenGL"),
                 .linkedFramework("CoreVideo"),
+                .linkedFramework("CoreText"),
                 .linkedFramework("Metal"),
                 .linkedFramework("MetalKit"),
                 .linkedFramework("IOKit"),

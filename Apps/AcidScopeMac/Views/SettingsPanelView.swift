@@ -1,0 +1,126 @@
+import AcidScopeControl
+import SwiftUI
+
+struct SettingsPanelView: View {
+    @Bindable var controller: AcidScopeAppController
+    @Environment(\.colorScheme) private var systemColorScheme
+
+    var body: some View {
+        let palette = AcidScopeTheme.palette(
+            for: controller.themeMode,
+            appearance: controller.appearanceMode,
+            system: systemColorScheme
+        )
+
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                GroupBox {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(spacing: 10) {
+                            ForEach(UIThemeMode.allCases) { mode in
+                                themeCard(for: mode, activePalette: palette)
+                            }
+                        }
+
+                        Divider()
+                            .overlay(palette.bezel.opacity(0.6))
+
+                        HStack(spacing: 12) {
+                            Text("Appearance")
+                                .font(.caption)
+                                .foregroundStyle(palette.primaryText)
+
+                            Spacer()
+
+                            Picker("Appearance", selection: $controller.appearanceMode) {
+                                ForEach(UIAppearanceMode.allCases) { mode in
+                                    Label(mode.label, systemImage: appearanceIcon(for: mode))
+                                        .tag(mode)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .frame(maxWidth: 260)
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(6)
+                } label: {
+                    Label("Color Scheme", systemImage: "paintpalette")
+                }
+            }
+            .padding(14)
+        }
+        .groupBoxStyle(AcidScopeGroupBoxStyle(palette: palette))
+        .tint(palette.accent)
+    }
+
+    private func themeCard(for mode: UIThemeMode, activePalette: AcidScopePalette) -> some View {
+        let isSelected = controller.themeMode == mode
+        let previewPalette = AcidScopeTheme.palette(
+            for: mode,
+            appearance: controller.appearanceMode,
+            system: systemColorScheme
+        )
+
+        return Button {
+            controller.themeMode = mode
+        } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(mode.label)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(activePalette.primaryText)
+                            .lineLimit(1)
+                        Text(mode.eraSubtitle)
+                            .font(.caption2)
+                            .foregroundStyle(activePalette.secondaryText)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                    if isSelected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(activePalette.accent)
+                            .accessibilityLabel("Selected")
+                    }
+                }
+
+                HStack(spacing: 5) {
+                    ForEach(Array(previewPalette.swatchColors.enumerated()), id: \.offset) { _, color in
+                        Circle()
+                            .fill(color)
+                            .frame(width: 12, height: 12)
+                            .overlay(
+                                Circle()
+                                    .stroke(activePalette.primaryText.opacity(0.22), lineWidth: 0.5)
+                            )
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
+            .background(
+                RoundedRectangle(cornerRadius: 7)
+                    .fill(isSelected ? activePalette.accent.opacity(0.14) : activePalette.controlFill.opacity(0.5))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7)
+                    .stroke(isSelected ? activePalette.accent : activePalette.bezel, lineWidth: isSelected ? 1.5 : 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+    }
+
+    private func appearanceIcon(for mode: UIAppearanceMode) -> String {
+        switch mode {
+        case .dark: return "moon.fill"
+        case .light: return "sun.max.fill"
+        case .system: return "circle.lefthalf.filled"
+        }
+    }
+}

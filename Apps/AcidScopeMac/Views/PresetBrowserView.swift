@@ -30,6 +30,7 @@ struct PresetBrowserView: View {
 
     private nonisolated static let playlistCoordinateSpace = "presetPlaylistStack"
     private nonisolated static let sidebarPlaylistsCoordinateSpace = "sidebarPlaylistsStack"
+    private nonisolated static let addFolderPickerTag = "\u{0}add_folder"
 
     @Bindable var controller: AcidScopeAppController
     @Environment(\.colorScheme) private var systemColorScheme
@@ -176,7 +177,6 @@ struct PresetBrowserView: View {
                 TextPromptSheet(
                     controller: controller,
                     title: "Rename Tag",
-                    subtitle: "Updates #\(oldTag) across all matching presets.",
                     placeholder: "New tag name",
                     confirmLabel: "Rename",
                     initialValue: oldTag
@@ -300,18 +300,18 @@ struct PresetBrowserView: View {
                                 .help("\(playlist.name) (\(playlist.slug))")
                                 .contextMenu {
                                     if isActive {
-                                        Button("Stop Playlist Playback") {
+                                        Button("Stop") {
                                             controller.activatePlaylist(id: nil, loadIfNeeded: false)
                                         }
                                     } else {
-                                        Button("Play Playlist") {
+                                        Button("Play") {
                                             controller.activatePlaylist(id: playlist.id)
                                         }
                                     }
                                     Button("Add Presets…") {
                                         activeSheet = .addPresetsToPlaylist(playlist.id)
                                     }
-                                    Button("Copy API / CLI Name") {
+                                    Button("Copy API Name") {
                                         copyToPasteboard(playlist.slug)
                                     }
                                     if canReorderPlaylists {
@@ -600,20 +600,27 @@ struct PresetBrowserView: View {
             TextField("Search presets, authors, or tags...", text: $searchText)
                 .textFieldStyle(.roundedBorder)
 
-            Picker("Folder", selection: $selectedFolder) {
+            Picker("Folder", selection: Binding(
+                get: { selectedFolder },
+                set: { newValue in
+                    if newValue == Self.addFolderPickerTag {
+                        Task { @MainActor in
+                            controller.addPresetFolder()
+                        }
+                    } else {
+                        selectedFolder = newValue
+                    }
+                }
+            )) {
                 Text("All Folders").tag("")
                 ForEach(controller.folders, id: \.self) { folder in
                     Text(folder).tag(folder)
                 }
+                Divider()
+                Label("Add Folder…", systemImage: "folder.badge.plus")
+                    .tag(Self.addFolderPickerTag)
             }
-            .frame(width: 140)
-
-            Button {
-                controller.addPresetFolder()
-            } label: {
-                Label("Add Folder", systemImage: "folder.badge.plus")
-            }
-            .controlSize(.small)
+            .frame(width: 150)
 
             Button {
                 controller.rescanPresets()
@@ -830,8 +837,8 @@ struct PresetBrowserView: View {
             }
             Spacer()
             Text(canReorder
-                 ? "Drag to reorder · Double-click: soft cut · Option+click: hard cut"
-                 : "Double-click: soft cut · Option+click: hard cut")
+                 ? "Drag to reorder · Double-click: queue · Option+click: play now"
+                 : "Double-click: queue · Option+click: play now")
                 .font(.caption2)
                 .foregroundStyle(palette.secondaryText)
         }
@@ -1052,12 +1059,6 @@ struct PresetBrowserView: View {
             .buttonStyle(.plain)
             .help("Edit Tags")
 
-            if preset.playCount > 0 {
-                Text("\(preset.playCount)×")
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(palette.secondaryText)
-            }
-
             if let browsedPlaylist {
                 Button {
                     controller.removePresets([preset.id], fromPlaylist: browsedPlaylist.id)
@@ -1109,10 +1110,10 @@ struct PresetBrowserView: View {
             }
         }
         .contextMenu {
-            Button("Load (Soft Cut)") {
+            Button("Play (Queue)") {
                 loadPresetInCurrentContext(id: preset.id, transition: .soft)
             }
-            Button("Load (Hard Cut)") {
+            Button("Play (Immediately)") {
                 loadPresetInCurrentContext(id: preset.id, transition: .hard)
             }
             Button(preset.isFavorite ? "Remove Favorite" : "Add Favorite") {
@@ -1121,7 +1122,7 @@ struct PresetBrowserView: View {
             Button("Edit Tags…") {
                 activeSheet = .editTags(preset.id)
             }
-            Button("Copy API / CLI Name") {
+            Button("Copy API Name") {
                 copyToPasteboard(preset.slug)
             }
 

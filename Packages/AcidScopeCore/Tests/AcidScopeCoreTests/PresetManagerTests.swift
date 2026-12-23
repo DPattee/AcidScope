@@ -119,6 +119,7 @@ struct PresetManagerTests {
         #expect(manager.historyIndex == 1)
         #expect(manager.next()?.info.id == c)
         #expect(manager.historyIndex == 2)
+        #expect(!FileManager.default.fileExists(atPath: storeURL.path))
     }
 
     @Test func liveFileWatcherRescansWithoutDeadlocking() async throws {

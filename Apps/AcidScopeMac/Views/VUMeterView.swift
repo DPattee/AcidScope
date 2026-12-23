@@ -4,17 +4,20 @@ import SwiftUI
 struct VUMeterView: View {
     let levels: AudioLevels
     let palette: AcidScopePalette
+    var showBandMonitors: Bool = true
 
     var body: some View {
         VStack(spacing: 4) {
             meterRow(label: "L", rms: levels.rmsL, peak: levels.peakL)
             meterRow(label: "R", rms: levels.rmsR, peak: levels.peakR)
-            HStack(spacing: 8) {
-                bandBar(label: "B", value: levels.bass, color: palette.vuLow)
-                bandBar(label: "M", value: levels.mid, color: palette.vuMid)
-                bandBar(label: "T", value: levels.treble, color: palette.tertiaryAccent)
+            if showBandMonitors {
+                HStack(spacing: 8) {
+                    bandBar(label: "Bass", value: levels.bass, color: palette.vuLow)
+                    bandBar(label: "Mid", value: levels.mid, color: palette.vuMid)
+                    bandBar(label: "Treble", value: levels.treble, color: palette.tertiaryAccent)
+                }
+                .padding(.top, 2)
             }
-            .padding(.top, 2)
         }
     }
 
@@ -44,6 +47,8 @@ struct VUMeterView: View {
             Text(label)
                 .font(.system(size: 9, weight: .bold, design: .monospaced))
                 .foregroundStyle(palette.secondaryText)
+                .lineLimit(1)
+                .fixedSize()
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     RoundedRectangle(cornerRadius: 1)

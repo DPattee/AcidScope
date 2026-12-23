@@ -69,8 +69,11 @@ public struct PersistedAppSettings: Codable, Equatable, Sendable {
     public var localDisplayId: String?
     public var hudMode: HUDMode
     public var hudDurationSec: Double
-    public var hudScanlinesEnabled: Bool
     public var targetFPS: Int
+    public var ndiDiscoveryGroups: String?
+    public var ndiDiscoveryExtraIPs: String?
+    public var ndiVideo: NDIVideoState
+    public var ndiMatchCanvasResolution: Bool
 
     public init(
         playback: PlaybackState = PlaybackState(),
@@ -85,8 +88,11 @@ public struct PersistedAppSettings: Codable, Equatable, Sendable {
         localDisplayId: String? = nil,
         hudMode: HUDMode = .auto,
         hudDurationSec: Double = 4.0,
-        hudScanlinesEnabled: Bool = true,
-        targetFPS: Int = 60
+        targetFPS: Int = 60,
+        ndiDiscoveryGroups: String? = nil,
+        ndiDiscoveryExtraIPs: String? = nil,
+        ndiVideo: NDIVideoState = NDIVideoState(),
+        ndiMatchCanvasResolution: Bool = false
     ) {
         self.playback = playback
         self.audioSettings = audioSettings
@@ -100,8 +106,11 @@ public struct PersistedAppSettings: Codable, Equatable, Sendable {
         self.localDisplayId = localDisplayId
         self.hudMode = hudMode
         self.hudDurationSec = hudDurationSec
-        self.hudScanlinesEnabled = hudScanlinesEnabled
         self.targetFPS = targetFPS
+        self.ndiDiscoveryGroups = ndiDiscoveryGroups
+        self.ndiDiscoveryExtraIPs = ndiDiscoveryExtraIPs
+        self.ndiVideo = ndiVideo
+        self.ndiMatchCanvasResolution = ndiMatchCanvasResolution
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -117,8 +126,11 @@ public struct PersistedAppSettings: Codable, Equatable, Sendable {
         case localDisplayId
         case hudMode
         case hudDurationSec
-        case hudScanlinesEnabled
         case targetFPS
+        case ndiDiscoveryGroups
+        case ndiDiscoveryExtraIPs
+        case ndiVideo
+        case ndiMatchCanvasResolution
     }
 
     public init(from decoder: Decoder) throws {
@@ -135,8 +147,11 @@ public struct PersistedAppSettings: Codable, Equatable, Sendable {
         self.localDisplayId = try container.decodeIfPresent(String.self, forKey: .localDisplayId)
         self.hudMode = try container.decode(HUDMode.self, forKey: .hudMode)
         self.hudDurationSec = try container.decodeIfPresent(Double.self, forKey: .hudDurationSec) ?? 4.0
-        self.hudScanlinesEnabled = try container.decodeIfPresent(Bool.self, forKey: .hudScanlinesEnabled) ?? true
         self.targetFPS = try container.decode(Int.self, forKey: .targetFPS)
+        self.ndiDiscoveryGroups = try container.decodeIfPresent(String.self, forKey: .ndiDiscoveryGroups)
+        self.ndiDiscoveryExtraIPs = try container.decodeIfPresent(String.self, forKey: .ndiDiscoveryExtraIPs)
+        self.ndiVideo = try container.decodeIfPresent(NDIVideoState.self, forKey: .ndiVideo) ?? NDIVideoState()
+        self.ndiMatchCanvasResolution = try container.decodeIfPresent(Bool.self, forKey: .ndiMatchCanvasResolution) ?? false
     }
 }
 
@@ -148,12 +163,22 @@ public final class AcidScopeAppController {
     public let audioEngine: AudioEngineManager
     public let surfacePool: IOSurfacePool?
     public let renderCoordinator: RenderCoordinator?
+    public let ndiVideoSink: NDIVideoSendSink?
     public let presetManager: PresetManager
     public let displaySleepManager = DisplaySleepManager()
 
     private let userDefaults: UserDefaults
     private var isRestoringSettings = false
     private var savedAudioSource: (type: AudioSourceType, identifier: String?, displayName: String?, channelOffset: Int)?
+    private enum NDIActivityMode: Equatable {
+        case none
+        case standby
+        case streaming
+    }
+
+    private var ndiActivityToken: NSObjectProtocol?
+    private var ndiActivityMode: NDIActivityMode = .none
+    private var visualizerDisplaySyncRequested = false
 
     nonisolated private static let logger = Logger(subsystem: "com.acidscope.mac", category: "controller")
     private static let themeModeDefaultsKey = "AcidScope.uiThemeMode"
@@ -187,6 +212,9 @@ public final class AcidScopeAppController {
     public var currentPreset: PresetInfo?
     public var audioDevices: [AudioInputDevice] = []
     public var runningAudioApps: [RunningAudioApp] = []
+    public var ndiSources: [NDISourceDescriptor] = []
+    public var ndiDiscoveryGroups: String?
+    public var ndiDiscoveryExtraIPs: String?
     public var audioPermissionStatus: AudioPermissionStatus = .unknown
     public var activeAudioSource: ActiveAudioSource = ActiveAudioSource(type: .inputDevice, displayName: "Stopped")
     public var audioSettings = AudioSettings()
@@ -194,11 +222,21 @@ public final class AcidScopeAppController {
     public var metrics = RenderMetrics()
     public var displays: [DisplayDescriptor] = []
     public var localVideo = LocalVideoState(enabled: false, mode: .windowed, hudMode: .auto, fps: 60)
+    public var ndiVideo = NDIVideoState()
+    public var ndiMatchCanvasResolution: Bool = false
+    public private(set) var ndiActiveSourceName: String?
+    public var isNDIStreamingActive: Bool {
+        ndiVideo.enabled && (!ndiVideo.pauseWhenNoReceivers || ndiVideo.receiverCount > 0)
+    }
+    public var ndiEstimatedBandwidthMbps: Double {
+        NDIVideoSendSink.estimatedBandwidthMbps(for: ndiVideo)
+    }
     public var renderResolutionPreset: RenderResolutionPreset = .auto
     public private(set) var renderWidth: Int = 1280
     public private(set) var renderHeight: Int = 720
     public var aspectScalingMode: AspectScalingMode = .aspectFill {
         didSet {
+            ndiVideoSink?.updateScalingMode(aspectScalingMode)
             guard !isRestoringSettings else { return }
             persistAppSettings()
         }
@@ -206,14 +244,34 @@ public final class AcidScopeAppController {
     public var isVisualizerOpen: Bool = false
     public private(set) var isControlPreviewVisible: Bool = false
     public private(set) var isVisualizerVisible: Bool = false
-    public var isRenderIdle: Bool { !isControlPreviewVisible && !isVisualizerVisible }
+    public private(set) var visualizerScreenMaxFPS: Int?
+    public var isRenderIdle: Bool { !isControlPreviewVisible && !isVisualizerVisible && !isNDIStreamingActive }
+    public var effectiveLocalDisplayFPS: Double {
+        if let screenMax = visualizerScreenMaxFPS, screenMax > 0 {
+            return Double(min(localVideo.fps, screenMax))
+        }
+        return Double(localVideo.fps)
+    }
+    public var shouldUseDisplaySync: Bool {
+        guard isVisualizerVisible else { return false }
+        guard ndiVideo.enabled else { return true }
+        let localFPS = effectiveLocalDisplayFPS
+        let ndiFPS = max(1.0, ndiVideo.fps)
+        if ndiFPS > localFPS + 0.05 {
+            return false
+        }
+        let ratio = localFPS / ndiFPS
+        let nearest = ratio.rounded()
+        return nearest >= 1.0 && abs(ratio - nearest) < 0.0005
+    }
     public var hudVisible: Bool = false
     public var hudDurationSec: Double = 4.0
-    public var hudScanlinesEnabled: Bool = true
     public var lastError: String?
     public var presetToastID: Int = 0
 
     private var hudHideTask: Task<Void, Never>?
+    private var ndiHUDToastVisible: Bool = false
+    private var ndiHUDHideTask: Task<Void, Never>?
     private var resizeDebounceTask: Task<Void, Never>?
     private var lastVisualizerDrawableSize: CGSize = .zero
     private var lastVisualizerNativeDisplaySize: CGSize?
@@ -265,9 +323,12 @@ public final class AcidScopeAppController {
             self.playback = restoredPlayback
             self.presetManager.isShuffled = restoredPlayback.isShuffled
             let restoredAudioSettings = AudioSettings(
-                gainDb: min(max(saved.audioSettings.gainDb, -24.0), 24.0),
+                gainDb: saved.audioSettings.gainDb.isFinite ? min(max(saved.audioSettings.gainDb, -24.0), 24.0) : 0.0,
                 agcEnabled: saved.audioSettings.agcEnabled,
-                isMuted: saved.audioSettings.isMuted
+                isMuted: saved.audioSettings.isMuted,
+                bassSensitivity: saved.audioSettings.bassSensitivity.isFinite ? min(max(saved.audioSettings.bassSensitivity, 0.0), 3.0) : 1.0,
+                midSensitivity: saved.audioSettings.midSensitivity.isFinite ? min(max(saved.audioSettings.midSensitivity, 0.0), 3.0) : 1.0,
+                trebleSensitivity: saved.audioSettings.trebleSensitivity.isFinite ? min(max(saved.audioSettings.trebleSensitivity, 0.0), 3.0) : 1.0
             )
             self.audioSettings = restoredAudioSettings
             self.audioEngine.updateSettings(restoredAudioSettings)
@@ -291,7 +352,22 @@ public final class AcidScopeAppController {
                 fps: clampedFPS
             )
             self.hudDurationSec = min(max(saved.hudDurationSec, 1.0), 15.0)
-            self.hudScanlinesEnabled = saved.hudScanlinesEnabled
+            self.ndiDiscoveryGroups = Self.normalizedOptionalString(saved.ndiDiscoveryGroups)
+            self.ndiDiscoveryExtraIPs = Self.normalizedOptionalString(saved.ndiDiscoveryExtraIPs)
+            self.ndiVideo = NDIVideoState(
+                enabled: saved.ndiVideo.enabled,
+                streamName: saved.ndiVideo.streamName,
+                groups: saved.ndiVideo.groups,
+                width: max(16, saved.ndiVideo.width & ~1),
+                height: max(16, saved.ndiVideo.height & ~1),
+                fps: max(1.0, min(saved.ndiVideo.fps, 120.0)),
+                pixelFormat: saved.ndiVideo.pixelFormat,
+                includeAudio: saved.ndiVideo.includeAudio,
+                hudBurnIn: saved.ndiVideo.hudBurnIn,
+                pauseWhenNoReceivers: saved.ndiVideo.pauseWhenNoReceivers,
+                receiverCount: 0
+            )
+            self.ndiMatchCanvasResolution = saved.ndiMatchCanvasResolution
         }
 
         let pool = IOSurfacePool()
@@ -305,8 +381,10 @@ public final class AcidScopeAppController {
                 height: 720,
                 targetFPS: initialFPS
             )
+            self.ndiVideoSink = NDIVideoSendSink(surfacePool: pool)
         } else {
             self.renderCoordinator = nil
+            self.ndiVideoSink = nil
         }
 
         self.isRestoringSettings = false
@@ -320,11 +398,15 @@ public final class AcidScopeAppController {
         refreshDisplays()
         refreshAudioDevices()
         rescanPresets()
+        audioEngine.updateNDIDiscovery(groups: ndiDiscoveryGroups, extraIPs: ndiDiscoveryExtraIPs)
+        audioEngine.startNDIDiscovery()
+        ndiSources = audioEngine.availableNDISources()
 
         if let renderCoordinator {
             do {
                 try renderCoordinator.start()
                 renderCoordinator.applyPlaybackState(playback)
+                renderCoordinator.setTargetFPS(effectiveTargetFPS())
                 if let first = presetManager.next() {
                     currentPreset = first.info
                     renderCoordinator.loadPreset(at: first.url.path, transition: .hard)
@@ -338,6 +420,7 @@ public final class AcidScopeAppController {
                         triggerHUDToast()
                     }
                 }
+                applyResolvedRenderSize(immediate: true)
                 updateRenderIdleState()
             } catch {
                 lastError = "Render engine failed to start: \(error)"
@@ -365,7 +448,9 @@ public final class AcidScopeAppController {
                     selectInputDevice(uid: defaultDevice.uid, channelOffset: 0)
                 }
             case .ndi:
-                if let defaultDevice = audioDevices.first(where: { $0.isDefault }) ?? audioDevices.first {
+                if let id = saved.identifier, !id.isEmpty {
+                    selectNDIAudioSource(name: id, channelOffset: saved.channelOffset)
+                } else if let defaultDevice = audioDevices.first(where: { $0.isDefault }) ?? audioDevices.first {
                     selectInputDevice(uid: defaultDevice.uid, channelOffset: 0)
                 }
             }
@@ -373,6 +458,12 @@ public final class AcidScopeAppController {
             selectInputDevice(uid: defaultDevice.uid, channelOffset: 0)
         }
 
+        ndiVideoSink?.updateScalingMode(aspectScalingMode)
+        if ndiVideo.enabled {
+            applyNDIVideoConfiguration()
+        }
+        syncNDIHUDBurnIn()
+        updateNDIActivityAssertion()
         updateDisplaySleepAssertion()
 
         NotificationCenter.default.addObserver(
@@ -388,8 +479,12 @@ public final class AcidScopeAppController {
 
     public func shutdown() {
         hudHideTask?.cancel()
+        ndiHUDHideTask?.cancel()
         resizeDebounceTask?.cancel()
         resizeDebounceTask = nil
+        ndiVideoSink?.stop()
+        releaseNDIActivityAssertion()
+        audioEngine.stopNDIDiscovery()
         audioEngine.stopAll()
         renderCoordinator?.stop()
         displaySleepManager.allowSleep()
@@ -406,6 +501,7 @@ public final class AcidScopeAppController {
         availableTags = presetManager.allTags()
         currentPreset = presetManager.currentPreset
         libraryRevision &+= 1
+        syncNDIHUDBurnIn()
     }
 
     public func rescanPresets() {
@@ -605,6 +701,7 @@ public final class AcidScopeAppController {
         renderCoordinator?.applyPlaybackState(updated)
         updateDisplaySleepAssertion()
         persistAppSettings()
+        syncNDIHUDBurnIn()
     }
 
     public func togglePause() {
@@ -667,10 +764,40 @@ public final class AcidScopeAppController {
     public func refreshAudioDevices() {
         audioDevices = audioEngine.availableInputDevices()
         runningAudioApps = audioEngine.availableRunningApps()
+        ndiSources = audioEngine.availableNDISources()
     }
 
     public func refreshAudioSources() {
         refreshAudioDevices()
+        audioEngine.refreshNDISources()
+    }
+
+    public func refreshNDISources() {
+        audioEngine.refreshNDISources()
+        ndiSources = audioEngine.availableNDISources()
+    }
+
+    public func updateNDIDiscovery(groups: String?, extraIPs: String?) {
+        let normalizedGroups = Self.normalizedOptionalString(groups)
+        let normalizedExtraIPs = Self.normalizedOptionalString(extraIPs)
+        ndiDiscoveryGroups = normalizedGroups
+        ndiDiscoveryExtraIPs = normalizedExtraIPs
+        audioEngine.updateNDIDiscovery(groups: normalizedGroups, extraIPs: normalizedExtraIPs)
+        persistAppSettings()
+    }
+
+    public func selectNDIAudioSource(name: String, urlAddress: String? = nil, channelOffset: Int = 0) {
+        do {
+            let source = try audioEngine.selectNDISource(name: name, urlAddress: urlAddress, channelOffset: channelOffset)
+            activeAudioSource = source
+            lastError = nil
+            persistAppSettings()
+            triggerHUDToast()
+            syncNDIHUDBurnIn()
+        } catch {
+            activeAudioSource = audioEngine.activeSource
+            lastError = "Failed to connect to NDI audio source (\(name)): \(error)"
+        }
     }
 
     public func selectSystemAudioTap() {
@@ -724,6 +851,7 @@ public final class AcidScopeAppController {
             }
             lastError = nil
             persistAppSettings()
+            triggerHUDToast()
         } catch {
             activeAudioSource = audioEngine.activeSource
             audioPermissionStatus = audioEngine.permissionStatus
@@ -733,24 +861,37 @@ public final class AcidScopeAppController {
 
     public func updateAudioSettings(_ settings: AudioSettings) {
         let clamped = AudioSettings(
-            gainDb: min(max(settings.gainDb, -24.0), 24.0),
+            gainDb: settings.gainDb.isFinite ? min(max(settings.gainDb, -24.0), 24.0) : 0.0,
             agcEnabled: settings.agcEnabled,
-            isMuted: settings.isMuted
+            isMuted: settings.isMuted,
+            bassSensitivity: settings.bassSensitivity.isFinite ? min(max(settings.bassSensitivity, 0.0), 3.0) : 1.0,
+            midSensitivity: settings.midSensitivity.isFinite ? min(max(settings.midSensitivity, 0.0), 3.0) : 1.0,
+            trebleSensitivity: settings.trebleSensitivity.isFinite ? min(max(settings.trebleSensitivity, 0.0), 3.0) : 1.0
         )
+        let muteChanged = (audioSettings.isMuted != clamped.isMuted)
         audioSettings = clamped
         audioEngine.updateSettings(clamped)
         persistAppSettings()
+        if muteChanged {
+            triggerHUDToast()
+        }
+    }
+
+    public func updateAudioSettings(_ transform: (AudioSettings) -> AudioSettings) {
+        updateAudioSettings(transform(audioSettings))
     }
 
     public func toggleMute() {
-        updateAudioSettings(
+        updateAudioSettings { current in
             AudioSettings(
-                gainDb: audioSettings.gainDb,
-                agcEnabled: audioSettings.agcEnabled,
-                isMuted: !audioSettings.isMuted
+                gainDb: current.gainDb,
+                agcEnabled: current.agcEnabled,
+                isMuted: !current.isMuted,
+                bassSensitivity: current.bassSensitivity,
+                midSensitivity: current.midSensitivity,
+                trebleSensitivity: current.trebleSensitivity
             )
-        )
-        triggerHUDToast()
+        }
     }
 
     // MARK: - Video & Displays
@@ -790,6 +931,9 @@ public final class AcidScopeAppController {
                 fps: localVideo.fps
             )
         }
+        if isVisualizerOpen {
+            setVisualizerScreenMaxFPS(screen(for: localVideo.displayId)?.maximumFramesPerSecond)
+        }
     }
 
     public func setVisualizerOpen(_ open: Bool) {
@@ -802,22 +946,28 @@ public final class AcidScopeAppController {
             fps: localVideo.fps
         )
         if open {
-            if localVideo.mode == .fullscreen || localVideo.mode == .borderlessFullscreen,
-               let target = screen(for: localVideo.displayId) {
-                let scale = target.backingScaleFactor
-                lastVisualizerDrawableSize = CGSize(
-                    width: target.frame.width * scale,
-                    height: target.frame.height * scale
-                )
-                lastVisualizerNativeDisplaySize = RenderResolutionResolver.nativePixelSize(for: target)
-                applyResolvedRenderSize(immediate: true)
+            if let target = screen(for: localVideo.displayId) {
+                visualizerScreenMaxFPS = target.maximumFramesPerSecond > 0 ? target.maximumFramesPerSecond : nil
+                if localVideo.mode == .fullscreen || localVideo.mode == .borderlessFullscreen {
+                    let scale = target.backingScaleFactor
+                    lastVisualizerDrawableSize = CGSize(
+                        width: target.frame.width * scale,
+                        height: target.frame.height * scale
+                    )
+                    lastVisualizerNativeDisplaySize = RenderResolutionResolver.nativePixelSize(for: target)
+                    applyResolvedRenderSize(immediate: true)
+                }
             }
+            updateDisplaySyncState()
             updateDisplaySleepAssertion()
+            renderCoordinator?.setTargetFPS(effectiveTargetFPS())
             onToggleVisualizerWindow?(true)
             onApplyVisualizerMode?(localVideo.mode, localVideo.displayId)
         } else {
             isVisualizerVisible = false
-            renderCoordinator?.setDisplaySyncActive(false)
+            visualizerDisplaySyncRequested = false
+            updateDisplaySyncState()
+            renderCoordinator?.setTargetFPS(effectiveTargetFPS())
             applyResolvedRenderSize(immediate: true)
             updateRenderIdleState()
             updateDisplaySleepAssertion()
@@ -834,7 +984,207 @@ public final class AcidScopeAppController {
     public func setVisualizerVisible(_ visible: Bool) {
         guard isVisualizerVisible != visible else { return }
         isVisualizerVisible = visible
+        updateDisplaySyncState()
+        renderCoordinator?.setTargetFPS(effectiveTargetFPS())
         updateRenderIdleState()
+    }
+
+    public func setVisualizerScreenMaxFPS(_ maxFPS: Int?) {
+        let normalized = maxFPS.flatMap { $0 > 0 ? $0 : nil }
+        guard visualizerScreenMaxFPS != normalized else { return }
+        visualizerScreenMaxFPS = normalized
+        updateDisplaySyncState()
+        renderCoordinator?.setTargetFPS(effectiveTargetFPS())
+    }
+
+    // MARK: - NDI Video Output
+
+    public func setNDIVideoEnabled(_ enabled: Bool) {
+        updateNDIVideo { current in
+            NDIVideoState(
+                enabled: enabled,
+                streamName: current.streamName,
+                groups: current.groups,
+                width: current.width,
+                height: current.height,
+                fps: current.fps,
+                pixelFormat: current.pixelFormat,
+                includeAudio: current.includeAudio,
+                hudBurnIn: current.hudBurnIn,
+                pauseWhenNoReceivers: current.pauseWhenNoReceivers,
+                receiverCount: enabled ? current.receiverCount : 0
+            )
+        }
+    }
+
+    public func toggleNDIVideo() {
+        setNDIVideoEnabled(!ndiVideo.enabled)
+    }
+
+    public func updateNDIVideo(_ transform: (NDIVideoState) -> NDIVideoState) {
+        let raw = transform(ndiVideo)
+        let trimmedName = raw.streamName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedGroups = raw.groups?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let updated = NDIVideoState(
+            enabled: raw.enabled,
+            streamName: trimmedName.isEmpty ? "AcidScope" : trimmedName,
+            groups: (trimmedGroups?.isEmpty == true) ? nil : trimmedGroups,
+            width: max(16, raw.width & ~1),
+            height: max(16, raw.height & ~1),
+            fps: max(1.0, min(raw.fps, 120.0)),
+            pixelFormat: raw.pixelFormat,
+            includeAudio: raw.includeAudio,
+            hudBurnIn: raw.hudBurnIn,
+            pauseWhenNoReceivers: raw.pauseWhenNoReceivers,
+            receiverCount: raw.enabled ? (ndiVideoSink?.receiverCount ?? 0) : 0
+        )
+        ndiVideo = updated
+        applyNDIVideoConfiguration()
+        applyResolvedRenderSize(immediate: true)
+        renderCoordinator?.setTargetFPS(effectiveTargetFPS())
+        updateDisplaySyncState()
+        updateRenderIdleState()
+        updateNDIActivityAssertion()
+        syncNDIHUDBurnIn()
+        persistAppSettings()
+    }
+
+    private func applyNDIVideoConfiguration() {
+        guard let ndiVideoSink else {
+            if ndiVideo.enabled {
+                lastError = "NDI output unavailable: Metal device could not initialize."
+            }
+            return
+        }
+        ndiVideoSink.updateConfiguration(ndiVideo)
+        if !ndiVideo.enabled {
+            ndiActiveSourceName = nil
+            if ndiVideo.receiverCount != 0 {
+                ndiVideo = NDIVideoState(
+                    enabled: false,
+                    streamName: ndiVideo.streamName,
+                    groups: ndiVideo.groups,
+                    width: ndiVideo.width,
+                    height: ndiVideo.height,
+                    fps: ndiVideo.fps,
+                    pixelFormat: ndiVideo.pixelFormat,
+                    includeAudio: ndiVideo.includeAudio,
+                    hudBurnIn: ndiVideo.hudBurnIn,
+                    pauseWhenNoReceivers: ndiVideo.pauseWhenNoReceivers,
+                    receiverCount: 0
+                )
+            }
+        }
+    }
+
+    public func setNDIMatchCanvasResolution(_ enabled: Bool) {
+        guard ndiMatchCanvasResolution != enabled || (enabled && (ndiVideo.width != (renderWidth & ~1) || ndiVideo.height != (renderHeight & ~1))) else {
+            return
+        }
+        ndiMatchCanvasResolution = enabled
+        if enabled {
+            syncNDIVideoToCanvasResolution()
+        } else {
+            persistAppSettings()
+        }
+    }
+
+    private func syncNDIVideoToCanvasResolution() {
+        let targetW = max(16, renderWidth & ~1)
+        let targetH = max(16, renderHeight & ~1)
+        guard ndiVideo.width != targetW || ndiVideo.height != targetH else {
+            persistAppSettings()
+            return
+        }
+        updateNDIVideo { current in
+            NDIVideoState(
+                enabled: current.enabled,
+                streamName: current.streamName,
+                groups: current.groups,
+                width: targetW,
+                height: targetH,
+                fps: current.fps,
+                pixelFormat: current.pixelFormat,
+                includeAudio: current.includeAudio,
+                hudBurnIn: current.hudBurnIn,
+                pauseWhenNoReceivers: current.pauseWhenNoReceivers,
+                receiverCount: current.receiverCount
+            )
+        }
+    }
+
+    func effectiveTargetFPS() -> Double {
+        if isVisualizerOpen {
+            let localFPS = effectiveLocalDisplayFPS
+            guard ndiVideo.enabled else { return localFPS }
+            let ndiFPS = max(1.0, ndiVideo.fps)
+            if shouldUseDisplaySync {
+                return localFPS
+            }
+            let multiplier = max(1.0, (localFPS / ndiFPS).rounded())
+            return min(120.0, ndiFPS * multiplier)
+        }
+        if ndiVideo.enabled {
+            return ndiVideo.fps
+        }
+        return Double(localVideo.fps)
+    }
+
+    private func updateDisplaySyncState() {
+        renderCoordinator?.setDisplaySyncActive(visualizerDisplaySyncRequested && shouldUseDisplaySync)
+    }
+
+    private func updateNDIActivityAssertion() {
+        let desiredMode: NDIActivityMode
+        if isNDIStreamingActive {
+            desiredMode = .streaming
+        } else if ndiVideo.enabled {
+            desiredMode = .standby
+        } else {
+            desiredMode = .none
+        }
+
+        guard desiredMode != ndiActivityMode else { return }
+        releaseNDIActivityAssertion()
+
+        switch desiredMode {
+        case .none:
+            break
+        case .standby:
+            ndiActivityToken = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiatedAllowingIdleSystemSleep],
+                reason: "AcidScope NDI standby receiver polling"
+            )
+            ndiActivityMode = .standby
+        case .streaming:
+            ndiActivityToken = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiated, .latencyCritical],
+                reason: "AcidScope active NDI video streaming"
+            )
+            ndiActivityMode = .streaming
+        }
+    }
+
+    private func releaseNDIActivityAssertion() {
+        if let token = ndiActivityToken {
+            ProcessInfo.processInfo.endActivity(token)
+            ndiActivityToken = nil
+        }
+        ndiActivityMode = .none
+    }
+
+    private func syncNDIHUDBurnIn() {
+        guard let ndiVideoSink else { return }
+        let burnState = NDIHUDBurnInState(
+            title: currentPreset?.title ?? "AcidScope",
+            author: currentPreset?.author ?? "Unknown",
+            audioSourceName: activeAudioSource.displayName,
+            playlistName: activePlaylist?.name,
+            isLocked: playback.isPresetLocked,
+            isMuted: audioSettings.isMuted,
+            isVisible: ndiVideo.hudBurnIn && (hudVisible || ndiHUDToastVisible)
+        )
+        ndiVideoSink.updateHUDState(burnState)
     }
 
     private func updateRenderIdleState() {
@@ -850,20 +1200,24 @@ public final class AcidScopeAppController {
             hudMode: localVideo.hudMode,
             fps: localVideo.fps
         )
-        if mode == .fullscreen || mode == .borderlessFullscreen,
-           let target = screen(for: targetDisplay) {
-            let scale = target.backingScaleFactor
-            lastVisualizerDrawableSize = CGSize(
-                width: target.frame.width * scale,
-                height: target.frame.height * scale
-            )
-            lastVisualizerNativeDisplaySize = RenderResolutionResolver.nativePixelSize(for: target)
-            applyResolvedRenderSize(immediate: true)
+        if let target = screen(for: targetDisplay) {
+            visualizerScreenMaxFPS = target.maximumFramesPerSecond > 0 ? target.maximumFramesPerSecond : nil
+            if mode == .fullscreen || mode == .borderlessFullscreen {
+                let scale = target.backingScaleFactor
+                lastVisualizerDrawableSize = CGSize(
+                    width: target.frame.width * scale,
+                    height: target.frame.height * scale
+                )
+                lastVisualizerNativeDisplaySize = RenderResolutionResolver.nativePixelSize(for: target)
+                applyResolvedRenderSize(immediate: true)
+            }
         }
         if !isVisualizerOpen {
             isVisualizerOpen = true
             onToggleVisualizerWindow?(true)
         }
+        updateDisplaySyncState()
+        renderCoordinator?.setTargetFPS(effectiveTargetFPS())
         updateDisplaySleepAssertion()
         persistAppSettings()
         onApplyVisualizerMode?(mode, targetDisplay)
@@ -890,11 +1244,15 @@ public final class AcidScopeAppController {
     public func updateVisualizerViewport(drawableSize: CGSize, screen: NSScreen?, immediate: Bool = false) {
         lastVisualizerDrawableSize = drawableSize
         lastVisualizerNativeDisplaySize = screen.flatMap { RenderResolutionResolver.nativePixelSize(for: $0) }
+        if let screen {
+            setVisualizerScreenMaxFPS(screen.maximumFramesPerSecond)
+        }
         applyResolvedRenderSize(immediate: immediate)
     }
 
     public func setVisualizerDisplaySyncActive(_ active: Bool) {
-        renderCoordinator?.setDisplaySyncActive(active)
+        visualizerDisplaySyncRequested = active
+        updateDisplaySyncState()
     }
 
     public func notifyVisualizerDidPresentFrame() {
@@ -902,11 +1260,13 @@ public final class AcidScopeAppController {
     }
 
     private func applyResolvedRenderSize(immediate: Bool) {
+        let headlessNDISize = ndiVideo.enabled ? (ndiVideo.width, ndiVideo.height) : nil
         let resolved = RenderResolutionResolver.resolve(
             preset: renderResolutionPreset,
             isVisualizerOpen: isVisualizerOpen,
             drawableSize: lastVisualizerDrawableSize,
-            nativeDisplaySize: lastVisualizerNativeDisplaySize
+            nativeDisplaySize: lastVisualizerNativeDisplaySize,
+            headlessNDISize: headlessNDISize
         )
         guard resolved.width != renderWidth || resolved.height != renderHeight else {
             resizeDebounceTask?.cancel()
@@ -919,20 +1279,28 @@ public final class AcidScopeAppController {
             renderWidth = resolved.width
             renderHeight = resolved.height
             renderCoordinator?.resize(width: resolved.width, height: resolved.height)
+            if ndiMatchCanvasResolution {
+                syncNDIVideoToCanvasResolution()
+            }
         } else {
             resizeDebounceTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(150))
                 guard !Task.isCancelled, let self else { return }
+                let latestNDISize = self.ndiVideo.enabled ? (self.ndiVideo.width, self.ndiVideo.height) : nil
                 let latest = RenderResolutionResolver.resolve(
                     preset: self.renderResolutionPreset,
                     isVisualizerOpen: self.isVisualizerOpen,
                     drawableSize: self.lastVisualizerDrawableSize,
-                    nativeDisplaySize: self.lastVisualizerNativeDisplaySize
+                    nativeDisplaySize: self.lastVisualizerNativeDisplaySize,
+                    headlessNDISize: latestNDISize
                 )
                 guard latest.width != self.renderWidth || latest.height != self.renderHeight else { return }
                 self.renderWidth = latest.width
                 self.renderHeight = latest.height
                 self.renderCoordinator?.resize(width: latest.width, height: latest.height)
+                if self.ndiMatchCanvasResolution {
+                    self.syncNDIVideoToCanvasResolution()
+                }
             }
         }
     }
@@ -975,11 +1343,6 @@ public final class AcidScopeAppController {
         }
     }
 
-    public func setHUDScanlinesEnabled(_ enabled: Bool) {
-        hudScanlinesEnabled = enabled
-        persistAppSettings()
-    }
-
     public func setTargetFPS(_ fps: Int) {
         localVideo = LocalVideoState(
             enabled: localVideo.enabled,
@@ -989,7 +1352,8 @@ public final class AcidScopeAppController {
             fps: fps
         )
         persistAppSettings()
-        renderCoordinator?.setTargetFPS(fps)
+        updateDisplaySyncState()
+        renderCoordinator?.setTargetFPS(effectiveTargetFPS())
     }
 
     public func screen(for displayId: String?) -> NSScreen? {
@@ -1038,8 +1402,23 @@ public final class AcidScopeAppController {
             localDisplayId: localVideo.displayId,
             hudMode: localVideo.hudMode,
             hudDurationSec: hudDurationSec,
-            hudScanlinesEnabled: hudScanlinesEnabled,
-            targetFPS: localVideo.fps
+            targetFPS: localVideo.fps,
+            ndiDiscoveryGroups: ndiDiscoveryGroups,
+            ndiDiscoveryExtraIPs: ndiDiscoveryExtraIPs,
+            ndiVideo: NDIVideoState(
+                enabled: ndiVideo.enabled,
+                streamName: ndiVideo.streamName,
+                groups: ndiVideo.groups,
+                width: ndiVideo.width,
+                height: ndiVideo.height,
+                fps: ndiVideo.fps,
+                pixelFormat: ndiVideo.pixelFormat,
+                includeAudio: ndiVideo.includeAudio,
+                hudBurnIn: ndiVideo.hudBurnIn,
+                pauseWhenNoReceivers: ndiVideo.pauseWhenNoReceivers,
+                receiverCount: 0
+            ),
+            ndiMatchCanvasResolution: ndiMatchCanvasResolution
         )
         if let encoded = try? JSONEncoder().encode(payload) {
             userDefaults.set(encoded, forKey: Self.appSettingsDefaultsKey)
@@ -1057,6 +1436,23 @@ public final class AcidScopeAppController {
     private func triggerHUDToast() {
         presetToastID &+= 1
         applyHUDVisibility()
+        applyNDIHUDToast()
+    }
+
+    private func applyNDIHUDToast() {
+        ndiHUDHideTask?.cancel()
+        // Pulse the NDI burn-in toast independently even when the local HUD mode is `.off`.
+        // Always auto-hide after `hudDurationSec` so switching local HUD from `.always` to `.off`
+        // never leaves the NDI toast stuck visible.
+        ndiHUDToastVisible = true
+        syncNDIHUDBurnIn()
+        let duration = hudDurationSec
+        ndiHUDHideTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(duration))
+            guard !Task.isCancelled, let self else { return }
+            self.ndiHUDToastVisible = false
+            self.syncNDIHUDBurnIn()
+        }
     }
 
     private func applyHUDVisibility() {
@@ -1064,16 +1460,20 @@ public final class AcidScopeAppController {
         switch localVideo.hudMode {
         case .always:
             hudVisible = true
+            syncNDIHUDBurnIn()
         case .off:
             hudVisible = false
+            syncNDIHUDBurnIn()
         case .auto:
             hudVisible = true
+            syncNDIHUDBurnIn()
             let duration = hudDurationSec
             hudHideTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .seconds(duration))
                 guard !Task.isCancelled else { return }
                 if self?.localVideo.hudMode == .auto {
                     self?.hudVisible = false
+                    self?.syncNDIHUDBurnIn()
                 }
             }
         }
@@ -1091,6 +1491,20 @@ public final class AcidScopeAppController {
         audioEngine.onRunningAppsChanged = { [weak self] apps in
             Task { @MainActor [weak self] in
                 self?.runningAudioApps = apps
+            }
+        }
+
+        audioEngine.onNDISourcesChanged = { [weak self] sources in
+            Task { @MainActor [weak self] in
+                self?.ndiSources = sources
+            }
+        }
+
+        audioEngine.onNDIConnectionStateChanged = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.activeAudioSource = self.audioEngine.activeSource
+                self.syncNDIHUDBurnIn()
             }
         }
 
@@ -1174,6 +1588,78 @@ public final class AcidScopeAppController {
                 self?.lastError = msg
             }
         }
+
+        if let ndiVideoSink {
+            ndiVideoSink.updateScalingMode(aspectScalingMode)
+            renderCoordinator?.onFramePublished = { [weak ndiVideoSink] in
+                ndiVideoSink?.submitLatestFrame()
+            }
+            renderCoordinator?.onProcessedPCM = { [weak ndiVideoSink] samples, frameCount, sampleRate in
+                ndiVideoSink?.submitProcessedAudio(
+                    interleavedStereo: samples,
+                    frameCount: frameCount,
+                    sampleRate: sampleRate
+                )
+            }
+            renderCoordinator?.ndiReceiverCountProvider = { [weak ndiVideoSink] in
+                ndiVideoSink?.receiverCount ?? 0
+            }
+            ndiVideoSink.onConfigurationApplied = { [weak self] sourceName, rxCount in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.ndiActiveSourceName = self.ndiVideo.enabled ? sourceName : nil
+                    let effectiveRX = self.ndiVideo.enabled ? rxCount : 0
+                    if self.ndiVideo.receiverCount != effectiveRX {
+                        self.ndiVideo = NDIVideoState(
+                            enabled: self.ndiVideo.enabled,
+                            streamName: self.ndiVideo.streamName,
+                            groups: self.ndiVideo.groups,
+                            width: self.ndiVideo.width,
+                            height: self.ndiVideo.height,
+                            fps: self.ndiVideo.fps,
+                            pixelFormat: self.ndiVideo.pixelFormat,
+                            includeAudio: self.ndiVideo.includeAudio,
+                            hudBurnIn: self.ndiVideo.hudBurnIn,
+                            pauseWhenNoReceivers: self.ndiVideo.pauseWhenNoReceivers,
+                            receiverCount: effectiveRX
+                        )
+                    }
+                }
+            }
+            ndiVideoSink.onReceiverCountChanged = { [weak self] count in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.ndiVideo = NDIVideoState(
+                        enabled: self.ndiVideo.enabled,
+                        streamName: self.ndiVideo.streamName,
+                        groups: self.ndiVideo.groups,
+                        width: self.ndiVideo.width,
+                        height: self.ndiVideo.height,
+                        fps: self.ndiVideo.fps,
+                        pixelFormat: self.ndiVideo.pixelFormat,
+                        includeAudio: self.ndiVideo.includeAudio,
+                        hudBurnIn: self.ndiVideo.hudBurnIn,
+                        pauseWhenNoReceivers: self.ndiVideo.pauseWhenNoReceivers,
+                        receiverCount: count
+                    )
+                    self.metrics = RenderMetrics(
+                        renderFps: self.metrics.renderFps,
+                        gpuFrameMs: self.metrics.gpuFrameMs,
+                        ndiReceiverCount: count,
+                        droppedFrames: self.metrics.droppedFrames
+                    )
+                    self.updateRenderIdleState()
+                    self.updateNDIActivityAssertion()
+                }
+            }
+        }
+    }
+
+    private static func normalizedOptionalString(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
     }
 
     private static func findBundledPresetsDirectory() -> URL? {

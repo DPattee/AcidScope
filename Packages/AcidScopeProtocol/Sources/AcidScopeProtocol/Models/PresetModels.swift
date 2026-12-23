@@ -10,7 +10,6 @@ public struct PresetInfo: Codable, Equatable, Identifiable, Sendable {
     public let isFavorite: Bool
     public let isQuarantined: Bool
     public let quarantineReason: String?
-    public let playCount: Int
     public let tags: [String]
 
     public init(
@@ -23,7 +22,6 @@ public struct PresetInfo: Codable, Equatable, Identifiable, Sendable {
         isFavorite: Bool = false,
         isQuarantined: Bool = false,
         quarantineReason: String? = nil,
-        playCount: Int = 0,
         tags: [String] = []
     ) {
         self.id = id
@@ -36,7 +34,6 @@ public struct PresetInfo: Codable, Equatable, Identifiable, Sendable {
         self.isFavorite = isFavorite
         self.isQuarantined = isQuarantined
         self.quarantineReason = quarantineReason
-        self.playCount = playCount
         self.tags = tags
     }
 
@@ -50,7 +47,6 @@ public struct PresetInfo: Codable, Equatable, Identifiable, Sendable {
         case isFavorite
         case isQuarantined
         case quarantineReason
-        case playCount
         case tags
     }
 
@@ -69,7 +65,6 @@ public struct PresetInfo: Codable, Equatable, Identifiable, Sendable {
         self.isFavorite = try container.decode(Bool.self, forKey: .isFavorite)
         self.isQuarantined = try container.decode(Bool.self, forKey: .isQuarantined)
         self.quarantineReason = try container.decodeIfPresent(String.self, forKey: .quarantineReason)
-        self.playCount = try container.decode(Int.self, forKey: .playCount)
         self.tags = try container.decodeIfPresent([String].self, forKey: .tags) ?? []
     }
 }

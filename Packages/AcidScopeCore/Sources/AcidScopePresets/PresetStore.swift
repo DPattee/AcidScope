@@ -1,11 +1,10 @@
 import AcidScopeProtocol
 import Foundation
 
-/// Persisted user preset library state (favorites, play counts, quarantine records, user folders, tags, and playlists).
+/// Persisted user preset library state (favorites, quarantine records, user folders, tags, and playlists).
 public struct PresetLibraryStoreData: Codable, Equatable, Sendable {
     public var userFolders: [String]
     public var favoriteIds: Set<String>
-    public var playCounts: [String: Int]
     public var quarantined: [String: String]
     public var tagsByPresetId: [String: [String]]
     public var playlists: [PresetPlaylist]
@@ -14,7 +13,6 @@ public struct PresetLibraryStoreData: Codable, Equatable, Sendable {
     public init(
         userFolders: [String] = [],
         favoriteIds: Set<String> = [],
-        playCounts: [String: Int] = [:],
         quarantined: [String: String] = [:],
         tagsByPresetId: [String: [String]] = [:],
         playlists: [PresetPlaylist] = [],
@@ -22,7 +20,6 @@ public struct PresetLibraryStoreData: Codable, Equatable, Sendable {
     ) {
         self.userFolders = userFolders
         self.favoriteIds = favoriteIds
-        self.playCounts = playCounts
         self.quarantined = quarantined
         self.tagsByPresetId = tagsByPresetId
         self.playlists = playlists
@@ -32,7 +29,6 @@ public struct PresetLibraryStoreData: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case userFolders
         case favoriteIds
-        case playCounts
         case quarantined
         case tagsByPresetId
         case playlists
@@ -43,7 +39,6 @@ public struct PresetLibraryStoreData: Codable, Equatable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.userFolders = try container.decodeIfPresent([String].self, forKey: .userFolders) ?? []
         self.favoriteIds = try container.decodeIfPresent(Set<String>.self, forKey: .favoriteIds) ?? []
-        self.playCounts = try container.decodeIfPresent([String: Int].self, forKey: .playCounts) ?? [:]
         self.quarantined = try container.decodeIfPresent([String: String].self, forKey: .quarantined) ?? [:]
         self.tagsByPresetId = try container.decodeIfPresent([String: [String]].self, forKey: .tagsByPresetId) ?? [:]
         self.playlists = try container.decodeIfPresent([PresetPlaylist].self, forKey: .playlists) ?? []

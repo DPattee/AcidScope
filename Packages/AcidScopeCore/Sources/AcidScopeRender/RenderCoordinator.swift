@@ -11,7 +11,7 @@ public final class RenderCoordinator: @unchecked Sendable {
         case loadPreset(path: String, smooth: Bool)
         case setPlayback(PlaybackState)
         case resize(width: Int, height: Int)
-        case setTargetFPS(Int)
+        case setTargetFPS(Double)
         case setPaused(Bool)
         case setIdle(Bool)
         case stop
@@ -23,6 +23,9 @@ public final class RenderCoordinator: @unchecked Sendable {
         var onPresetSwitchFailed: (@Sendable (String, String) -> Void)?
         var onPresetSwitchRequested: (@Sendable (Bool) -> Void)?
         var onError: (@Sendable (String) -> Void)?
+        var onFramePublished: (@Sendable () -> Void)?
+        var onProcessedPCM: (@Sendable (UnsafePointer<Float>, Int, Double) -> Void)?
+        var ndiReceiverCountProvider: (@Sendable () -> Int)?
     }
 
     public let surfacePool: IOSurfacePool
@@ -34,8 +37,12 @@ public final class RenderCoordinator: @unchecked Sendable {
     private let lifecycleLock = Mutex<ThreadState>(ThreadState())
     private let sampleRateBox = Mutex<Double>(48_000.0)
     private let wakeCondition = NSCondition()
+    private let pacerQueue = DispatchQueue(label: "com.acidscope.render.pacer", qos: .userInteractive)
+    private var pacerTimer: DispatchSourceTimer?
+    private var pacerArmedFPS: Double = 0
     private var displaySyncActive = false
     private var hasPendingDisplayTick = false
+    private var hasPendingTimerTick = false
     private var hasPendingCommands = false
     private let initSemaphore = DispatchSemaphore(value: 0)
     private let exitSemaphore = DispatchSemaphore(value: 0)
@@ -48,7 +55,7 @@ public final class RenderCoordinator: @unchecked Sendable {
 
     private let initialWidth: Int
     private let initialHeight: Int
-    private let initialFPS: Int
+    private let initialFPS: Double
 
     public var onAudioLevels: (@Sendable (AudioLevels) -> Void)? {
         get { callbacksBox.withLock { $0.onAudioLevels } }
@@ -75,6 +82,21 @@ public final class RenderCoordinator: @unchecked Sendable {
         set { callbacksBox.withLock { $0.onError = newValue } }
     }
 
+    public var onFramePublished: (@Sendable () -> Void)? {
+        get { callbacksBox.withLock { $0.onFramePublished } }
+        set { callbacksBox.withLock { $0.onFramePublished = newValue } }
+    }
+
+    public var onProcessedPCM: (@Sendable (UnsafePointer<Float>, Int, Double) -> Void)? {
+        get { callbacksBox.withLock { $0.onProcessedPCM } }
+        set { callbacksBox.withLock { $0.onProcessedPCM = newValue } }
+    }
+
+    public var ndiReceiverCountProvider: (@Sendable () -> Int)? {
+        get { callbacksBox.withLock { $0.ndiReceiverCountProvider } }
+        set { callbacksBox.withLock { $0.ndiReceiverCountProvider = newValue } }
+    }
+
     public var isRunning: Bool {
         lifecycleLock.withLock { $0.isRunning }
     }
@@ -92,7 +114,7 @@ public final class RenderCoordinator: @unchecked Sendable {
         self.audioRouter = audioRouter
         self.initialWidth = max(16, width)
         self.initialHeight = max(16, height)
-        self.initialFPS = max(1, min(targetFPS, 120))
+        self.initialFPS = Double(max(1, min(targetFPS, 120)))
     }
 
     deinit {
@@ -161,7 +183,11 @@ public final class RenderCoordinator: @unchecked Sendable {
     }
 
     public func setTargetFPS(_ fps: Int) {
-        enqueue(.setTargetFPS(max(1, min(fps, 120))))
+        setTargetFPS(Double(fps))
+    }
+
+    public func setTargetFPS(_ fps: Double) {
+        enqueue(.setTargetFPS(max(1.0, min(fps, 120.0))))
     }
 
     public func setPaused(_ paused: Bool) {
@@ -208,8 +234,47 @@ public final class RenderCoordinator: @unchecked Sendable {
         engine.setMeshSize(width: state.meshWidth, height: state.meshHeight)
     }
 
+    private func armHeadlessPacer(fps: Double) {
+        let clamped = max(1.0, min(fps, 120.0))
+        if pacerTimer != nil && abs(pacerArmedFPS - clamped) < 0.01 {
+            return
+        }
+        disarmHeadlessPacer()
+        let intervalNanos = max(1_000_000, Int((1_000_000_000.0 / clamped).rounded()))
+        let timer = DispatchSource.makeTimerSource(flags: .strict, queue: pacerQueue)
+        timer.schedule(
+            deadline: .now() + .nanoseconds(intervalNanos),
+            repeating: .nanoseconds(intervalNanos),
+            leeway: .nanoseconds(500_000)
+        )
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.wakeCondition.lock()
+            self.hasPendingTimerTick = true
+            self.wakeCondition.signal()
+            self.wakeCondition.unlock()
+        }
+        timer.resume()
+        pacerTimer = timer
+        pacerArmedFPS = clamped
+    }
+
+    private func disarmHeadlessPacer() {
+        if let timer = pacerTimer {
+            timer.cancel()
+            pacerTimer = nil
+            pacerArmedFPS = 0
+        }
+        wakeCondition.lock()
+        hasPendingTimerTick = false
+        wakeCondition.unlock()
+    }
+
     private func renderThreadMain() {
-        defer { exitSemaphore.signal() }
+        defer {
+            disarmHeadlessPacer()
+            exitSemaphore.signal()
+        }
 
         let engine: ProjectMOffscreenEngine
         do {
@@ -220,7 +285,7 @@ public final class RenderCoordinator: @unchecked Sendable {
             return
         }
 
-        engine.setFPS(initialFPS)
+        engine.setFPS(max(1, Int(initialFPS.rounded())))
         engine.setPresetFailedHandler { [weak self] filename, message in
             self?.callbacksBox.withLock { $0.onPresetSwitchFailed }?(filename, message)
         }
@@ -230,19 +295,19 @@ public final class RenderCoordinator: @unchecked Sendable {
         surfacePool.updateSurfaces(from: engine)
         initSemaphore.signal()
 
-        var targetFPS = initialFPS
+        var targetFPS: Double = initialFPS
         var isPaused = false
         var isIdle = false
         var emittedIdleMetrics = false
         var shouldStop = false
         var scratchPCM = [Float](repeating: 0, count: 2_048 * 2)
+        let scratchSilence = [Float](repeating: 0, count: 2_048 * 2)
 
         // Metrics tracking
         var framesInWindow = 0
         var droppedFrames = 0
         var gpuMsAccum: Double = 0
         var lastMetricsTime = DispatchTime.now().uptimeNanoseconds
-        var nextFrameDeadline = DispatchTime.now().uptimeNanoseconds
 
         while !shouldStop {
             // Drain queued control commands and clear wake flag
@@ -270,7 +335,7 @@ public final class RenderCoordinator: @unchecked Sendable {
                     pendingResize = (width: max(16, w), height: max(16, h))
                 case .setTargetFPS(let fps):
                     targetFPS = fps
-                    engine.setFPS(fps)
+                    engine.setFPS(max(1, Int(fps.rounded())))
                 case .setPaused(let paused):
                     isPaused = paused
                 case .setIdle(let idle):
@@ -301,11 +366,13 @@ public final class RenderCoordinator: @unchecked Sendable {
             }
 
             if isPaused || isIdle {
+                disarmHeadlessPacer()
                 if isIdle && !emittedIdleMetrics {
+                    let receiverCount = callbacksBox.withLock { $0.ndiReceiverCountProvider }?() ?? 0
                     let idleMetrics = RenderMetrics(
                         renderFps: 0,
                         gpuFrameMs: 0,
-                        ndiReceiverCount: 0,
+                        ndiReceiverCount: receiverCount,
                         droppedFrames: droppedFrames
                     )
                     callbacksBox.withLock { $0.onMetrics }?(idleMetrics)
@@ -318,32 +385,49 @@ public final class RenderCoordinator: @unchecked Sendable {
                     wakeCondition.wait()
                 }
                 wakeCondition.unlock()
-                nextFrameDeadline = DispatchTime.now().uptimeNanoseconds
-                lastMetricsTime = nextFrameDeadline
+                lastMetricsTime = DispatchTime.now().uptimeNanoseconds
                 continue
             }
 
-            // Drain PCM from lock-free ring buffer and run AudioRouter conditioning
+            // Drain PCM from lock-free ring buffer (up to 4 chunks = 8,192 frames/tick for 96–192 kHz streams).
+            // Deliver clean pre-AGC audio (or silence when muted) to `onProcessedPCM` before running `AudioRouter`.
             let sr = sampleRateBox.withLock { $0 }
             let maxFrames = scratchPCM.count / 2
-            let readFrames = scratchPCM.withUnsafeMutableBufferPointer { buf -> Int in
-                guard let base = buf.baseAddress else { return 0 }
-                return ringBuffer.readInterleavedStereo(into: base, maxFrames: maxFrames)
-            }
+            let isMuted = audioRouter.settings.isMuted
+            let pcmCallback = callbacksBox.withLock { $0.onProcessedPCM }
+            var lastLevels: AudioLevels?
+            for _ in 0..<4 {
+                let readFrames = scratchPCM.withUnsafeMutableBufferPointer { buf -> Int in
+                    guard let base = buf.baseAddress else { return 0 }
+                    return ringBuffer.readInterleavedStereo(into: base, maxFrames: maxFrames)
+                }
+                guard readFrames > 0 else { break }
 
-            let levels: AudioLevels
-            if readFrames > 0 {
-                levels = scratchPCM.withUnsafeMutableBufferPointer { buf -> AudioLevels in
+                let computedLevels = scratchPCM.withUnsafeMutableBufferPointer { buf -> AudioLevels in
                     guard let base = buf.baseAddress else {
                         return AudioLevels(rmsL: 0, rmsR: 0, peakL: 0, peakR: 0, bass: 0, mid: 0, treble: 0, isSilent: true)
+                    }
+                    if let pcmCallback {
+                        if isMuted {
+                            scratchSilence.withUnsafeBufferPointer { silBuf in
+                                guard let silBase = silBuf.baseAddress else { return }
+                                pcmCallback(silBase, readFrames, sr)
+                            }
+                        } else {
+                            pcmCallback(base, readFrames, sr)
+                        }
                     }
                     let computed = audioRouter.process(samples: base, frameCount: readFrames, sampleRate: sr)
                     engine.addPCMStereo(base, frameCount: readFrames)
                     return computed
                 }
-            } else {
-                levels = AudioLevels(rmsL: 0, rmsR: 0, peakL: 0, peakR: 0, bass: 0, mid: 0, treble: 0, isSilent: true)
+                lastLevels = computedLevels
+                if readFrames < maxFrames {
+                    break
+                }
             }
+
+            let levels = lastLevels ?? AudioLevels(rmsL: 0, rmsR: 0, peakL: 0, peakR: 0, bass: 0, mid: 0, treble: 0, isSilent: true)
 
             let nowForLevels = DispatchTime.now().uptimeNanoseconds
             if audioRouter.shouldEmitLevels(nowNanos: nowForLevels) {
@@ -356,6 +440,7 @@ public final class RenderCoordinator: @unchecked Sendable {
                 do {
                     try engine.render(intoSlot: writeSlot)
                     surfacePool.publish(slot: writeSlot)
+                    callbacksBox.withLock { $0.onFramePublished }?()
                     let renderEnd = DispatchTime.now().uptimeNanoseconds
                     gpuMsAccum += Double(renderEnd &- renderStart) / 1_000_000.0
                     framesInWindow += 1
@@ -374,12 +459,13 @@ public final class RenderCoordinator: @unchecked Sendable {
                 let fps = Double(framesInWindow) / max(elapsedSec, 0.001)
                 let avgMs = gpuMsAccum / Double(max(framesInWindow, 1))
                 if framesInWindow > 0 {
-                    engine.setFPS(max(15, min(Int(fps.rounded()), targetFPS)))
+                    engine.setFPS(max(15, min(Int(fps.rounded()), max(1, Int(targetFPS.rounded())))))
                 }
+                let receiverCount = callbacksBox.withLock { $0.ndiReceiverCountProvider }?() ?? 0
                 let metrics = RenderMetrics(
                     renderFps: fps,
                     gpuFrameMs: avgMs,
-                    ndiReceiverCount: 0,
+                    ndiReceiverCount: receiverCount,
                     droppedFrames: droppedFrames
                 )
                 callbacksBox.withLock { $0.onMetrics }?(metrics)
@@ -389,14 +475,19 @@ public final class RenderCoordinator: @unchecked Sendable {
             }
 
             // Frame pacing: couple to display VSync ticks when visualizer is visible,
-            // or drift-free deadline pacing otherwise.
-            let frameBudgetNanos = UInt64(1_000_000_000 / max(1, targetFPS))
+            // or a strict DispatchSourceTimer in headless / NDI-only mode.
+            let frameBudgetNanos = UInt64(1_000_000_000.0 / max(1.0, targetFPS))
             wakeCondition.lock()
+            let syncActive = displaySyncActive
             if hasPendingCommands {
                 wakeCondition.unlock()
                 continue
             }
-            if displaySyncActive {
+            wakeCondition.unlock()
+
+            if syncActive {
+                disarmHeadlessPacer()
+                wakeCondition.lock()
                 let fallbackTimeout = max(Double(frameBudgetNanos) * 2.0 / 1_000_000_000.0, 0.045)
                 let deadline = Date(timeIntervalSinceNow: fallbackTimeout)
                 while !hasPendingDisplayTick && !hasPendingCommands && displaySyncActive {
@@ -406,23 +497,19 @@ public final class RenderCoordinator: @unchecked Sendable {
                     wakeCondition.wait(until: deadline)
                 }
                 hasPendingDisplayTick = false
-                nextFrameDeadline = DispatchTime.now().uptimeNanoseconds
                 wakeCondition.unlock()
             } else {
-                nextFrameDeadline &+= frameBudgetNanos
-                let now = DispatchTime.now().uptimeNanoseconds
-                if now > nextFrameDeadline &+ frameBudgetNanos * 2 {
-                    droppedFrames += 1
-                    nextFrameDeadline = now
-                }
-                while !hasPendingCommands && !displaySyncActive {
-                    let current = DispatchTime.now().uptimeNanoseconds
-                    if current >= nextFrameDeadline {
+                armHeadlessPacer(fps: targetFPS)
+                wakeCondition.lock()
+                let fallbackTimeout = max(Double(frameBudgetNanos) * 3.0 / 1_000_000_000.0, 0.05)
+                let deadline = Date(timeIntervalSinceNow: fallbackTimeout)
+                while !hasPendingTimerTick && !hasPendingCommands && !displaySyncActive {
+                    if Date() >= deadline {
                         break
                     }
-                    let remainingSec = Double(nextFrameDeadline - current) / 1_000_000_000.0
-                    wakeCondition.wait(until: Date(timeIntervalSinceNow: remainingSec))
+                    wakeCondition.wait(until: deadline)
                 }
+                hasPendingTimerTick = false
                 wakeCondition.unlock()
             }
         }

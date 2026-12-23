@@ -310,6 +310,10 @@ struct RenderPipelineTests {
         coordinator.onMetrics = { m in
             metricsBox.withLock { $0 = m }
         }
+        let publishedCount = Atomic<Int>(0)
+        coordinator.onFramePublished = {
+            publishedCount.wrappingAdd(1, ordering: .relaxed)
+        }
 
         try coordinator.start()
         defer { coordinator.stop() }
@@ -329,8 +333,10 @@ struct RenderPipelineTests {
         #expect(idleMetrics?.renderFps == 0)
 
         let slotAtIdle = pool.latestTexture()?.slot
+        let publishedAtIdle = publishedCount.load(ordering: .relaxed)
         try await Task.sleep(for: .milliseconds(150))
         #expect(pool.latestTexture()?.slot == slotAtIdle)
+        #expect(publishedCount.load(ordering: .relaxed) == publishedAtIdle)
 
         // Push stale audio while idle and confirm resuming drains it cleanly
         let stalePCM = [Float](repeating: 0.42, count: 128 * 2)
@@ -348,6 +354,7 @@ struct RenderPipelineTests {
             return
         }
         #expect(afterResume.generation >= beforeIdle.generation)
-        #expect(afterResume.slot != slotAtIdle)
+        let publishedAfterResume = publishedCount.load(ordering: .relaxed)
+        #expect(publishedAfterResume > publishedAtIdle)
     }
 }

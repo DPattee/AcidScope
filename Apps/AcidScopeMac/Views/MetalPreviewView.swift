@@ -156,7 +156,10 @@ final class DisplaySyncedMTKView: MTKView {
 
     private func effectiveFrameRate() -> Int {
         let screenMax = window?.screen?.maximumFramesPerSecond ?? targetFPS
-        return max(15, min(targetFPS, max(30, screenMax)))
+        if screenMax > 0 {
+            return max(15, min(targetFPS, screenMax))
+        }
+        return max(15, targetFPS)
     }
 
     private func updateDisplayLinkFrameRate() {

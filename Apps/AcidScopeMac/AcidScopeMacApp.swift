@@ -27,6 +27,10 @@ final class AcidScopeAppDelegate: NSObject, NSApplicationDelegate {
         controller.bootstrap()
     }
 
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         visualizerController?.closeVisualizer()
         controller.shutdown()
@@ -38,7 +42,7 @@ struct AcidScopeMacApp: App {
     @NSApplicationDelegateAdaptor(AcidScopeAppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        Window("AcidScope Controls", id: "controls") {
+        Window("AcidScope Settings", id: "controls") {
             ControlWindowView(controller: appDelegate.controller)
         }
         .defaultSize(width: 900, height: 620)
@@ -74,9 +78,13 @@ struct AcidScopeMacApp: App {
             }
         }
 
-        MenuBarExtra("AcidScope", systemImage: appDelegate.controller.isVisualizerOpen ? "waveform.circle.fill" : "waveform") {
+        MenuBarExtra {
             MenuBarMenuView(controller: appDelegate.controller)
+        } label: {
+            Image(nsImage: MenuBarStatusIcon.image())
+                .renderingMode(.template)
         }
+        .menuBarExtraStyle(.menu)
     }
 }
 
@@ -85,12 +93,36 @@ private struct MenuBarMenuView: View {
     @Bindable var controller: AcidScopeAppController
     @Environment(\.openWindow) private var openWindow
 
+    private var statusLine: String {
+        let localOpen = controller.isVisualizerOpen
+        let ndi = controller.ndiVideo
+        if ndi.enabled {
+            if ndi.pauseWhenNoReceivers && ndi.receiverCount == 0 {
+                return localOpen ? "Local Display · NDI Standby (0 RX)" : "NDI Standby (0 RX)"
+            }
+            return localOpen
+                ? "Local + NDI · \(ndi.receiverCount) RX"
+                : "Headless NDI · \(ndi.receiverCount) RX"
+        }
+        if localOpen {
+            return "Local Display"
+        }
+        if controller.isControlPreviewVisible {
+            return "Control Preview"
+        }
+        return "Idle (0% GPU)"
+    }
+
     var body: some View {
+        Text(statusLine)
         Text(controller.currentPreset?.title ?? "No Preset")
         if let playlist = controller.activePlaylist {
             Text("Playlist: \(playlist.name)")
         }
         Text("Audio: \(controller.activeAudioSource.displayName)")
+        if controller.ndiVideo.enabled {
+            Text("NDI: \(controller.ndiVideo.width)×\(controller.ndiVideo.height) @ \(Int(controller.ndiVideo.fps.rounded())) · \(controller.ndiVideo.streamName)")
+        }
         Divider()
         Button("Previous Preset") { controller.previousPreset() }
         Button("Next Preset") { controller.nextPreset() }
@@ -156,6 +188,23 @@ private struct MenuBarMenuView: View {
                     }
                 }
             }
+            if !controller.ndiSources.isEmpty {
+                Section("NDI Sources") {
+                    ForEach(controller.ndiSources) { src in
+                        let isSelected = active.type == .ndi && active.identifier == src.name
+                        let suffix = (isSelected && active.ndiConnectionState != nil)
+                            ? " (\(active.ndiConnectionState!.rawValue.capitalized))"
+                            : ""
+                        Toggle(
+                            "\(src.name)\(suffix)",
+                            isOn: Binding(
+                                get: { isSelected },
+                                set: { _ in controller.selectNDIAudioSource(name: src.name, urlAddress: src.urlAddress) }
+                            )
+                        )
+                    }
+                }
+            }
         }
         Button(controller.audioSettings.isMuted ? "Unmute Audio" : "Mute Audio") {
             controller.toggleMute()
@@ -192,6 +241,13 @@ private struct MenuBarMenuView: View {
         Button(controller.isVisualizerOpen ? "Hide Visualizer" : "Show Visualizer") {
             controller.setVisualizerOpen(!controller.isVisualizerOpen)
         }
+        Toggle(
+            "NDI Output: \(controller.ndiVideo.streamName)",
+            isOn: Binding(
+                get: { controller.ndiVideo.enabled },
+                set: { controller.setNDIVideoEnabled($0) }
+            )
+        )
         Divider()
         Button("Quit AcidScope") {
             NSApplication.shared.terminate(nil)

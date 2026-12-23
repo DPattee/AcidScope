@@ -42,6 +42,13 @@ struct RetroHUDOverlayView: View {
                                 Text("[MUTE]")
                                     .foregroundStyle(palette.danger)
                             }
+                            if controller.ndiVideo.enabled {
+                                let label = controller.ndiVideo.receiverCount > 0
+                                    ? "[NDI · \(controller.ndiVideo.receiverCount) RX]"
+                                    : "[NDI]"
+                                Text(label)
+                                    .foregroundStyle(palette.accent)
+                            }
                         }
                         .font(.system(size: 12, design: .monospaced))
                     }
@@ -58,21 +65,6 @@ struct RetroHUDOverlayView: View {
                 .padding(.horizontal, 18)
                 .padding(.vertical, 12)
                 .background(palette.hudBackground)
-                .overlay {
-                    if controller.hudScanlinesEnabled {
-                        Canvas { context, size in
-                            var y: CGFloat = 0
-                            while y < size.height {
-                                context.fill(
-                                    Path(CGRect(x: 0, y: y, width: size.width, height: 1)),
-                                    with: .color(Color.black.opacity(0.16))
-                                )
-                                y += 3
-                            }
-                        }
-                        .allowsHitTesting(false)
-                    }
-                }
                 .overlay(
                     RoundedRectangle(cornerRadius: 8)
                         .stroke(palette.hudBorder, lineWidth: 1)
@@ -464,6 +456,9 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
             return true
         case "p":
             controller.togglePause()
+            return true
+        case "n":
+            controller.toggleNDIVideo()
             return true
         default:
             return false

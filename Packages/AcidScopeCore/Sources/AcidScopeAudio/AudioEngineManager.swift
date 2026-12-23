@@ -9,11 +9,14 @@ public final class AudioEngineManager: @unchecked Sendable {
     public let router: AudioRouter
     public let inputSource: CoreAudioInputSource
     public let systemAudioProvider: any SystemAudioCaptureProvider
+    public let ndiDiscovery: NDIDiscoveryService
+    public let ndiAudioSource: NDIAudioReceiveSource
 
     private struct Callbacks: Sendable {
         var onTargetProcessExited: (@Sendable (String) -> Void)?
         var onSampleRateChanged: (@Sendable (Double) -> Void)?
         var onActiveInputDeviceDisconnected: (@Sendable (String) -> Void)?
+        var onNDIConnectionStateChanged: (@Sendable (NDIConnectionState) -> Void)?
     }
 
     private let lifecycleLock = Mutex<Void>(())
@@ -52,16 +55,29 @@ public final class AudioEngineManager: @unchecked Sendable {
         set { callbacksBox.withLock { $0.onActiveInputDeviceDisconnected = newValue } }
     }
 
+    public var onNDISourcesChanged: (@Sendable ([NDISourceDescriptor]) -> Void)? {
+        get { ndiDiscovery.onSourcesChanged }
+        set { ndiDiscovery.onSourcesChanged = newValue }
+    }
+
+    public var onNDIConnectionStateChanged: (@Sendable (NDIConnectionState) -> Void)? {
+        get { callbacksBox.withLock { $0.onNDIConnectionStateChanged } }
+        set { callbacksBox.withLock { $0.onNDIConnectionStateChanged = newValue } }
+    }
+
     public init(
         ringBuffer: LockFreeAudioRingBuffer = LockFreeAudioRingBuffer(capacityFrames: 16_384),
         router: AudioRouter = AudioRouter(),
-        systemAudioProvider: (any SystemAudioCaptureProvider)? = nil
+        systemAudioProvider: (any SystemAudioCaptureProvider)? = nil,
+        ndiDiscovery: NDIDiscoveryService? = nil
     ) {
         self.ringBuffer = ringBuffer
         self.router = router
         self.inputSource = CoreAudioInputSource(ringBuffer: ringBuffer)
         let provider = systemAudioProvider ?? ProcessTapSource(ringBuffer: ringBuffer)
         self.systemAudioProvider = provider
+        self.ndiDiscovery = ndiDiscovery ?? NDIDiscoveryService()
+        self.ndiAudioSource = NDIAudioReceiveSource(ringBuffer: ringBuffer)
 
         provider.onTargetProcessExited = { [weak self] appName in
             guard let self else { return }
@@ -117,6 +133,42 @@ public final class AudioEngineManager: @unchecked Sendable {
             let callback = self.callbacksBox.withLock { $0.onActiveInputDeviceDisconnected }
             callback?(deviceName)
         }
+
+        self.ndiAudioSource.onConnectionStateChanged = { [weak self] state in
+            guard let self else { return }
+            self.activeSourceBox.withLock { source in
+                guard source.type == .ndi else { return }
+                source = ActiveAudioSource(
+                    type: source.type,
+                    identifier: source.identifier,
+                    displayName: source.displayName,
+                    channelOffset: source.channelOffset,
+                    sampleRate: source.sampleRate,
+                    channels: source.channels,
+                    ndiConnectionState: state
+                )
+            }
+            let callback = self.callbacksBox.withLock { $0.onNDIConnectionStateChanged }
+            callback?(state)
+        }
+
+        self.ndiAudioSource.onFormatChanged = { [weak self] newRate, newChannels in
+            guard let self else { return }
+            self.activeSourceBox.withLock { source in
+                guard source.type == .ndi else { return }
+                source = ActiveAudioSource(
+                    type: source.type,
+                    identifier: source.identifier,
+                    displayName: source.displayName,
+                    channelOffset: source.channelOffset,
+                    sampleRate: newRate,
+                    channels: newChannels,
+                    ndiConnectionState: source.ndiConnectionState
+                )
+            }
+            let callback = self.callbacksBox.withLock { $0.onSampleRateChanged }
+            callback?(newRate)
+        }
     }
 
     public var activeSource: ActiveAudioSource {
@@ -133,6 +185,46 @@ public final class AudioEngineManager: @unchecked Sendable {
 
     public func availableRunningApps() -> [RunningAudioApp] {
         systemAudioProvider.enumerateRunningAudioApps()
+    }
+
+    public func availableNDISources() -> [NDISourceDescriptor] {
+        ndiDiscovery.discoveredSources
+    }
+
+    public func startNDIDiscovery() {
+        ndiDiscovery.start()
+    }
+
+    public func stopNDIDiscovery() {
+        ndiDiscovery.stop()
+    }
+
+    public func refreshNDISources() {
+        ndiDiscovery.refreshNow()
+    }
+
+    public func updateNDIDiscovery(groups: String?, extraIPs: String?) {
+        ndiDiscovery.updateConfiguration(groups: groups, extraIPs: extraIPs)
+    }
+
+    public func selectNDISource(name: String, urlAddress: String? = nil, channelOffset: Int = 0) throws -> ActiveAudioSource {
+        try lifecycleLock.withLock { _ in
+            stopAllLocked()
+            ringBuffer.requestReset()
+            let resolvedURL = urlAddress ?? availableNDISources().first(where: { $0.name == name })?.urlAddress
+            try ndiAudioSource.start(sourceName: name, urlAddress: resolvedURL, channelOffset: channelOffset)
+            let source = ActiveAudioSource(
+                type: .ndi,
+                identifier: name,
+                displayName: name,
+                channelOffset: channelOffset,
+                sampleRate: ndiAudioSource.activeSampleRate,
+                channels: ndiAudioSource.activeChannels,
+                ndiConnectionState: .connecting
+            )
+            activeSourceBox.withLock { $0 = source }
+            return source
+        }
     }
 
     public func selectSystemTap() throws -> ActiveAudioSource {
@@ -208,6 +300,7 @@ public final class AudioEngineManager: @unchecked Sendable {
     private func stopAllLocked() {
         inputSource.stop()
         systemAudioProvider.stopSync()
+        ndiAudioSource.stop()
         activeSourceBox.withLock {
             $0 = ActiveAudioSource(type: .inputDevice, displayName: "Stopped")
         }

@@ -15,24 +15,37 @@ public final class AudioRouter: @unchecked Sendable {
     private let agcMaxGain: Float = 8.0
     private let agcNoiseFloor: Float = 0.001 // -60 dBFS
 
-    // Lightweight 1-pole crossover state (render-thread owned)
-    private var lpBass: Float = 0.0
-    private var lpMid: Float = 0.0
+    // Lightweight 1-pole stereo crossover state (render-thread owned)
+    private var lpBassL: Float = 0.0
+    private var lpMidL: Float = 0.0
+    private var lpBassR: Float = 0.0
+    private var lpMidR: Float = 0.0
 
     public init(initialSettings: AudioSettings = AudioSettings()) {
-        self.settingsBox = Mutex(initialSettings)
+        self.settingsBox = Mutex(Self.clamped(initialSettings))
     }
 
     public var settings: AudioSettings {
         get { settingsBox.withLock { $0 } }
         set {
-            let clamped = AudioSettings(
-                gainDb: min(max(newValue.gainDb, -24.0), 24.0),
-                agcEnabled: newValue.agcEnabled,
-                isMuted: newValue.isMuted
-            )
+            let clamped = Self.clamped(newValue)
             settingsBox.withLock { $0 = clamped }
         }
+    }
+
+    private static func clamped(_ value: AudioSettings) -> AudioSettings {
+        let gain = value.gainDb.isFinite ? min(max(value.gainDb, -24.0), 24.0) : 0.0
+        let bass = value.bassSensitivity.isFinite ? min(max(value.bassSensitivity, 0.0), 3.0) : 1.0
+        let mid = value.midSensitivity.isFinite ? min(max(value.midSensitivity, 0.0), 3.0) : 1.0
+        let treble = value.trebleSensitivity.isFinite ? min(max(value.trebleSensitivity, 0.0), 3.0) : 1.0
+        return AudioSettings(
+            gainDb: gain,
+            agcEnabled: value.agcEnabled,
+            isMuted: value.isMuted,
+            bassSensitivity: bass,
+            midSensitivity: mid,
+            trebleSensitivity: treble
+        )
     }
 
     /// Processes interleaved stereo Float32 samples in place and returns normalized `[0, 1]` meter telemetry.
@@ -56,6 +69,15 @@ public final class AudioRouter: @unchecked Sendable {
         let alphaBass = Float(1.0 - exp(-2.0 * Double.pi * 250.0 / sr))
         let alphaMid = Float(1.0 - exp(-2.0 * Double.pi * 2_500.0 / sr))
 
+        let bassSens = Float(current.bassSensitivity)
+        let midSens = Float(current.midSensitivity)
+        let trebSens = Float(current.trebleSensitivity)
+        let isUnityBands = abs(bassSens - 1.0) < 0.0001
+            && abs(midSens - 1.0) < 0.0001
+            && abs(trebSens - 1.0) < 0.0001
+
+        var sumSqPreL: Float = 0
+        var sumSqPreR: Float = 0
         var sumSqL: Float = 0
         var sumSqR: Float = 0
         var peakL: Float = 0
@@ -67,12 +89,34 @@ public final class AudioRouter: @unchecked Sendable {
         let activeGain = linearGain * (current.agcEnabled ? agcGain : 1.0)
 
         for i in 0..<frameCount {
-            var l = samples[i * 2] * activeGain
-            var r = samples[i * 2 + 1] * activeGain
-
             // Soft clamp to [-1, 1] to keep MilkDrop waveforms clean under high gain
-            l = min(max(l, -1.0), 1.0)
-            r = min(max(r, -1.0), 1.0)
+            let preL = min(max(samples[i * 2] * activeGain, -1.0), 1.0)
+            let preR = min(max(samples[i * 2 + 1] * activeGain, -1.0), 1.0)
+            sumSqPreL += preL * preL
+            sumSqPreR += preR * preR
+
+            lpBassL += alphaBass * (preL - lpBassL)
+            lpMidL += alphaMid * (preL - lpMidL)
+            lpBassR += alphaBass * (preR - lpBassR)
+            lpMidR += alphaMid * (preR - lpMidR)
+
+            let bassL = lpBassL * bassSens
+            let midL = (lpMidL - lpBassL) * midSens
+            let trebL = (preL - lpMidL) * trebSens
+
+            let bassR = lpBassR * bassSens
+            let midR = (lpMidR - lpBassR) * midSens
+            let trebR = (preR - lpMidR) * trebSens
+
+            let l: Float
+            let r: Float
+            if isUnityBands {
+                l = preL
+                r = preR
+            } else {
+                l = min(max(bassL + midL + trebL, -1.0), 1.0)
+                r = min(max(bassR + midR + trebR, -1.0), 1.0)
+            }
             samples[i * 2] = l
             samples[i * 2 + 1] = r
 
@@ -83,26 +127,23 @@ public final class AudioRouter: @unchecked Sendable {
             sumSqL += l * l
             sumSqR += r * r
 
-            let mono = 0.5 * (l + r)
-            lpBass += alphaBass * (mono - lpBass)
-            lpMid += alphaMid * (mono - lpMid)
-            let bass = lpBass
-            let mid = lpMid - lpBass
-            let treb = mono - lpMid
+            let monoBass = 0.5 * (bassL + bassR)
+            let monoMid = 0.5 * (midL + midR)
+            let monoTreb = 0.5 * (trebL + trebR)
 
-            sumSqBass += bass * bass
-            sumSqMid += mid * mid
-            sumSqTreb += treb * treb
+            sumSqBass += monoBass * monoBass
+            sumSqMid += monoMid * monoMid
+            sumSqTreb += monoTreb * monoTreb
         }
 
         let invN = 1.0 / Float(frameCount)
         let rmsL = sqrt(sumSqL * invN)
         let rmsR = sqrt(sumSqR * invN)
-        let combinedRMS = 0.5 * (rmsL + rmsR)
+        let preCombinedRMS = 0.5 * (sqrt(sumSqPreL * invN) + sqrt(sumSqPreR * invN))
 
-        // Update AGC envelope follower using pre-AGC level estimate
+        // Update AGC envelope follower using pre-AGC, pre-band level estimate
         if current.agcEnabled {
-            let inputRMS = (agcGain > 0.0001) ? (combinedRMS / agcGain) : combinedRMS
+            let inputRMS = (agcGain > 0.0001) ? (preCombinedRMS / agcGain) : preCombinedRMS
             if inputRMS > agcNoiseFloor {
                 let desired = min(max(agcTargetRMS / inputRMS, agcMinGain), agcMaxGain)
                 // Faster attack (attenuation) than release (boost)
