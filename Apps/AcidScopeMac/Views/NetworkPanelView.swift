@@ -153,30 +153,7 @@ struct NetworkPanelView: View {
                     Label("NDI Network", systemImage: "network")
                 }
 
-                GroupBox {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 8) {
-                            Text("LAN REST & WebSocket Control")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(palette.primaryText)
-                            Text("COMING SOON")
-                                .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(palette.secondaryAccent.opacity(0.18))
-                                .foregroundStyle(palette.secondaryAccent)
-                                .clipShape(RoundedRectangle(cornerRadius: 3))
-                            Spacer()
-                        }
-
-                        Text("Control AcidScope over your local network from the CLI and iOS Companion app with Bonjour (_acidscope._tcp) discovery and PIN/QR pairing.")
-                            .font(.caption)
-                            .foregroundStyle(palette.secondaryText)
-                    }
-                    .padding(6)
-                } label: {
-                    Label("Remote Control API", systemImage: "antenna.radiowaves.left.and.right")
-                }
+                RemoteControlPanelView(controller: controller, embedded: true)
             }
             .padding(14)
         }
