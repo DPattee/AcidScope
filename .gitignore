@@ -52,7 +52,7 @@ ThirdParty/projectM/build/
 ThirdParty/projectM/dist/
 ThirdParty/projectM/lib/
 ThirdParty/projectM/include/
-ThirdParty/projectM/libprojectM.xcframework/
+ThirdParty/projectM/libprojectM.xcframework
 ThirdParty/NDI/libndi.dylib
 ThirdParty/NDI/lib/
 ThirdParty/NDI/include/*.h
