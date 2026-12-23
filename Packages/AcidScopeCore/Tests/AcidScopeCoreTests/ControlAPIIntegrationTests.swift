@@ -4,6 +4,31 @@ import Foundation
 import Testing
 @testable import AcidScopeControl
 
+private struct StubTokenAuthProvider: ControlAuthProvider {
+    let validToken: String
+    nonisolated var authRequired: Bool { true }
+
+    func authenticate(bearerToken: String) async -> AuthenticatedClient? {
+        guard bearerToken == validToken else { return nil }
+        return .paired(
+            ClientInfo(
+                clientId: "stub-client",
+                clientName: "Stub",
+                clientType: .cli,
+                createdAt: Date(),
+                lastSeenAt: Date()
+            )
+        )
+    }
+
+    func pair(request: PairingRequest) async throws -> PairingResponse {
+        throw AuthError.unavailable("Disabled in stub.")
+    }
+
+    func listClients() async -> [ClientInfo] { [] }
+    func revokeClient(id: String) async -> Bool { false }
+}
+
 @MainActor
 struct ControlAPIIntegrationTests {
     @MainActor
@@ -25,7 +50,10 @@ struct ControlAPIIntegrationTests {
         }
     }
 
-    private func makeHarness(seedPresets: Bool = true) async throws -> TestHarness {
+    private func makeHarness(
+        seedPresets: Bool = true,
+        authProvider: (any ControlAuthProvider)? = nil
+    ) async throws -> TestHarness {
         let suiteName = "com.acidscope.tests.api.\(UUID().uuidString)"
         guard let defaults = UserDefaults(suiteName: suiteName) else {
             throw NSError(domain: "Test", code: 1)
@@ -47,7 +75,8 @@ struct ControlAPIIntegrationTests {
         let controller = AcidScopeAppController(
             userDefaults: defaults,
             presetStoreURL: storeURL,
-            autoStartControlServer: false
+            autoStartControlServer: false,
+            authProvider: authProvider
         )
 
         var rcSettings = controller.remoteControlSettings
@@ -79,9 +108,10 @@ struct ControlAPIIntegrationTests {
 
     private func withHarness(
         seedPresets: Bool = true,
+        authProvider: (any ControlAuthProvider)? = nil,
         _ body: @MainActor (TestHarness) async throws -> Void
     ) async throws {
-        let harness = try await makeHarness(seedPresets: seedPresets)
+        let harness = try await makeHarness(seedPresets: seedPresets, authProvider: authProvider)
         do {
             try await body(harness)
             await harness.tearDown()
@@ -91,7 +121,7 @@ struct ControlAPIIntegrationTests {
         }
     }
 
-    @Test func exercisesAllRestEndpointsAndSnapshotJPEG() async throws {
+    @Test func exercisesImplementedRestEndpointsAndRejectsRemovedOnes() async throws {
         try await withHarness { harness in
             let client = harness.makeClient()
 
@@ -117,12 +147,53 @@ struct ControlAPIIntegrationTests {
             #expect(state.serverId == harness.controller.serverId)
             #expect(state.presetCount == 3)
 
-            // Presets list & filter
+            // Visualizer lifecycle start / stop (Option B)
+            var toggledOpenCalls: [Bool] = []
+            harness.controller.onToggleVisualizerWindow = { toggledOpenCalls.append($0) }
+
+            _ = try await client.patchPlayback(PlaybackPatchRequest(isPaused: true))
+            #expect(harness.controller.playback.isPaused == true)
+
+            var emptyStartReq = URLRequest(url: harness.baseURL.appendingPathComponent("api/v1/visualizer/start"))
+            emptyStartReq.httpMethod = "POST"
+            let (emptyStartData, emptyStartResp) = try await URLSession.shared.data(for: emptyStartReq)
+            #expect((emptyStartResp as? HTTPURLResponse)?.statusCode == 200)
+            let startedSnapshot = try AcidScopeJSONCodec.makeDecoder().decode(AppStateSnapshot.self, from: emptyStartData)
+            #expect(startedSnapshot.video.local.enabled == true)
+            #expect(startedSnapshot.playback.isPaused == false)
+            #expect(harness.controller.isVisualizerOpen == true)
+            #expect(toggledOpenCalls == [true])
+
+            let ndiStarted = try await client.startVisualizer(VisualizerLifecycleRequest(local: false, ndi: true))
+            #expect(ndiStarted.video.local.enabled == true)
+            #expect(ndiStarted.video.ndi.enabled == true)
+            #expect(toggledOpenCalls == [true])
+
+            let localStopped = try await client.stopVisualizer(VisualizerLifecycleRequest(local: true))
+            #expect(localStopped.video.local.enabled == false)
+            #expect(localStopped.video.ndi.enabled == true)
+            #expect(toggledOpenCalls == [true, false])
+
+            var emptyStopReq = URLRequest(url: harness.baseURL.appendingPathComponent("api/v1/visualizer/stop"))
+            emptyStopReq.httpMethod = "POST"
+            let (emptyStopData, emptyStopResp) = try await URLSession.shared.data(for: emptyStopReq)
+            #expect((emptyStopResp as? HTTPURLResponse)?.statusCode == 200)
+            let stoppedSnapshot = try AcidScopeJSONCodec.makeDecoder().decode(AppStateSnapshot.self, from: emptyStopData)
+            #expect(stoppedSnapshot.video.local.enabled == false)
+            #expect(stoppedSnapshot.video.ndi.enabled == false)
+
+            // Presets list & filter (removed folder query param must be ignored)
             let allPresets = try await client.listPresets()
             #expect(allPresets.totalCount == 3)
             let synthFiltered = try await client.listPresets(tag: "synth")
             #expect(synthFiltered.totalCount == 1)
             let firstPreset = try #require(allPresets.items.first)
+
+            let folderReq = URLRequest(url: URL(string: "\(harness.baseURL.absoluteString)/api/v1/presets?folder=NonexistentFolder")!)
+            let (folderData, folderResp) = try await URLSession.shared.data(for: folderReq)
+            #expect((folderResp as? HTTPURLResponse)?.statusCode == 200)
+            let folderList = try AcidScopeJSONCodec.makeDecoder().decode(PresetListResponse.self, from: folderData)
+            #expect(folderList.totalCount == 3)
 
             // Select by slug with omitted transition defaults to soft
             var rawSelectReq = URLRequest(url: harness.baseURL.appendingPathComponent("api/v1/presets/select"))
@@ -134,7 +205,7 @@ struct ControlAPIIntegrationTests {
             let selectedSnapshot = try AcidScopeJSONCodec.makeDecoder().decode(AppStateSnapshot.self, from: rawSelectData)
             #expect(selectedSnapshot.currentPreset?.id == firstPreset.id)
 
-            // Next / Previous / Random (including empty POST body compatibility)
+            // Next / Previous (including empty POST body compatibility) / Random
             _ = try await client.nextPreset()
             _ = try await client.previousPreset()
             _ = try await client.randomPreset(PresetRandomRequest(transition: .soft))
@@ -144,40 +215,18 @@ struct ControlAPIIntegrationTests {
             let (_, emptyNextResp) = try await URLSession.shared.data(for: emptyNextReq)
             #expect((emptyNextResp as? HTTPURLResponse)?.statusCode == 200)
 
-            // Patch preset (favorite, tags, quarantine)
-            let patchedPreset = try await client.patchPreset(
-                id: firstPreset.slug,
-                request: PresetPatchRequest(isFavorite: true, isQuarantined: nil, tags: ["ambient", "favorite-check"])
-            )
-            #expect(patchedPreset.isFavorite == true)
-            #expect(patchedPreset.tags.contains("ambient"))
-
+            // Tags list
             let tags = try await client.listTags()
-            #expect(tags.contains(where: { $0.tag == "ambient" }))
+            #expect(tags.contains(where: { $0.tag == "synth" }))
 
-            // Rescan
-            let rescan = try await client.rescanPresets()
-            #expect(rescan.totalCount == 3)
-
-            // Playlists CRUD (including omitted presetIds!) + random by playlist slug + 404 on unknown playlist
-            var rawPlaylistReq = URLRequest(url: harness.baseURL.appendingPathComponent("api/v1/playlists"))
-            rawPlaylistReq.httpMethod = "POST"
-            rawPlaylistReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            rawPlaylistReq.httpBody = Data(#"{"name":"Late Night"}"#.utf8)
-            let (rawPlaylistData, rawPlaylistResp) = try await URLSession.shared.data(for: rawPlaylistReq)
-            #expect((rawPlaylistResp as? HTTPURLResponse)?.statusCode == 201)
-            let createdPlaylist = try AcidScopeJSONCodec.makeDecoder().decode(PresetPlaylist.self, from: rawPlaylistData)
-            #expect(createdPlaylist.name == "Late Night")
-            #expect(createdPlaylist.presetIds.isEmpty)
-
-            let updatedPlaylist = try await client.patchPlaylist(
-                id: createdPlaylist.slug,
-                request: PlaylistPatchRequest(name: "Midnight Set", presetIds: [firstPreset.slug])
+            // Seed playlist via controller to test kept playlist endpoints & random by playlist slug
+            let createdPlaylist = try #require(
+                harness.controller.createPlaylist(name: "Midnight Set", presetIds: [firstPreset.id])
             )
-            #expect(updatedPlaylist.name == "Midnight Set")
-            #expect(updatedPlaylist.presetIds == [firstPreset.id])
+            let listedPlaylists = try await client.listPlaylists()
+            #expect(listedPlaylists.contains(where: { $0.id == createdPlaylist.id }))
 
-            let randomInPlaylist = try await client.randomPreset(PresetRandomRequest(playlistId: updatedPlaylist.slug))
+            let randomInPlaylist = try await client.randomPreset(PresetRandomRequest(playlistId: createdPlaylist.slug))
             #expect(randomInPlaylist.currentPreset?.id == firstPreset.id)
 
             do {
@@ -187,111 +236,69 @@ struct ControlAPIIntegrationTests {
                 if case .notFound = error { } else { Issue.record("Expected notFound, got \(error)") }
             }
 
-            let activeState = try await client.setActivePlaylist(ActivePlaylistSelectRequest(playlistId: updatedPlaylist.id))
-            #expect(activeState.activePlaylistId == updatedPlaylist.id)
+            let activeState = try await client.setActivePlaylist(ActivePlaylistSelectRequest(playlistId: createdPlaylist.id))
+            #expect(activeState.activePlaylistId == createdPlaylist.id)
 
             let clearedState = try await client.setActivePlaylist(ActivePlaylistSelectRequest(playlistId: nil))
             #expect(clearedState.activePlaylistId == nil)
 
-            try await client.deletePlaylist(id: updatedPlaylist.id)
+            harness.controller.deletePlaylist(id: createdPlaylist.id)
             #expect(try await client.listPlaylists().isEmpty)
 
-            // Playback patch
+            // Playback patch (kept fields apply; removed fields in raw JSON are ignored)
+            let originalPlayback = harness.controller.playback
             let playback = try await client.patchPlayback(
                 PlaybackPatchRequest(
                     isPresetLocked: true,
                     presetDurationSec: 42.0,
-                    beatSensitivity: 1.75,
-                    hardCutEnabled: true,
-                    hardCutSensitivity: 3.1,
-                    hardCutDurationSec: 12.0
+                    softCutDurationSec: 4.5,
+                    beatSensitivity: 1.75
                 )
             )
             #expect(playback.isPresetLocked == true)
             #expect(playback.presetDurationSec == 42.0)
-            #expect(playback.hardCutEnabled == true)
-            #expect(playback.hardCutSensitivity == 3.1)
-            #expect(playback.hardCutDurationSec == 12.0)
+            #expect(playback.softCutDurationSec == 4.5)
+            #expect(playback.beatSensitivity == 1.75)
 
-            // Audio sources & error propagation
-            let sources = try await client.listAudioSources()
-            #expect(sources.systemTapAvailable == true)
+            var rawPlaybackReq = URLRequest(url: harness.baseURL.appendingPathComponent("api/v1/playback"))
+            rawPlaybackReq.httpMethod = "PATCH"
+            rawPlaybackReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            rawPlaybackReq.httpBody = Data(#"{"hardCutEnabled":true,"hardCutSensitivity":9.0,"hardCutDurationSec":5.0,"meshWidth":128,"meshHeight":96}"#.utf8)
+            let (rawPlaybackData, rawPlaybackResp) = try await URLSession.shared.data(for: rawPlaybackReq)
+            #expect((rawPlaybackResp as? HTTPURLResponse)?.statusCode == 200)
+            let afterIgnoredPatch = try AcidScopeJSONCodec.makeDecoder().decode(PlaybackState.self, from: rawPlaybackData)
+            #expect(afterIgnoredPatch.hardCutEnabled == originalPlayback.hardCutEnabled)
+            #expect(afterIgnoredPatch.hardCutSensitivity == originalPlayback.hardCutSensitivity)
+            #expect(afterIgnoredPatch.hardCutDurationSec == originalPlayback.hardCutDurationSec)
+            #expect(afterIgnoredPatch.meshWidth == originalPlayback.meshWidth)
+            #expect(afterIgnoredPatch.meshHeight == originalPlayback.meshHeight)
 
-            do {
-                _ = try await client.selectAudioSource(AudioSourceSelectRequest(type: .appTap, identifier: nil))
-                Issue.record("Expected 400 for missing appTap identifier")
-            } catch let error as AcidScopeClientError {
-                if case .httpError(let status, _) = error {
-                    #expect(status == 400)
-                } else {
-                    Issue.record("Expected httpError(400), got \(error)")
-                }
-            }
-
-            do {
-                _ = try await client.selectAudioSource(AudioSourceSelectRequest(type: .appTap, identifier: "com.acidscope.nonexistent-app-xyz"))
-                Issue.record("Expected 404 for nonexistent appTap identifier")
-            } catch let error as AcidScopeClientError {
-                if case .notFound = error { } else { Issue.record("Expected notFound, got \(error)") }
-            }
-
-            do {
-                _ = try await client.selectAudioSource(AudioSourceSelectRequest(type: .inputDevice, identifier: "nonexistent-device-uid-xyz"))
-                Issue.record("Expected 404 for nonexistent inputDevice uid")
-            } catch let error as AcidScopeClientError {
-                if case .notFound = error { } else { Issue.record("Expected notFound, got \(error)") }
-            }
-
-            let audioState = try await client.patchAudioSettings(
-                AudioSettingsPatchRequest(
+            // Audio mute toggle preserves existing audio settings
+            harness.controller.updateAudioSettings(
+                AudioSettings(
                     gainDb: 3.5,
                     agcEnabled: false,
-                    isMuted: true,
+                    isMuted: false,
                     bassSensitivity: 1.5,
                     midSensitivity: 0.75,
                     trebleSensitivity: 2.0
                 )
             )
-            #expect(audioState.settings.gainDb == 3.5)
-            #expect(audioState.settings.agcEnabled == false)
-            #expect(audioState.settings.isMuted == true)
-            #expect(audioState.settings.bassSensitivity == 1.5)
-            #expect(audioState.settings.midSensitivity == 0.75)
-            #expect(audioState.settings.trebleSensitivity == 2.0)
+            let mutedState = try await client.setAudioMuted(AudioMuteRequest(isMuted: true))
+            #expect(mutedState.settings.isMuted == true)
+            #expect(mutedState.settings.gainDb == 3.5)
+            #expect(mutedState.settings.agcEnabled == false)
+            #expect(mutedState.settings.bassSensitivity == 1.5)
+            #expect(mutedState.settings.midSensitivity == 0.75)
+            #expect(mutedState.settings.trebleSensitivity == 2.0)
 
-            // Video displays, local patch must NOT open window when closed unless enabled == true
-            _ = try await client.listDisplays()
-            var toggledOpenCalls: [Bool] = []
-            harness.controller.onToggleVisualizerWindow = { toggledOpenCalls.append($0) }
-
-            let closedModeUpdate = try await client.patchLocalVideo(
-                LocalVideoPatchRequest(mode: .fullscreen, hudMode: .always, fps: 30)
-            )
-            #expect(closedModeUpdate.enabled == false)
-            #expect(closedModeUpdate.mode == .fullscreen)
-            #expect(closedModeUpdate.hudMode == .always)
-            #expect(closedModeUpdate.fps == 30)
-            #expect(harness.controller.isVisualizerOpen == false)
-            #expect(toggledOpenCalls.isEmpty)
-
-            let stayClosedUpdate = try await client.patchLocalVideo(
-                LocalVideoPatchRequest(enabled: false, mode: .windowed)
-            )
-            #expect(stayClosedUpdate.enabled == false)
-            #expect(stayClosedUpdate.mode == .windowed)
-            #expect(harness.controller.isVisualizerOpen == false)
-            #expect(toggledOpenCalls.isEmpty)
-
-            let ndiVideo = try await client.patchNDIVideo(
-                NDIVideoPatchRequest(enabled: true, streamName: "Studio Scope", width: 1280, height: 720, fps: 60, pixelFormat: .uyvy)
-            )
-            #expect(ndiVideo.enabled == true)
-            #expect(ndiVideo.streamName == "Studio Scope")
-            #expect(ndiVideo.width == 1280)
+            let unmutedState = try await client.setAudioMuted(AudioMuteRequest(isMuted: false))
+            #expect(unmutedState.settings.isMuted == false)
+            #expect(unmutedState.settings.gainDb == 3.5)
 
             // Snapshot returns 503 before any frame is rendered
             do {
-                _ = try await client.fetchSnapshotJPEG(width: 240, quality: 70)
+                _ = try await client.fetchSnapshotJPEG(width: 240)
                 Issue.record("Expected 503 before first rendered frame")
             } catch let error as AcidScopeClientError {
                 if case .httpError(let status, _) = error {
@@ -308,9 +315,35 @@ struct ControlAPIIntegrationTests {
                 let slot = try engine.renderNextSlot()
                 pool.publish(slot: slot)
 
-                let jpeg = try await client.fetchSnapshotJPEG(width: 240, quality: 75)
+                let jpeg = try await client.fetchSnapshotJPEG(width: 240)
                 #expect(jpeg.count > 16)
                 #expect(jpeg[0] == 0xFF && jpeg[1] == 0xD8 && jpeg[2] == 0xFF)
+            }
+
+            // Confirm all removed REST routes return 404
+            let removedRoutes: [(String, String)] = [
+                ("GET", "api/v1/auth/clients"),
+                ("DELETE", "api/v1/auth/clients/test-client"),
+                ("POST", "api/v1/presets/rescan"),
+                ("PATCH", "api/v1/presets/\(firstPreset.slug)"),
+                ("POST", "api/v1/playlists"),
+                ("PATCH", "api/v1/playlists/\(createdPlaylist.id)"),
+                ("DELETE", "api/v1/playlists/\(createdPlaylist.id)"),
+                ("GET", "api/v1/audio/sources"),
+                ("PUT", "api/v1/audio/source"),
+                ("PATCH", "api/v1/audio/settings"),
+                ("GET", "api/v1/video/displays"),
+                ("PATCH", "api/v1/video/local"),
+                ("PATCH", "api/v1/video/ndi")
+            ]
+            for (method, path) in removedRoutes {
+                var req = URLRequest(url: harness.baseURL.appendingPathComponent(path))
+                req.httpMethod = method
+                let (_, resp) = try await URLSession.shared.data(for: req)
+                #expect(
+                    (resp as? HTTPURLResponse)?.statusCode == 404,
+                    "Expected 404 for removed route \(method) /\(path)"
+                )
             }
         }
     }
@@ -320,7 +353,9 @@ struct ControlAPIIntegrationTests {
             let client = harness.makeClient()
             let allPresets = try await client.listPresets()
             let firstPreset = try #require(allPresets.items.first)
-            let playlist = try await client.createPlaylist(PlaylistCreateRequest(name: "WS Set", presetIds: [firstPreset.id]))
+            let playlist = try #require(
+                harness.controller.createPlaylist(name: "WS Set", presetIds: [firstPreset.id])
+            )
 
             let wsTask = try client.makeWebSocketTask()
             wsTask.resume()
@@ -364,7 +399,7 @@ struct ControlAPIIntegrationTests {
             _ = try await client.selectPreset(PresetSelectRequest(presetId: firstPreset.id))
             _ = try await client.setActivePlaylist(ActivePlaylistSelectRequest(playlistId: playlist.id))
             _ = try await client.setActivePlaylist(ActivePlaylistSelectRequest(playlistId: nil))
-            _ = try await client.patchPreset(id: firstPreset.id, request: PresetPatchRequest(isFavorite: true))
+            harness.controller.toggleFavorite(id: firstPreset.id)
 
             // 5. Playback + audio.levels + metrics.updated
             _ = try await client.patchPlayback(PlaybackPatchRequest(isPresetLocked: true))
@@ -404,6 +439,45 @@ struct ControlAPIIntegrationTests {
             #expect(sawPlayback == true)
             #expect(sawLevels == true)
             #expect(sawMetrics == true)
+        }
+    }
+
+    @Test func webSocketRejectsQueryTokenAndRequiresBearerHeader() async throws {
+        let token = "secret-test-token"
+        try await withHarness(seedPresets: false, authProvider: StubTokenAuthProvider(validToken: token)) { harness in
+            // 1. Plain HTTP fallback with ?token= must return 401
+            let queryHTTPURL = URL(string: "\(harness.baseURL.absoluteString)/api/v1/ws?token=\(token)")!
+            let (_, httpResp) = try await URLSession.shared.data(from: queryHTTPURL)
+            #expect((httpResp as? HTTPURLResponse)?.statusCode == 401)
+
+            // 2. WebSocket upgrade using ?token= without Bearer header must fail with 401
+            let queryWSURL = URL(string: "ws://127.0.0.1:\(harness.baseURL.port!)/api/v1/ws?token=\(token)")!
+            let rejectedTask = URLSession.shared.webSocketTask(with: queryWSURL)
+            rejectedTask.resume()
+            defer { rejectedTask.cancel(with: .normalClosure, reason: nil) }
+            do {
+                _ = try await rejectedTask.receive()
+                Issue.record("Expected WebSocket upgrade with ?token= to be rejected")
+            } catch {
+                // Expected rejection
+            }
+
+            // 3. WebSocket upgrade with Authorization: Bearer header succeeds
+            let client = harness.makeClient(token: token)
+            let wsTask = try client.makeWebSocketTask()
+            wsTask.resume()
+            defer { wsTask.cancel(with: .normalClosure, reason: nil) }
+            let message = try await wsTask.receive()
+            guard case .string(let text) = message else {
+                Issue.record("Expected text state.snapshot frame")
+                return
+            }
+            let evt = try AcidScopeJSONCodec.makeDecoder().decode(WebSocketEvent.self, from: Data(text.utf8))
+            if case .stateSnapshot(let snapshot) = evt {
+                #expect(snapshot.serverId == harness.controller.serverId)
+            } else {
+                Issue.record("Expected stateSnapshot, got \(evt)")
+            }
         }
     }
 }

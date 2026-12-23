@@ -443,33 +443,23 @@ All JSON payloads use `camelCase`, ISO-8601 timestamps, and standard HTTP status
 | :--- | :--- | :--- | :--- |
 | `GET` | `/api/v1/health` | Unauthenticated liveness & server metadata | Returns `{ serverId, serverName, version, apiVersion, authRequired }` |
 | `POST` | `/api/v1/auth/pair` | Exchange active 6-digit PIN for Bearer token | `{ pin, clientName, clientType }` → `{ clientId, token, serverId, serverName }` |
-| `GET` | `/api/v1/auth/clients` | List paired remote clients | Returns `[ClientInfo]` |
-| `DELETE` | `/api/v1/auth/clients/{id}` | Revoke a paired client's token | `204 No Content` |
 | `GET` | `/api/v1/state` | Complete canonical state snapshot | Returns `AppStateSnapshot` (playback, preset, audio, local video, NDI video, telemetry) |
-| `GET` | `/api/v1/presets` | List/search presets | Query: `?q=`, `?folder=`, `?favoritesOnly=true`, `?tag=`, `?playlistId=`, `?limit=50`, `?offset=0` |
+| `POST` | `/api/v1/visualizer/start` | Start visualizer output and resume playback | Optional `{ local?: Bool, ndi?: Bool }` → `AppStateSnapshot` (omitting both starts local) |
+| `POST` | `/api/v1/visualizer/stop` | Stop visualizer output(s) | Optional `{ local?: Bool, ndi?: Bool }` → `AppStateSnapshot` (omitting both stops all) |
+| `GET` | `/api/v1/presets` | List/search presets | Query: `?q=`, `?favoritesOnly=true`, `?tag=`, `?playlistId=`, `?limit=50`, `?offset=0` |
 | `POST` | `/api/v1/presets/select` | Load specific preset | `{ presetId, transition: "soft" \| "hard" }` |
-| `POST` | `/api/v1/presets/next` | Advance to next preset | `{ transition?: "soft" \| "hard" }` |
-| `POST` | `/api/v1/presets/previous` | Return to previous preset in history | `{ transition?: "soft" \| "hard" }` |
+| `POST` | `/api/v1/presets/next` | Advance to next preset | Optional `{ transition?: "soft" \| "hard" }` → `AppStateSnapshot` |
+| `POST` | `/api/v1/presets/previous` | Return to previous preset in history | Optional `{ transition?: "soft" \| "hard" }` → `AppStateSnapshot` |
 | `POST` | `/api/v1/presets/random` | Jump to random preset | `{ favoritesOnly?: Bool, playlistId?: String, tag?: String, transition?: "soft" \| "hard" }` |
-| `PATCH` | `/api/v1/presets/{id}` | Update preset metadata | `{ isFavorite?: Bool, isQuarantined?: Bool, tags?: [String] }` |
-| `POST` | `/api/v1/presets/rescan` | Trigger library folder rescan | Returns `{ totalCount, addedCount }` |
 | `GET` | `/api/v1/playlists` | List custom playlists | Returns `[PresetPlaylist]` |
-| `POST` | `/api/v1/playlists` | Create a playlist | `{ name, presetIds? }` → `PresetPlaylist` |
-| `PATCH` | `/api/v1/playlists/{id}` | Rename or replace playlist items | `{ name?, presetIds? }` → `PresetPlaylist` |
-| `DELETE` | `/api/v1/playlists/{id}` | Delete a playlist | `204 No Content` |
 | `PUT` | `/api/v1/playlists/active` | Activate/clear playback playlist | `{ playlistId: String \| null }` → `AppStateSnapshot` |
 | `GET` | `/api/v1/tags` | List tags with preset counts | Returns `[{ tag, count }]` |
-| `PATCH` | `/api/v1/playback` | Modify visualizer playback settings | `{ isPaused?, isPresetLocked?, isShuffled?, presetDurationSec?, softCutDurationSec?, beatSensitivity?, hardCutEnabled?, meshWidth?, meshHeight? }` |
-| `GET` | `/api/v1/audio/sources` | Enumerate all available audio sources | Returns `{ systemTapAvailable, permissionStatus, runningApps: [...], inputDevices: [...], ndiSources: [...] }` |
-| `PUT` | `/api/v1/audio/source` | Switch active audio source | `{ type: "systemTap" \| "appTap" \| "inputDevice" \| "ndi", identifier?: String, channelOffset?: Int }` |
-| `PATCH` | `/api/v1/audio/settings` | Adjust audio conditioning | `{ gainDb?, agcEnabled?, isMuted?, bassSensitivity?, midSensitivity?, trebleSensitivity? }` |
-| `GET` | `/api/v1/video/displays` | List connected macOS screens | Returns `[{ displayId, name, width, height, scaleFactor, isMain }]` |
-| `PATCH` | `/api/v1/video/local` | Control local visualizer window | `{ enabled?, mode?: "windowed" \| "fullscreen" \| "borderlessFullscreen", displayId?, hudMode?: "auto" \| "always" \| "off", fps? }` |
-| `PATCH` | `/api/v1/video/ndi` | Control NDI video output | `{ enabled?, streamName?, groups?, width?, height?, fps?, pixelFormat?: "uyvy" \| "bgra", includeAudio?, hudBurnIn?, pauseWhenNoReceivers? }` |
-| `GET` | `/api/v1/snapshot.jpg` | Live downscaled JPEG preview of output | Query: `?width=480&quality=75` → `image/jpeg` |
+| `PATCH` | `/api/v1/playback` | Modify visualizer playback settings | `{ isPaused?, isPresetLocked?, isShuffled?, presetDurationSec?, softCutDurationSec?, beatSensitivity? }` |
+| `PUT` | `/api/v1/audio/mute` | Mute or unmute audio reactivity | `{ isMuted: Bool }` → `AudioState` |
+| `GET` | `/api/v1/snapshot.jpg` | Live downscaled JPEG preview of output | Query: `?width=480` → `image/jpeg` (`503` if no frame, fixed quality `75`) |
 
 #### 5.5.5 WebSocket Protocol (`/api/v1/ws`)
-- Auth via `Authorization: Bearer <token>` header (or `?token=<token>` fallback if needed, preferring header).
+- Auth via `Authorization: Bearer <token>` header.
 - Upon connect, server immediately pushes `state.snapshot`.
 - **Server → Client Events:**
   - `state.snapshot` — full `AppStateSnapshot`
@@ -512,25 +502,24 @@ acidscope discover                              # Lists AcidScope instances on L
 acidscope pair [--host <ip:port>] [--pin <pin>] # Pairs and saves profile to ~/.config/acidscope/config.json
 acidscope status [--json]                       # Prints playback, preset, audio, local & NDI video status
 
-acidscope preset list [--search <q>] [--fav] [--json]
+acidscope visualizer start [--local] [--ndi]    # Starts visualizer output(s) and resumes playback
+acidscope visualizer stop [--local] [--ndi]     # Stops visualizer output(s) (defaults to all)
+
+acidscope preset list [--search <q>] [--fav] [--tag <t>] [--playlist <id>] [--json]
 acidscope preset next [--hard]
 acidscope preset prev [--hard]
-acidscope preset random [--fav] [--hard]
-acidscope preset select <id-or-name> [--hard]
-acidscope preset lock | unlock | fav | unfav
+acidscope preset random [--fav] [--tag <t>] [--playlist <id>] [--hard]
+acidscope preset select <id-or-slug> [--hard]
 
-acidscope audio list [--json]                   # Shows system tap, running apps, devices, NDI sources
-acidscope audio use system
-acidscope audio use app <bundle-id-or-name>
-acidscope audio use device <name-or-uid>
-acidscope audio use ndi <source-name>
-acidscope audio gain <dB> | agc <on|off> | mute | unmute
+acidscope playlist list [--json]
+acidscope playlist use <id-or-slug> | clear
+acidscope tag list [--json]
 
-acidscope video local <on|off> [--fullscreen | --borderless | --windowed] [--display <id>]
-acidscope video ndi <on|off> [--name <str>] [--res 1920x1080] [--fps 60] [--format uyvy|bgra] [--audio on|off]
+acidscope playback pause | resume | lock | unlock | shuffle <on|off> | duration <sec> | beat <mult>
+acidscope audio mute | unmute
 
 acidscope watch [--levels] [--json]             # Streams live WebSocket events to stdout
-acidscope snapshot -o preview.jpg               # Saves current visual frame thumbnail
+acidscope snapshot [--width <px>] -o preview.jpg # Saves current visual frame thumbnail
 ```
 
 - **Global flags:** `--host <url>`, `--profile <name>`, `--token <bearer>`, `--json` (for automation, Stream Deck, Alfred/Raycast, Shortcuts).
@@ -550,8 +539,8 @@ acidscope snapshot -o preview.jpg               # Saves current visual frame thu
 - **Always Sandboxed** (`com.apple.security.app-sandbox = true`, `com.apple.security.network.client = true`, shared App Group).
 - **Widget Families (macOS 14+ Interactive Widgets):**
   - **Small (`systemSmall`):** Live frame thumbnail backdrop (dimmed) + current preset title + audio/NDI status dot + 2 interactive `AppIntent` buttons (`Lock`, `Next`).
-  - **Medium (`systemMedium`):** Thumbnail + Preset name & author + active Audio Source & NDI receiver count + 4 interactive buttons (`Prev`, `Lock`, `Next`, `NDI On/Off`).
-  - **Large (`systemLarge`):** Everything in Medium + 4 pinned Favorite Preset quick-launch buttons + Audio Source quick toggle.
+  - **Medium (`systemMedium`):** Thumbnail + Preset name & author + active Audio Source & NDI receiver count + 4 interactive buttons (`Prev`, `Lock`, `Next`, `Start/Stop` via `/api/v1/visualizer/{start,stop}`).
+  - **Large (`systemLarge`):** Everything in Medium + 4 pinned Favorite Preset quick-launch buttons + Audio Mute toggle.
 - **State Sync & Action Execution:**
   - **Read path (instant, zero network):** Whenever `AppState` changes preset, lock state, audio source, or NDI status, `AppGroupBridge` atomically writes `widget-state.json` and a downscaled `widget-thumb.jpg` into the shared App Group container and calls `WidgetCenter.shared.reloadAllTimelines()` (debounced to respect WidgetKit's daily reload budget, ~max once per 5–10s during rapid skipping).
   - **Write path (`AppIntent.perform()`):** Interactive buttons read `localToken` + port from the shared App Group and fire a fast HTTP `POST`/`PATCH` to `http://127.0.0.1:<port>/api/v1/...` (timeout 1.5s). If the API server is disabled by user preference, `AppIntent` falls back to writing a timestamped command file into the App Group watched by the host app via `DispatchSource`.
@@ -566,9 +555,9 @@ acidscope snapshot -o preview.jpg               # Saves current visual frame thu
   - Tap a Mac → enter 6-digit PIN or tap **"Scan QR Code"** (camera scans QR displayed on Mac) → Bearer token stored in iOS **Keychain**.
   - Supports manual `host:port` entry (works over Tailscale/VPN too!) and switching between multiple paired Macs.
 - **Core Screens:**
-  1. **Remote Deck (Primary Tab):** Large touch-friendly visualizer preview (throttled `/api/v1/snapshot.jpg` at 1–2 fps, toggleable to save battery), preset title/author, live WebSocket VU meters, big transport controls (`Prev`, `Lock`, `Random`, `Next`, `Favorite`), quick sliders for Beat Sensitivity & Preset Duration.
-  2. **Presets Tab:** Instant search, Favorites filter, folder grouping, tap for soft-cut, long-press for hard-cut or favorite.
-  3. **Sources & Outputs Tab:** Live list of Mac's System Audio, Running Apps, Audio Input Devices, and Discovered NDI Audio Sources; toggles for Local Display (Windowed/Fullscreen + Display picker) and NDI Output (On/Off, receiver badge, resolution/FPS).
+  1. **Remote Deck (Primary Tab):** Large touch-friendly visualizer preview (throttled `/api/v1/snapshot.jpg` at 1–2 fps, toggleable to save battery), preset title/author, live WebSocket VU meters, big transport controls (`Start/Stop`, `Pause`, `Prev`, `Lock`, `Random`, `Next`, `Mute`), quick sliders for Beat Sensitivity & Preset Duration.
+  2. **Presets Tab:** Instant search, Favorites filter, Tags & Playlists filters, tap for soft-cut, long-press for hard-cut.
+  3. **Outputs & Controls Tab:** Start/Stop controls for Local Visualizer & NDI Output (`/api/v1/visualizer/{start,stop}`), Audio Mute toggle, and read-only host status (audio routing, display setup, and NDI resolution/FPS remain configured on the Mac host).
   4. **Hosts & Settings Tab:** Paired Macs, reconnect status, haptic feedback toggle, preview refresh rate.
 
 ---

@@ -44,25 +44,26 @@ public struct AcidScopeAPIClient: Sendable {
         try await send(method: "POST", path: "/api/v1/auth/pair", body: request, requiresAuth: false)
     }
 
-    public func listClients() async throws -> [ClientInfo] {
-        try await send(method: "GET", path: "/api/v1/auth/clients")
-    }
-
-    public func revokeClient(id: String) async throws {
-        try await sendNoContent(method: "DELETE", path: "/api/v1/auth/clients/\(encodePathSegment(id))")
-    }
-
     // MARK: - State
 
     public func getState() async throws -> AppStateSnapshot {
         try await send(method: "GET", path: "/api/v1/state")
     }
 
+    // MARK: - Visualizer Lifecycle
+
+    public func startVisualizer(_ request: VisualizerLifecycleRequest = VisualizerLifecycleRequest()) async throws -> AppStateSnapshot {
+        try await send(method: "POST", path: "/api/v1/visualizer/start", body: request)
+    }
+
+    public func stopVisualizer(_ request: VisualizerLifecycleRequest = VisualizerLifecycleRequest()) async throws -> AppStateSnapshot {
+        try await send(method: "POST", path: "/api/v1/visualizer/stop", body: request)
+    }
+
     // MARK: - Presets
 
     public func listPresets(
         query: String? = nil,
-        folder: String? = nil,
         favoritesOnly: Bool? = nil,
         tag: String? = nil,
         playlistId: String? = nil,
@@ -72,9 +73,6 @@ public struct AcidScopeAPIClient: Sendable {
         var items: [URLQueryItem] = []
         if let query, !query.isEmpty {
             items.append(URLQueryItem(name: "q", value: query))
-        }
-        if let folder, !folder.isEmpty {
-            items.append(URLQueryItem(name: "folder", value: folder))
         }
         if let favoritesOnly {
             items.append(URLQueryItem(name: "favoritesOnly", value: favoritesOnly ? "true" : "false"))
@@ -110,30 +108,10 @@ public struct AcidScopeAPIClient: Sendable {
         try await send(method: "POST", path: "/api/v1/presets/random", body: request)
     }
 
-    public func patchPreset(id: String, request: PresetPatchRequest) async throws -> PresetInfo {
-        try await send(method: "PATCH", path: "/api/v1/presets/\(encodePathSegment(id))", body: request)
-    }
-
-    public func rescanPresets() async throws -> PresetRescanResponse {
-        try await send(method: "POST", path: "/api/v1/presets/rescan")
-    }
-
     // MARK: - Playlists & Tags
 
     public func listPlaylists() async throws -> [PresetPlaylist] {
         try await send(method: "GET", path: "/api/v1/playlists")
-    }
-
-    public func createPlaylist(_ request: PlaylistCreateRequest) async throws -> PresetPlaylist {
-        try await send(method: "POST", path: "/api/v1/playlists", body: request)
-    }
-
-    public func patchPlaylist(id: String, request: PlaylistPatchRequest) async throws -> PresetPlaylist {
-        try await send(method: "PATCH", path: "/api/v1/playlists/\(encodePathSegment(id))", body: request)
-    }
-
-    public func deletePlaylist(id: String) async throws {
-        try await sendNoContent(method: "DELETE", path: "/api/v1/playlists/\(encodePathSegment(id))")
     }
 
     public func setActivePlaylist(_ request: ActivePlaylistSelectRequest) async throws -> AppStateSnapshot {
@@ -152,41 +130,18 @@ public struct AcidScopeAPIClient: Sendable {
 
     // MARK: - Audio
 
-    public func listAudioSources() async throws -> AudioSourcesResponse {
-        try await send(method: "GET", path: "/api/v1/audio/sources")
-    }
-
-    public func selectAudioSource(_ request: AudioSourceSelectRequest) async throws -> AudioState {
-        try await send(method: "PUT", path: "/api/v1/audio/source", body: request)
-    }
-
-    public func patchAudioSettings(_ request: AudioSettingsPatchRequest) async throws -> AudioState {
-        try await send(method: "PATCH", path: "/api/v1/audio/settings", body: request)
-    }
-
-    // MARK: - Video
-
-    public func listDisplays() async throws -> [DisplayDescriptor] {
-        try await send(method: "GET", path: "/api/v1/video/displays")
-    }
-
-    public func patchLocalVideo(_ request: LocalVideoPatchRequest) async throws -> LocalVideoState {
-        try await send(method: "PATCH", path: "/api/v1/video/local", body: request)
-    }
-
-    public func patchNDIVideo(_ request: NDIVideoPatchRequest) async throws -> NDIVideoState {
-        try await send(method: "PATCH", path: "/api/v1/video/ndi", body: request)
+    public func setAudioMuted(_ request: AudioMuteRequest) async throws -> AudioState {
+        try await send(method: "PUT", path: "/api/v1/audio/mute", body: request)
     }
 
     // MARK: - Snapshot
 
-    public func fetchSnapshotJPEG(width: Int = 480, quality: Int = 75) async throws -> Data {
+    public func fetchSnapshotJPEG(width: Int = 480) async throws -> Data {
         let request = try makeRequest(
             method: "GET",
             path: "/api/v1/snapshot.jpg",
             queryItems: [
-                URLQueryItem(name: "width", value: String(width)),
-                URLQueryItem(name: "quality", value: String(quality))
+                URLQueryItem(name: "width", value: String(width))
             ],
             requiresAuth: true
         )
@@ -220,12 +175,6 @@ public struct AcidScopeAPIClient: Sendable {
     #endif
 
     // MARK: - Internals
-
-    private static let pathSegmentAllowedCharacters = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
-
-    private func encodePathSegment(_ segment: String) -> String {
-        segment.addingPercentEncoding(withAllowedCharacters: Self.pathSegmentAllowedCharacters) ?? segment
-    }
 
     private func makeRequest(
         method: String,
@@ -326,18 +275,5 @@ public struct AcidScopeAPIClient: Sendable {
         } catch {
             throw AcidScopeClientError.decodingFailed(String(describing: error))
         }
-    }
-
-    private func sendNoContent(
-        method: String,
-        path: String,
-        requiresAuth: Bool = true
-    ) async throws {
-        let request = try makeRequest(method: method, path: path, requiresAuth: requiresAuth)
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw AcidScopeClientError.invalidResponse
-        }
-        try validate(http: http, data: data)
     }
 }
