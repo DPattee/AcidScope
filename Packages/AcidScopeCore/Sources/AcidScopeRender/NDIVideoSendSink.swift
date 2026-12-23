@@ -22,7 +22,7 @@ public final class NDIVideoSendSink: @unchecked Sendable {
         var scalingMode: AspectScalingMode = .aspectFill
         var activeSourceName: String?
         var isRunning: Bool = false
-        var lastSubmittedNanos: UInt64 = 0
+        var nextDueNanos: UInt64 = 0
         var sentInitialFrame: Bool = false
     }
 
@@ -154,10 +154,13 @@ public final class NDIVideoSendSink: @unchecked Sendable {
         )
 
         configBox.withLock { state in
+            let fpsChanged = abs(state.config.fps - sanitized.fps) > 0.001
             state.config = sanitized
             if !sanitized.enabled {
                 state.sentInitialFrame = false
-                state.lastSubmittedNanos = 0
+                state.nextDueNanos = 0
+            } else if fpsChanged {
+                state.nextDueNanos = 0
             }
         }
 
@@ -196,7 +199,7 @@ public final class NDIVideoSendSink: @unchecked Sendable {
             state.isRunning = false
             state.activeSourceName = nil
             state.sentInitialFrame = false
-            state.lastSubmittedNanos = 0
+            state.nextDueNanos = 0
         }
         sendQueue.sync {
             teardownSenderOnQueue()
@@ -210,21 +213,22 @@ public final class NDIVideoSendSink: @unchecked Sendable {
         guard isAcceptingFramesAtomic.load(ordering: .acquiring) else { return }
 
         let now = DispatchTime.now().uptimeNanoseconds
-        let snapshot = configBox.withLock { state -> (NDIVideoState, NDIHUDBurnInState?, AspectScalingMode, Bool)? in
+        let candidate = configBox.withLock { state -> (NDIVideoState, NDIHUDBurnInState?, AspectScalingMode, UInt64)? in
             guard state.isRunning, state.config.enabled else { return nil }
             let receivers = receiverCountAtomic.load(ordering: .acquiring)
             let isInitial = !state.sentInitialFrame
             if !isInitial && state.config.pauseWhenNoReceivers && receivers == 0 {
                 return nil
             }
-            let minIntervalNanos = UInt64((1_000_000_000.0 / max(1.0, state.config.fps)) * 0.90)
-            if !isInitial && state.lastSubmittedNanos != 0 && (now &- state.lastSubmittedNanos) < minIntervalNanos {
+            let intervalNanos = UInt64((1_000_000_000.0 / max(1.0, state.config.fps)).rounded())
+            let jitterToleranceNanos = intervalNanos / 10
+            if !isInitial && state.nextDueNanos != 0 && (now &+ jitterToleranceNanos) < state.nextDueNanos {
                 return nil
             }
             let hud = state.config.hudBurnIn ? state.hudState : nil
-            return (state.config, hud, state.scalingMode, isInitial)
+            return (state.config, hud, state.scalingMode, intervalNanos)
         }
-        guard let (config, hudState, scalingMode, _) = snapshot else { return }
+        guard let (config, hudState, scalingMode, intervalNanos) = candidate else { return }
 
         // Only 1 GPU conversion in flight at a time so we never overwrite a buffer owned by NDI async.
         guard isEncoding.compareExchange(expected: false, desired: true, ordering: .acquiringAndReleasing).exchanged else {
@@ -237,7 +241,11 @@ public final class NDIVideoSendSink: @unchecked Sendable {
         }
 
         configBox.withLock { state in
-            state.lastSubmittedNanos = now
+            if state.nextDueNanos == 0 || now > state.nextDueNanos &+ (intervalNanos &* 2) {
+                state.nextDueNanos = now &+ intervalNanos
+            } else {
+                state.nextDueNanos = state.nextDueNanos &+ intervalNanos
+            }
         }
 
         sendQueue.async { [weak self] in
@@ -338,7 +346,7 @@ public final class NDIVideoSendSink: @unchecked Sendable {
                 $0.activeSourceName = fullName
                 $0.isRunning = true
                 $0.sentInitialFrame = false
-                $0.lastSubmittedNanos = 0
+                $0.nextDueNanos = 0
             }
         }
 

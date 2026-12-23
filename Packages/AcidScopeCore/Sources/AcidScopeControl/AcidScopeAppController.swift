@@ -244,9 +244,25 @@ public final class AcidScopeAppController {
     public var isVisualizerOpen: Bool = false
     public private(set) var isControlPreviewVisible: Bool = false
     public private(set) var isVisualizerVisible: Bool = false
+    public private(set) var visualizerScreenMaxFPS: Int?
     public var isRenderIdle: Bool { !isControlPreviewVisible && !isVisualizerVisible && !isNDIStreamingActive }
+    public var effectiveLocalDisplayFPS: Double {
+        if let screenMax = visualizerScreenMaxFPS, screenMax > 0 {
+            return Double(min(localVideo.fps, screenMax))
+        }
+        return Double(localVideo.fps)
+    }
     public var shouldUseDisplaySync: Bool {
-        isVisualizerVisible && !(ndiVideo.enabled && ndiVideo.fps > Double(localVideo.fps))
+        guard isVisualizerVisible else { return false }
+        guard ndiVideo.enabled else { return true }
+        let localFPS = effectiveLocalDisplayFPS
+        let ndiFPS = max(1.0, ndiVideo.fps)
+        if ndiFPS > localFPS + 0.05 {
+            return false
+        }
+        let ratio = localFPS / ndiFPS
+        let nearest = ratio.rounded()
+        return nearest >= 1.0 && abs(ratio - nearest) < 0.0005
     }
     public var hudVisible: Bool = false
     public var hudDurationSec: Double = 4.0
@@ -915,6 +931,9 @@ public final class AcidScopeAppController {
                 fps: localVideo.fps
             )
         }
+        if isVisualizerOpen {
+            setVisualizerScreenMaxFPS(screen(for: localVideo.displayId)?.maximumFramesPerSecond)
+        }
     }
 
     public func setVisualizerOpen(_ open: Bool) {
@@ -927,16 +946,19 @@ public final class AcidScopeAppController {
             fps: localVideo.fps
         )
         if open {
-            if localVideo.mode == .fullscreen || localVideo.mode == .borderlessFullscreen,
-               let target = screen(for: localVideo.displayId) {
-                let scale = target.backingScaleFactor
-                lastVisualizerDrawableSize = CGSize(
-                    width: target.frame.width * scale,
-                    height: target.frame.height * scale
-                )
-                lastVisualizerNativeDisplaySize = RenderResolutionResolver.nativePixelSize(for: target)
-                applyResolvedRenderSize(immediate: true)
+            if let target = screen(for: localVideo.displayId) {
+                visualizerScreenMaxFPS = target.maximumFramesPerSecond > 0 ? target.maximumFramesPerSecond : nil
+                if localVideo.mode == .fullscreen || localVideo.mode == .borderlessFullscreen {
+                    let scale = target.backingScaleFactor
+                    lastVisualizerDrawableSize = CGSize(
+                        width: target.frame.width * scale,
+                        height: target.frame.height * scale
+                    )
+                    lastVisualizerNativeDisplaySize = RenderResolutionResolver.nativePixelSize(for: target)
+                    applyResolvedRenderSize(immediate: true)
+                }
             }
+            updateDisplaySyncState()
             updateDisplaySleepAssertion()
             renderCoordinator?.setTargetFPS(effectiveTargetFPS())
             onToggleVisualizerWindow?(true)
@@ -963,7 +985,16 @@ public final class AcidScopeAppController {
         guard isVisualizerVisible != visible else { return }
         isVisualizerVisible = visible
         updateDisplaySyncState()
+        renderCoordinator?.setTargetFPS(effectiveTargetFPS())
         updateRenderIdleState()
+    }
+
+    public func setVisualizerScreenMaxFPS(_ maxFPS: Int?) {
+        let normalized = maxFPS.flatMap { $0 > 0 ? $0 : nil }
+        guard visualizerScreenMaxFPS != normalized else { return }
+        visualizerScreenMaxFPS = normalized
+        updateDisplaySyncState()
+        renderCoordinator?.setTargetFPS(effectiveTargetFPS())
     }
 
     // MARK: - NDI Video Output
@@ -1082,9 +1113,16 @@ public final class AcidScopeAppController {
         }
     }
 
-    private func effectiveTargetFPS() -> Double {
+    func effectiveTargetFPS() -> Double {
         if isVisualizerOpen {
-            return ndiVideo.enabled ? max(Double(localVideo.fps), ndiVideo.fps) : Double(localVideo.fps)
+            let localFPS = effectiveLocalDisplayFPS
+            guard ndiVideo.enabled else { return localFPS }
+            let ndiFPS = max(1.0, ndiVideo.fps)
+            if shouldUseDisplaySync {
+                return localFPS
+            }
+            let multiplier = max(1.0, (localFPS / ndiFPS).rounded())
+            return min(120.0, ndiFPS * multiplier)
         }
         if ndiVideo.enabled {
             return ndiVideo.fps
@@ -1162,20 +1200,24 @@ public final class AcidScopeAppController {
             hudMode: localVideo.hudMode,
             fps: localVideo.fps
         )
-        if mode == .fullscreen || mode == .borderlessFullscreen,
-           let target = screen(for: targetDisplay) {
-            let scale = target.backingScaleFactor
-            lastVisualizerDrawableSize = CGSize(
-                width: target.frame.width * scale,
-                height: target.frame.height * scale
-            )
-            lastVisualizerNativeDisplaySize = RenderResolutionResolver.nativePixelSize(for: target)
-            applyResolvedRenderSize(immediate: true)
+        if let target = screen(for: targetDisplay) {
+            visualizerScreenMaxFPS = target.maximumFramesPerSecond > 0 ? target.maximumFramesPerSecond : nil
+            if mode == .fullscreen || mode == .borderlessFullscreen {
+                let scale = target.backingScaleFactor
+                lastVisualizerDrawableSize = CGSize(
+                    width: target.frame.width * scale,
+                    height: target.frame.height * scale
+                )
+                lastVisualizerNativeDisplaySize = RenderResolutionResolver.nativePixelSize(for: target)
+                applyResolvedRenderSize(immediate: true)
+            }
         }
         if !isVisualizerOpen {
             isVisualizerOpen = true
             onToggleVisualizerWindow?(true)
         }
+        updateDisplaySyncState()
+        renderCoordinator?.setTargetFPS(effectiveTargetFPS())
         updateDisplaySleepAssertion()
         persistAppSettings()
         onApplyVisualizerMode?(mode, targetDisplay)
@@ -1202,6 +1244,9 @@ public final class AcidScopeAppController {
     public func updateVisualizerViewport(drawableSize: CGSize, screen: NSScreen?, immediate: Bool = false) {
         lastVisualizerDrawableSize = drawableSize
         lastVisualizerNativeDisplaySize = screen.flatMap { RenderResolutionResolver.nativePixelSize(for: $0) }
+        if let screen {
+            setVisualizerScreenMaxFPS(screen.maximumFramesPerSecond)
+        }
         applyResolvedRenderSize(immediate: immediate)
     }
 

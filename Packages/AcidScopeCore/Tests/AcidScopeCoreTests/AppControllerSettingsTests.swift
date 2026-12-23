@@ -449,4 +449,74 @@ struct AppControllerSettingsTests {
             }
         }
     }
+
+    @Test func shouldUseDisplaySyncRespectsPhysicalScreenMaxFPSAndNonHarmonicRates() {
+        let suiteName = "com.acidscope.tests.displaysynchz.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            Issue.record("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let controller = AcidScopeAppController(userDefaults: defaults)
+        defer { controller.shutdown() }
+
+        controller.setVisualizerOpen(true)
+        controller.setVisualizerVisible(true)
+        controller.setTargetFPS(60)
+
+        func setNDIFPS(_ fps: Double) {
+            controller.updateNDIVideo { current in
+                NDIVideoState(
+                    enabled: true,
+                    streamName: current.streamName,
+                    groups: current.groups,
+                    width: 1280,
+                    height: 720,
+                    fps: fps,
+                    pixelFormat: current.pixelFormat,
+                    includeAudio: current.includeAudio,
+                    hudBurnIn: current.hudBurnIn,
+                    pauseWhenNoReceivers: false,
+                    receiverCount: 0
+                )
+            }
+        }
+
+        // Physical 30 Hz TV with local=60 and ndi=60 must disengage display sync and pace at 60 fps
+        setNDIFPS(60.0)
+        controller.setVisualizerScreenMaxFPS(30)
+        #expect(controller.shouldUseDisplaySync == false)
+        #expect(controller.effectiveTargetFPS() == 60.0)
+
+        // Physical 50 Hz display with ndi=60 must disengage display sync and pace at 60 fps
+        controller.setVisualizerScreenMaxFPS(50)
+        #expect(controller.shouldUseDisplaySync == false)
+        #expect(controller.effectiveTargetFPS() == 60.0)
+
+        // 60 Hz display with 59.94 NDI must disengage display sync and pace at 59.94 fps
+        controller.setVisualizerScreenMaxFPS(60)
+        setNDIFPS(59.94)
+        #expect(controller.shouldUseDisplaySync == false)
+        #expect(abs(controller.effectiveTargetFPS() - 59.94) < 0.01)
+
+        // 120 Hz display with local=120 and 59.94 NDI must disengage display sync and pace at 119.88 fps
+        controller.setTargetFPS(120)
+        controller.setVisualizerScreenMaxFPS(120)
+        #expect(controller.shouldUseDisplaySync == false)
+        #expect(abs(controller.effectiveTargetFPS() - 119.88) < 0.01)
+
+        // Exact harmonic ratios keep display sync enabled
+        controller.setTargetFPS(60)
+        controller.setVisualizerScreenMaxFPS(60)
+        setNDIFPS(30.0)
+        #expect(controller.shouldUseDisplaySync == true)
+        #expect(controller.effectiveTargetFPS() == 60.0)
+
+        controller.setTargetFPS(120)
+        controller.setVisualizerScreenMaxFPS(120)
+        setNDIFPS(60.0)
+        #expect(controller.shouldUseDisplaySync == true)
+        #expect(controller.effectiveTargetFPS() == 120.0)
+    }
 }
