@@ -91,6 +91,17 @@ public struct PresetSelectRequest: Codable, Equatable, Sendable {
         self.presetId = presetId
         self.transition = transition
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case presetId
+        case transition
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.presetId = try container.decode(String.self, forKey: .presetId)
+        self.transition = try container.decodeIfPresent(TransitionType.self, forKey: .transition) ?? .soft
+    }
 }
 
 public struct PresetStepRequest: Codable, Equatable, Sendable {
@@ -202,6 +213,17 @@ public struct PlaylistCreateRequest: Codable, Equatable, Sendable {
     public init(name: String, presetIds: [String] = []) {
         self.name = name
         self.presetIds = presetIds
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case name
+        case presetIds
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.presetIds = try container.decodeIfPresent([String].self, forKey: .presetIds) ?? []
     }
 }
 

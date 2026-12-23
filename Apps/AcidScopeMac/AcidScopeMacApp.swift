@@ -123,6 +123,10 @@ private struct MenuBarMenuView: View {
         if controller.ndiVideo.enabled {
             Text("NDI: \(controller.ndiVideo.width)×\(controller.ndiVideo.height) @ \(Int(controller.ndiVideo.fps.rounded())) · \(controller.ndiVideo.streamName)")
         }
+        if controller.isControlServerRunning, let port = controller.controlServerBoundPort {
+            let suffix = controller.activeWebSocketCount == 1 ? "client" : "clients"
+            Text("API: :\(port) (\(controller.activeWebSocketCount) \(suffix))")
+        }
         Divider()
         Button("Previous Preset") { controller.previousPreset() }
         Button("Next Preset") { controller.nextPreset() }

@@ -133,6 +133,34 @@ struct AppControllerSettingsTests {
         #expect(decoded.ndiDiscoveryGroups == nil)
         #expect(decoded.ndiDiscoveryExtraIPs == nil)
         #expect(decoded.ndiVideo == NDIVideoState())
+        #expect(decoded.remoteControl.enabled == true)
+        #expect(decoded.remoteControl.port == AcidScopeBonjourConstants.defaultPort)
+        #expect(decoded.remoteControl.localhostOnly == true)
+    }
+
+    @Test func remoteControlSettingsPersistAcrossInstances() {
+        let suiteName = "com.acidscope.tests.remote.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            Issue.record("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let controller1 = AcidScopeAppController(userDefaults: defaults, autoStartControlServer: false)
+        defer { controller1.shutdown() }
+        let custom = RemoteControlSettings(
+            enabled: false,
+            port: 9123,
+            localhostOnly: true,
+            bonjourEnabled: false,
+            serverName: "Booth Mac"
+        )
+        controller1.updateRemoteControlSettings(custom, restartIfNeeded: false)
+
+        let controller2 = AcidScopeAppController(userDefaults: defaults, autoStartControlServer: false)
+        defer { controller2.shutdown() }
+        #expect(controller2.remoteControlSettings == custom)
+        #expect(controller2.serverId == controller1.serverId)
     }
 
     @Test func ndiDiscoverySettingsPersistNormalizeAndPreservePermissionStatus() {
