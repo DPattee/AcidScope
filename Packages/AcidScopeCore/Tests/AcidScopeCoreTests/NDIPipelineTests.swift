@@ -416,4 +416,44 @@ struct NDIPipelineTests {
         #expect(muted.mutedFrames >= frames, "Expected muted chunks delivered to onProcessedPCM")
         #expect(muted.mutedPeak == 0.0, "Expected silence when muted, got peak \(muted.mutedPeak)")
     }
+
+    @Test func initialFrameLatchWaitsUntilTextureIsPublishedInPauseWhenNoReceiversMode() async throws {
+        guard let pool = IOSurfacePool(),
+              let sink = NDIVideoSendSink(surfacePool: pool) else {
+            Issue.record("Metal device unavailable")
+            return
+        }
+
+        let cfg = NDIVideoState(
+            enabled: true,
+            streamName: "AcidScope-LatchTest-\(UUID().uuidString.prefix(8))",
+            groups: nil,
+            width: 320,
+            height: 180,
+            fps: 30.0,
+            pixelFormat: .uyvy,
+            includeAudio: false,
+            hudBurnIn: false,
+            pauseWhenNoReceivers: true,
+            receiverCount: 0
+        )
+        sink.updateConfiguration(cfg)
+        sink.waitUntilIdle()
+        defer { sink.stop() }
+
+        #expect(sink.hasSentInitialFrame == false, "Expected sentInitialFrame to stay false before any texture is published")
+
+        let engine = try ProjectMOffscreenEngine(width: 320, height: 180)
+        try engine.render(intoSlot: 0)
+        pool.updateSurfaces(from: engine, initialPublishedSlot: 0)
+
+        sink.submitLatestFrame()
+        for _ in 0..<40 {
+            if sink.hasSentInitialFrame { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        sink.waitUntilIdle()
+
+        #expect(sink.hasSentInitialFrame == true, "Expected sentInitialFrame to become true once a published texture is sent")
+    }
 }

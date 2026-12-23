@@ -78,6 +78,10 @@ public final class NDIVideoSendSink: @unchecked Sendable {
         isAcceptingFramesAtomic.load(ordering: .acquiring)
     }
 
+    var hasSentInitialFrame: Bool {
+        configBox.withLock { $0.sentInitialFrame }
+    }
+
     public static func estimatedBandwidthMbps(for config: NDIVideoState) -> Double {
         let pixelsPerSec = Double(max(2, config.width & ~1)) * Double(max(2, config.height)) * max(1.0, config.fps)
         // Conservative empirical estimates matching NDI SpeedHQ compression:
@@ -213,8 +217,6 @@ public final class NDIVideoSendSink: @unchecked Sendable {
             if !isInitial && state.lastSubmittedNanos != 0 && (now &- state.lastSubmittedNanos) < minIntervalNanos {
                 return nil
             }
-            state.lastSubmittedNanos = now
-            state.sentInitialFrame = true
             let hud = state.config.hudBurnIn ? state.hudState : nil
             return (state.config, hud, state.scalingMode, isInitial)
         }
@@ -228,6 +230,10 @@ public final class NDIVideoSendSink: @unchecked Sendable {
         guard let lease = surfacePool.acquireLatestTexture() else {
             isEncoding.store(false, ordering: .releasing)
             return
+        }
+
+        configBox.withLock { state in
+            state.lastSubmittedNanos = now
         }
 
         sendQueue.async { [weak self] in
@@ -470,6 +476,7 @@ public final class NDIVideoSendSink: @unchecked Sendable {
                       let rawPtr = UnsafePointer<UInt8>(bitPattern: bufferAddress) else {
                     return
                 }
+                var didSend = false
                 self.senderLock.withLock { _ in
                     guard let currentSender = self.sender,
                           self.senderGeneration == capturedGeneration else {
@@ -487,7 +494,11 @@ public final class NDIVideoSendSink: @unchecked Sendable {
                     ) {
                         // Advance buffer index ONLY after NDI accepts the async frame pointer.
                         self.nextBufferIndex = (bufferIndex + 1) & 1
+                        didSend = true
                     }
+                }
+                if didSend {
+                    self.configBox.withLock { $0.sentInitialFrame = true }
                 }
             }
         }
