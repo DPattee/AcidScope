@@ -18,16 +18,12 @@ VERBOSE=0
 # Track temp directory and E2E restore state for EXIT trap.
 WORK_DIR=""
 E2E_NEED_RESTORE=0
-E2E_TEMP_PLAYLIST_ID=""
-E2E_PATCHED_PRESET_ID=""
-E2E_ORIG_PRESET_FAV=""
-E2E_ORIG_PRESET_TAGS_JSON=""
 E2E_ORIG_CURRENT_PRESET_ID=""
 E2E_ORIG_ACTIVE_PLAYLIST_ID=""
 E2E_ORIG_PLAYBACK_JSON=""
-E2E_ORIG_AUDIO_SETTINGS_JSON=""
-E2E_ORIG_LOCAL_VIDEO_JSON=""
-E2E_ORIG_NDI_VIDEO_JSON=""
+E2E_ORIG_AUDIO_MUTED=""
+E2E_ORIG_LOCAL_ENABLED=""
+E2E_ORIG_NDI_ENABLED=""
 
 # Counters for smoke / e2e runs.
 PASS_COUNT=0
@@ -84,33 +80,24 @@ Automated Test Modes:
   smoke                (default) Read-only checks across GET endpoints, snapshot, and /ws probe
   e2e                  Full read+write tests; captures and restores initial app state on exit
 
-Interactive Subcommands (all 27 routes):
+Interactive Subcommands (all 16 REST routes):
   health                                   GET    /api/v1/health
+  pair <pin> [clientName] [clientType]     POST   /api/v1/auth/pair
   state                                    GET    /api/v1/state
+  start [local|ndi|all|<json>]             POST   /api/v1/visualizer/start
+  stop [local|ndi|all|<json>]              POST   /api/v1/visualizer/stop
   presets [query] [limit]                  GET    /api/v1/presets
   select <id-or-slug> [soft|hard]          POST   /api/v1/presets/select
   next [soft|hard]                         POST   /api/v1/presets/next
   prev [soft|hard]                         POST   /api/v1/presets/previous
   random [soft|hard]                       POST   /api/v1/presets/random
-  patch-preset <id-or-slug> <json>         PATCH  /api/v1/presets/:id
-  rescan                                   POST   /api/v1/presets/rescan
   playlists                                GET    /api/v1/playlists
-  create-playlist <name> [presetId...]     POST   /api/v1/playlists
-  patch-playlist <id-or-slug> <json>       PATCH  /api/v1/playlists/:id
   active-playlist <id-or-slug|null>        PUT    /api/v1/playlists/active
-  delete-playlist <id-or-slug>             DELETE /api/v1/playlists/:id
   tags                                     GET    /api/v1/tags
   playback <json>                          PATCH  /api/v1/playback
-  audio-sources                            GET    /api/v1/audio/sources
-  audio-source <json>                      PUT    /api/v1/audio/source
-  audio-settings <json>                    PATCH  /api/v1/audio/settings
-  displays                                 GET    /api/v1/video/displays
-  video-local <json>                       PATCH  /api/v1/video/local
-  video-ndi <json>                         PATCH  /api/v1/video/ndi
-  snapshot [out.jpg] [width] [quality]     GET    /api/v1/snapshot.jpg
-  clients                                  GET    /api/v1/auth/clients
-  pair <pin> [clientName] [clientType]     POST   /api/v1/auth/pair
-  revoke-client <clientId>                 DELETE /api/v1/auth/clients/:id
+  mute [true|false|on|off]                 PUT    /api/v1/audio/mute
+  unmute                                   PUT    /api/v1/audio/mute (isMuted=false)
+  snapshot [out.jpg] [width]               GET    /api/v1/snapshot.jpg
   cheatsheet                               Print raw curl one-liners for every endpoint
 
 Environment Variables:
@@ -120,9 +107,12 @@ Environment Variables:
 Examples:
   ./Scripts/test-local-api.sh
   ./Scripts/test-local-api.sh -v e2e
+  ./Scripts/test-local-api.sh start local
+  ./Scripts/test-local-api.sh stop all
+  ./Scripts/test-local-api.sh mute on
   ./Scripts/test-local-api.sh --port 9000 presets "neon" 10
   ./Scripts/test-local-api.sh playback '{"isPresetLocked":true,"presetDurationSec":45}'
-  ./Scripts/test-local-api.sh snapshot ./preview.jpg 640 80
+  ./Scripts/test-local-api.sh snapshot ./preview.jpg 640
   ./Scripts/test-local-api.sh cheatsheet
 EOF
 }
@@ -318,22 +308,6 @@ json_build_active_playlist() {
   fi
 }
 
-json_build_create_playlist() {
-  local name="$1"
-  shift
-  if [ "$HAS_PYTHON3" -eq 1 ]; then
-    python3 -c 'import json, sys; print(json.dumps({"name": sys.argv[1], "presetIds": sys.argv[2:]}))' "$name" "$@"
-  elif [ "$HAS_JQ" -eq 1 ]; then
-    if [ "$#" -eq 0 ]; then
-      jq -nc --arg name "$name" '{name: $name, presetIds: []}'
-    else
-      jq -nc --arg name "$name" '{name: $name, presetIds: $ARGS.positional}' --args "$@"
-    fi
-  else
-    printf '{"name":"%s","presetIds":[]}' "$name"
-  fi
-}
-
 json_build_pair() {
   local pin="$1"
   local client_name="$2"
@@ -347,16 +321,25 @@ json_build_pair() {
   fi
 }
 
-json_build_patch_preset_restore() {
-  local fav="$1"
-  local tags_json="$2"
-  if [ "$HAS_PYTHON3" -eq 1 ]; then
-    python3 -c 'import json, sys; print(json.dumps({"isFavorite": sys.argv[1] == "true", "tags": json.loads(sys.argv[2])}))' "$fav" "$tags_json"
-  elif [ "$HAS_JQ" -eq 1 ]; then
-    jq -nc --argjson fav "$fav" --argjson tags "$tags_json" '{isFavorite: $fav, tags: $tags}'
-  else
-    printf '{"isFavorite":%s,"tags":%s}' "$fav" "$tags_json"
-  fi
+json_build_audio_mute() {
+  local raw="$1"
+  case "$raw" in
+    true|TRUE|on|ON|1) printf '{"isMuted":true}' ;;
+    false|FALSE|off|OFF|0) printf '{"isMuted":false}' ;;
+    *) die "Invalid mute value '${raw}' (expected true|false|on|off)" ;;
+  esac
+}
+
+json_build_visualizer_lifecycle() {
+  local target="${1:-}"
+  case "$target" in
+    "") printf '' ;;
+    local) printf '{"local":true}' ;;
+    ndi) printf '{"ndi":true}' ;;
+    all|both) printf '{"local":true,"ndi":true}' ;;
+    \{*) printf '%s' "$target" ;;
+    *) die "Invalid visualizer target '${target}' (expected local|ndi|all|<json>)" ;;
+  esac
 }
 
 # Core curl wrapper.
@@ -487,12 +470,12 @@ expect_status() {
 }
 
 check_snapshot_endpoint() {
-  local label="GET /api/v1/snapshot.jpg?width=240&quality=75"
+  local label="GET /api/v1/snapshot.jpg?width=240"
   local snap_file
   init_workdir
   snap_file="${WORK_DIR}/smoke-snapshot.jpg"
 
-  if ! api_request "GET" "/api/v1/snapshot.jpg?width=240&quality=75" "" "$snap_file"; then
+  if ! api_request "GET" "/api/v1/snapshot.jpg?width=240" "" "$snap_file"; then
     record_fail "$label" "curl error"
     return 1
   fi
@@ -559,9 +542,6 @@ run_smoke() {
   expect_status "GET /api/v1/presets?limit=5&offset=0" "200" "GET" "/api/v1/presets?limit=5&offset=0" || true
   expect_status "GET /api/v1/playlists" "200" "GET" "/api/v1/playlists" || true
   expect_status "GET /api/v1/tags" "200" "GET" "/api/v1/tags" || true
-  expect_status "GET /api/v1/audio/sources" "200" "GET" "/api/v1/audio/sources" || true
-  expect_status "GET /api/v1/video/displays" "200" "GET" "/api/v1/video/displays" || true
-  expect_status "GET /api/v1/auth/clients" "200" "GET" "/api/v1/auth/clients" || true
   check_snapshot_endpoint || true
   expect_status "GET /api/v1/ws (HTTP probe)" "426" "GET" "/api/v1/ws" || true
 }
@@ -569,18 +549,6 @@ run_smoke() {
 restore_e2e_state() {
   echo ""
   echo "Restoring initial state..."
-
-  if [ -n "$E2E_PATCHED_PRESET_ID" ] && [ -n "$E2E_ORIG_PRESET_FAV" ] && [ -n "$E2E_ORIG_PRESET_TAGS_JSON" ]; then
-    local preset_enc restore_preset_body
-    preset_enc="$(urlencode "$E2E_PATCHED_PRESET_ID")"
-    restore_preset_body="$(json_build_patch_preset_restore "$E2E_ORIG_PRESET_FAV" "$E2E_ORIG_PRESET_TAGS_JSON")"
-    if api_request "PATCH" "/api/v1/presets/${preset_enc}" "$restore_preset_body" && [ "$LAST_STATUS" = "200" ]; then
-      echo "  restored preset metadata (${E2E_PATCHED_PRESET_ID})"
-    else
-      echo "  WARN: failed to restore preset metadata (${E2E_PATCHED_PRESET_ID}, HTTP ${LAST_STATUS})" >&2
-    fi
-    E2E_PATCHED_PRESET_ID=""
-  fi
 
   if [ -n "$E2E_ORIG_ACTIVE_PLAYLIST_ID" ]; then
     local active_restore_body
@@ -597,17 +565,6 @@ restore_e2e_state() {
     E2E_ORIG_ACTIVE_PLAYLIST_ID=""
   fi
 
-  if [ -n "$E2E_TEMP_PLAYLIST_ID" ]; then
-    local pl_enc
-    pl_enc="$(urlencode "$E2E_TEMP_PLAYLIST_ID")"
-    if api_request "DELETE" "/api/v1/playlists/${pl_enc}" "" && [ "$LAST_STATUS" = "204" ]; then
-      echo "  deleted temporary playlist (${E2E_TEMP_PLAYLIST_ID})"
-    else
-      echo "  WARN: failed to delete temporary playlist (${E2E_TEMP_PLAYLIST_ID}, HTTP ${LAST_STATUS})" >&2
-    fi
-    E2E_TEMP_PLAYLIST_ID=""
-  fi
-
   if [ -n "$E2E_ORIG_CURRENT_PRESET_ID" ] && [ "$E2E_ORIG_CURRENT_PRESET_ID" != "__NULL__" ]; then
     local sel_body
     sel_body="$(json_build_select "$E2E_ORIG_CURRENT_PRESET_ID" "soft")"
@@ -619,6 +576,44 @@ restore_e2e_state() {
     E2E_ORIG_CURRENT_PRESET_ID=""
   fi
 
+  if [ -n "$E2E_ORIG_AUDIO_MUTED" ]; then
+    local mute_restore_body
+    mute_restore_body="$(json_build_audio_mute "$E2E_ORIG_AUDIO_MUTED")"
+    if api_request "PUT" "/api/v1/audio/mute" "$mute_restore_body" && [ "$LAST_STATUS" = "200" ]; then
+      echo "  restored audio mute (${E2E_ORIG_AUDIO_MUTED})"
+    else
+      echo "  WARN: failed to restore audio mute (HTTP ${LAST_STATUS})" >&2
+    fi
+    E2E_ORIG_AUDIO_MUTED=""
+  fi
+
+  if [ -n "$E2E_ORIG_LOCAL_ENABLED" ]; then
+    local local_action="stop"
+    if [ "$E2E_ORIG_LOCAL_ENABLED" = "true" ]; then
+      local_action="start"
+    fi
+    if api_request "POST" "/api/v1/visualizer/${local_action}" '{"local":true}' && [ "$LAST_STATUS" = "200" ]; then
+      echo "  restored local visualizer (enabled=${E2E_ORIG_LOCAL_ENABLED})"
+    else
+      echo "  WARN: failed to restore local visualizer (HTTP ${LAST_STATUS})" >&2
+    fi
+    E2E_ORIG_LOCAL_ENABLED=""
+  fi
+
+  if [ -n "$E2E_ORIG_NDI_ENABLED" ]; then
+    local ndi_action="stop"
+    if [ "$E2E_ORIG_NDI_ENABLED" = "true" ]; then
+      ndi_action="start"
+    fi
+    if api_request "POST" "/api/v1/visualizer/${ndi_action}" '{"ndi":true}' && [ "$LAST_STATUS" = "200" ]; then
+      echo "  restored NDI visualizer (enabled=${E2E_ORIG_NDI_ENABLED})"
+    else
+      echo "  WARN: failed to restore NDI visualizer (HTTP ${LAST_STATUS})" >&2
+    fi
+    E2E_ORIG_NDI_ENABLED=""
+  fi
+
+  # Restore playback last so startVisualizer's automatic unpause does not clobber isPaused.
   if [ -n "$E2E_ORIG_PLAYBACK_JSON" ] && [ "$E2E_ORIG_PLAYBACK_JSON" != "{}" ]; then
     if api_request "PATCH" "/api/v1/playback" "$E2E_ORIG_PLAYBACK_JSON" && [ "$LAST_STATUS" = "200" ]; then
       echo "  restored playback settings"
@@ -626,33 +621,6 @@ restore_e2e_state() {
       echo "  WARN: failed to restore playback settings (HTTP ${LAST_STATUS})" >&2
     fi
     E2E_ORIG_PLAYBACK_JSON=""
-  fi
-
-  if [ -n "$E2E_ORIG_AUDIO_SETTINGS_JSON" ] && [ "$E2E_ORIG_AUDIO_SETTINGS_JSON" != "{}" ]; then
-    if api_request "PATCH" "/api/v1/audio/settings" "$E2E_ORIG_AUDIO_SETTINGS_JSON" && [ "$LAST_STATUS" = "200" ]; then
-      echo "  restored audio settings"
-    else
-      echo "  WARN: failed to restore audio settings (HTTP ${LAST_STATUS})" >&2
-    fi
-    E2E_ORIG_AUDIO_SETTINGS_JSON=""
-  fi
-
-  if [ -n "$E2E_ORIG_LOCAL_VIDEO_JSON" ] && [ "$E2E_ORIG_LOCAL_VIDEO_JSON" != "{}" ]; then
-    if api_request "PATCH" "/api/v1/video/local" "$E2E_ORIG_LOCAL_VIDEO_JSON" && [ "$LAST_STATUS" = "200" ]; then
-      echo "  restored local video settings"
-    else
-      echo "  WARN: failed to restore local video settings (HTTP ${LAST_STATUS})" >&2
-    fi
-    E2E_ORIG_LOCAL_VIDEO_JSON=""
-  fi
-
-  if [ -n "$E2E_ORIG_NDI_VIDEO_JSON" ] && [ "$E2E_ORIG_NDI_VIDEO_JSON" != "{}" ]; then
-    if api_request "PATCH" "/api/v1/video/ndi" "$E2E_ORIG_NDI_VIDEO_JSON" && [ "$LAST_STATUS" = "200" ]; then
-      echo "  restored NDI video settings"
-    else
-      echo "  WARN: failed to restore NDI video settings (HTTP ${LAST_STATUS})" >&2
-    fi
-    E2E_ORIG_NDI_VIDEO_JSON=""
   fi
 
   E2E_NEED_RESTORE=0
@@ -684,32 +652,21 @@ run_e2e() {
   E2E_ORIG_CURRENT_PRESET_ID="$(json_get "$state_file" "currentPreset.id")"
   E2E_ORIG_ACTIVE_PLAYLIST_ID="$(json_get "$state_file" "activePlaylistId")"
   E2E_ORIG_PLAYBACK_JSON="$(json_pick_object "$state_file" "playback" \
-    isPaused isPresetLocked isShuffled presetDurationSec softCutDurationSec \
-    beatSensitivity hardCutEnabled hardCutSensitivity hardCutDurationSec meshWidth meshHeight)"
-  E2E_ORIG_AUDIO_SETTINGS_JSON="$(json_pick_object "$state_file" "audio.settings" \
-    gainDb agcEnabled isMuted bassSensitivity midSensitivity trebleSensitivity)"
-  E2E_ORIG_LOCAL_VIDEO_JSON="$(json_pick_object "$state_file" "video.local" \
-    enabled mode displayId hudMode fps)"
-  E2E_ORIG_NDI_VIDEO_JSON="$(json_pick_object "$state_file" "video.ndi" \
-    enabled streamName groups width height fps pixelFormat includeAudio hudBurnIn pauseWhenNoReceivers)"
+    isPaused isPresetLocked isShuffled presetDurationSec softCutDurationSec beatSensitivity)"
+  E2E_ORIG_AUDIO_MUTED="$(json_get "$state_file" "audio.settings.isMuted")"
+  E2E_ORIG_LOCAL_ENABLED="$(json_get "$state_file" "video.local.enabled")"
+  E2E_ORIG_NDI_ENABLED="$(json_get "$state_file" "video.ndi.enabled")"
+  if [ "$E2E_ORIG_AUDIO_MUTED" = "__NULL__" ]; then E2E_ORIG_AUDIO_MUTED="false"; fi
+  if [ "$E2E_ORIG_LOCAL_ENABLED" = "__NULL__" ]; then E2E_ORIG_LOCAL_ENABLED="false"; fi
+  if [ "$E2E_ORIG_NDI_ENABLED" = "__NULL__" ]; then E2E_ORIG_NDI_ENABLED="false"; fi
   E2E_NEED_RESTORE=1
 
-  local orig_local_enabled orig_ndi_enabled
-  orig_local_enabled="$(json_get "$state_file" "video.local.enabled")"
-  orig_ndi_enabled="$(json_get "$state_file" "video.ndi.enabled")"
-  if [ "$orig_local_enabled" = "__NULL__" ]; then orig_local_enabled="false"; fi
-  if [ "$orig_ndi_enabled" = "__NULL__" ]; then orig_ndi_enabled="false"; fi
-
-  # Preset navigation & metadata tests (if at least one preset is indexed).
+  # Preset navigation tests (if at least one preset is indexed).
   local first_preset_id="__NULL__"
   local first_preset_slug="__NULL__"
   if api_request "GET" "/api/v1/presets?limit=1&offset=0" "" && [ "$LAST_STATUS" = "200" ]; then
     first_preset_id="$(json_get "$LAST_BODY_FILE" "items.0.id")"
     first_preset_slug="$(json_get "$LAST_BODY_FILE" "items.0.slug")"
-    if [ "$first_preset_id" != "__NULL__" ]; then
-      E2E_ORIG_PRESET_FAV="$(json_get "$LAST_BODY_FILE" "items.0.isFavorite")"
-      E2E_ORIG_PRESET_TAGS_JSON="$(json_get "$LAST_BODY_FILE" "items.0.tags")"
-    fi
   fi
 
   if [ "$first_preset_id" != "__NULL__" ]; then
@@ -724,70 +681,42 @@ run_e2e() {
     expect_status "POST /api/v1/presets/next (soft)" "200" "POST" "/api/v1/presets/next" '{"transition":"soft"}' || true
     expect_status "POST /api/v1/presets/previous" "200" "POST" "/api/v1/presets/previous" '{"transition":"soft"}' || true
     expect_status "POST /api/v1/presets/random" "200" "POST" "/api/v1/presets/random" '{"transition":"soft"}' || true
-
-    local target_enc patch_body new_fav="true"
-    if [ "$E2E_ORIG_PRESET_FAV" = "true" ]; then
-      new_fav="false"
-    fi
-    target_enc="$(urlencode "$target_ref")"
-    patch_body="{\"isFavorite\":${new_fav},\"tags\":[\"api-smoke-tag\"]}"
-    E2E_PATCHED_PRESET_ID="$first_preset_id"
-    expect_status "PATCH /api/v1/presets/:id" "200" "PATCH" "/api/v1/presets/${target_enc}" "$patch_body" || true
   else
-    record_skip "Preset select/next/prev/random/patch" "no indexed presets"
+    record_skip "Preset select/next/prev/random" "no indexed presets"
   fi
 
-  expect_status "POST /api/v1/presets/rescan" "200" "POST" "/api/v1/presets/rescan" "" || true
-
-  # Playlists CRUD
-  if expect_status "POST /api/v1/playlists" "201" "POST" "/api/v1/playlists" '{"name":"API Smoke Test"}'; then
-    E2E_TEMP_PLAYLIST_ID="$(json_get "$LAST_BODY_FILE" "id")"
-    local pl_slug pl_enc pl_patch_body
-    pl_slug="$(json_get "$LAST_BODY_FILE" "slug")"
-    if [ "$pl_slug" = "__NULL__" ] || [ -z "$pl_slug" ]; then
-      pl_slug="$E2E_TEMP_PLAYLIST_ID"
-    fi
-    pl_enc="$(urlencode "$pl_slug")"
-    if [ "$first_preset_id" != "__NULL__" ]; then
-      pl_patch_body="$(json_build_create_playlist "API Smoke Test Renamed" "$first_preset_id")"
-    else
-      pl_patch_body='{"name":"API Smoke Test Renamed"}'
-    fi
-    expect_status "PATCH /api/v1/playlists/:id" "200" "PATCH" "/api/v1/playlists/${pl_enc}" "$pl_patch_body" || true
-
+  # Active playlist tests
+  local first_playlist_id="__NULL__"
+  if api_request "GET" "/api/v1/playlists" "" && [ "$LAST_STATUS" = "200" ]; then
+    first_playlist_id="$(json_get "$LAST_BODY_FILE" "0.id")"
+  fi
+  if [ "$first_playlist_id" != "__NULL__" ]; then
     local act_body
-    act_body="$(json_build_active_playlist "$E2E_TEMP_PLAYLIST_ID")"
-    expect_status "PUT /api/v1/playlists/active (set temp)" "200" "PUT" "/api/v1/playlists/active" "$act_body" || true
-    expect_status "PUT /api/v1/playlists/active (clear)" "200" "PUT" "/api/v1/playlists/active" '{"playlistId":null}' || true
-
-    local pl_id_enc
-    pl_id_enc="$(urlencode "$E2E_TEMP_PLAYLIST_ID")"
-    if expect_status "DELETE /api/v1/playlists/:id" "204" "DELETE" "/api/v1/playlists/${pl_id_enc}" ""; then
-      E2E_TEMP_PLAYLIST_ID=""
-    fi
+    act_body="$(json_build_active_playlist "$first_playlist_id")"
+    expect_status "PUT /api/v1/playlists/active (set first)" "200" "PUT" "/api/v1/playlists/active" "$act_body" || true
+  else
+    record_skip "PUT /api/v1/playlists/active (set first)" "no playlists available"
   fi
+  expect_status "PUT /api/v1/playlists/active (clear)" "200" "PUT" "/api/v1/playlists/active" '{"playlistId":null}' || true
+  expect_status "PUT /api/v1/playlists/active (unknown -> 404)" "404" "PUT" "/api/v1/playlists/active" '{"playlistId":"nonexistent-playlist-xyz"}' || true
 
-  # Playback patch
+  # Playback patch (6 streamlined fields only)
   expect_status "PATCH /api/v1/playback" "200" "PATCH" "/api/v1/playback" \
-    '{"isPresetLocked":true,"presetDurationSec":42.0,"beatSensitivity":1.5,"hardCutEnabled":true,"hardCutSensitivity":2.5,"hardCutDurationSec":15.0}' || true
+    '{"isPresetLocked":true,"presetDurationSec":42.0,"softCutDurationSec":2.5,"beatSensitivity":1.5}' || true
 
-  # Audio source validation (non-destructive error paths)
-  expect_status "PUT /api/v1/audio/source (missing appTap id -> 400)" "400" "PUT" "/api/v1/audio/source" \
-    '{"type":"appTap"}' || true
-  expect_status "PUT /api/v1/audio/source (unknown appTap -> 404)" "404" "PUT" "/api/v1/audio/source" \
-    '{"type":"appTap","identifier":"com.acidscope.nonexistent-app-xyz"}' || true
-  expect_status "PUT /api/v1/audio/source (unknown inputDevice -> 404)" "404" "PUT" "/api/v1/audio/source" \
-    '{"type":"inputDevice","identifier":"nonexistent-device-uid-xyz"}' || true
+  # Audio mute toggle & validation
+  local toggled_mute="true"
+  if [ "$E2E_ORIG_AUDIO_MUTED" = "true" ]; then
+    toggled_mute="false"
+  fi
+  expect_status "PUT /api/v1/audio/mute (toggle)" "200" "PUT" "/api/v1/audio/mute" \
+    "{\"isMuted\":${toggled_mute}}" || true
+  expect_status "PUT /api/v1/audio/mute (invalid -> 400)" "400" "PUT" "/api/v1/audio/mute" '{}' || true
 
-  # Audio settings patch
-  expect_status "PATCH /api/v1/audio/settings" "200" "PATCH" "/api/v1/audio/settings" \
-    '{"gainDb":2.5,"bassSensitivity":1.2,"midSensitivity":0.9,"trebleSensitivity":1.3}' || true
-
-  # Video local & NDI patches (preserve original enabled flags so no window opens/closes unexpectedly)
-  expect_status "PATCH /api/v1/video/local (preserve enabled)" "200" "PATCH" "/api/v1/video/local" \
-    "{\"enabled\":${orig_local_enabled},\"hudMode\":\"always\",\"fps\":30}" || true
-  expect_status "PATCH /api/v1/video/ndi (preserve enabled)" "200" "PATCH" "/api/v1/video/ndi" \
-    "{\"enabled\":${orig_ndi_enabled},\"streamName\":\"AcidScope API Test\"}" || true
+  # Visualizer start/stop & validation
+  expect_status "POST /api/v1/visualizer/start (local)" "200" "POST" "/api/v1/visualizer/start" '{"local":true}' || true
+  expect_status "POST /api/v1/visualizer/stop (local)" "200" "POST" "/api/v1/visualizer/stop" '{"local":true}' || true
+  expect_status "POST /api/v1/visualizer/start (invalid -> 400)" "400" "POST" "/api/v1/visualizer/start" '{"local":"bad"}' || true
 
   # Pairing negative check
   local pair_body
@@ -826,11 +755,13 @@ EOF
 # Health & Auth
 curl -sS ${BASE_URL}/api/v1/health | jq
 curl -sS -X POST -H 'Content-Type: application/json' -d '{"pin":"123456","clientName":"Local curl","clientType":"cli"}' ${BASE_URL}/api/v1/auth/pair | jq
-curl -sS${auth_flag} ${BASE_URL}/api/v1/auth/clients | jq
-curl -sS -i -X DELETE${auth_flag} ${BASE_URL}/api/v1/auth/clients/<CLIENT_ID>
 
-# State
+# State & Visualizer Lifecycle
 curl -sS${auth_flag} ${BASE_URL}/api/v1/state | jq
+curl -sS -X POST${auth_flag} ${BASE_URL}/api/v1/visualizer/start | jq
+curl -sS -X POST${auth_flag} -H 'Content-Type: application/json' -d '{"local":true,"ndi":true}' ${BASE_URL}/api/v1/visualizer/start | jq
+curl -sS -X POST${auth_flag} ${BASE_URL}/api/v1/visualizer/stop | jq
+curl -sS -X POST${auth_flag} -H 'Content-Type: application/json' -d '{"ndi":true}' ${BASE_URL}/api/v1/visualizer/stop | jq
 
 # Presets
 curl -sS${auth_flag} --get --data-urlencode 'q=neon' --data-urlencode 'limit=20' --data-urlencode 'offset=0' ${BASE_URL}/api/v1/presets | jq
@@ -838,33 +769,19 @@ curl -sS -X POST${auth_flag} -H 'Content-Type: application/json' -d '{"presetId"
 curl -sS -X POST${auth_flag} -H 'Content-Type: application/json' -d '{"transition":"soft"}' ${BASE_URL}/api/v1/presets/next | jq
 curl -sS -X POST${auth_flag} -H 'Content-Type: application/json' -d '{"transition":"hard"}' ${BASE_URL}/api/v1/presets/previous | jq
 curl -sS -X POST${auth_flag} -H 'Content-Type: application/json' -d '{"favoritesOnly":false,"transition":"soft"}' ${BASE_URL}/api/v1/presets/random | jq
-curl -sS -X PATCH${auth_flag} -H 'Content-Type: application/json' -d '{"isFavorite":true,"tags":["synth","favorite"]}' ${BASE_URL}/api/v1/presets/<ID_OR_SLUG> | jq
-curl -sS -X POST${auth_flag} ${BASE_URL}/api/v1/presets/rescan | jq
 
 # Playlists & Tags
 curl -sS${auth_flag} ${BASE_URL}/api/v1/playlists | jq
-curl -sS -X POST${auth_flag} -H 'Content-Type: application/json' -d '{"name":"Late Night","presetIds":[]}' ${BASE_URL}/api/v1/playlists | jq
-curl -sS -X PATCH${auth_flag} -H 'Content-Type: application/json' -d '{"name":"Midnight Set","presetIds":["<ID_OR_SLUG>"]}' ${BASE_URL}/api/v1/playlists/<PLAYLIST_ID> | jq
 curl -sS -X PUT${auth_flag} -H 'Content-Type: application/json' -d '{"playlistId":"<PLAYLIST_ID>"}' ${BASE_URL}/api/v1/playlists/active | jq
 curl -sS -X PUT${auth_flag} -H 'Content-Type: application/json' -d '{"playlistId":null}' ${BASE_URL}/api/v1/playlists/active | jq
-curl -sS -i -X DELETE${auth_flag} ${BASE_URL}/api/v1/playlists/<PLAYLIST_ID>
 curl -sS${auth_flag} ${BASE_URL}/api/v1/tags | jq
 
-# Playback
-curl -sS -X PATCH${auth_flag} -H 'Content-Type: application/json' -d '{"isPaused":false,"isPresetLocked":false,"isShuffled":true,"presetDurationSec":30,"softCutDurationSec":3,"beatSensitivity":1.2,"hardCutEnabled":false,"hardCutSensitivity":2.0,"hardCutDurationSec":20}' ${BASE_URL}/api/v1/playback | jq
+# Playback & Audio Mute
+curl -sS -X PATCH${auth_flag} -H 'Content-Type: application/json' -d '{"isPaused":false,"isPresetLocked":false,"isShuffled":true,"presetDurationSec":30,"softCutDurationSec":3,"beatSensitivity":1.2}' ${BASE_URL}/api/v1/playback | jq
+curl -sS -X PUT${auth_flag} -H 'Content-Type: application/json' -d '{"isMuted":true}' ${BASE_URL}/api/v1/audio/mute | jq
 
-# Audio
-curl -sS${auth_flag} ${BASE_URL}/api/v1/audio/sources | jq
-curl -sS -X PUT${auth_flag} -H 'Content-Type: application/json' -d '{"type":"systemTap"}' ${BASE_URL}/api/v1/audio/source | jq
-curl -sS -X PATCH${auth_flag} -H 'Content-Type: application/json' -d '{"gainDb":0.0,"agcEnabled":true,"isMuted":false,"bassSensitivity":1.0,"midSensitivity":1.0,"trebleSensitivity":1.0}' ${BASE_URL}/api/v1/audio/settings | jq
-
-# Video & Snapshot
-curl -sS${auth_flag} ${BASE_URL}/api/v1/video/displays | jq
-curl -sS -X PATCH${auth_flag} -H 'Content-Type: application/json' -d '{"enabled":true,"mode":"windowed","hudMode":"auto","fps":60}' ${BASE_URL}/api/v1/video/local | jq
-curl -sS -X PATCH${auth_flag} -H 'Content-Type: application/json' -d '{"enabled":false,"streamName":"AcidScope","width":1920,"height":1080,"fps":60,"pixelFormat":"uyvy"}' ${BASE_URL}/api/v1/video/ndi | jq
-curl -sS${auth_flag} -o /tmp/acidscope-snapshot.jpg -w 'HTTP %{http_code} (%{size_download} bytes)\n' '${BASE_URL}/api/v1/snapshot.jpg?width=480&quality=75'
-
-# WebSocket probe (plain HTTP returns 426 Upgrade Required when authorized)
+# Snapshot & WebSocket probe (Bearer header only; plain HTTP returns 426 Upgrade Required when authorized)
+curl -sS${auth_flag} -o /tmp/acidscope-snapshot.jpg -w 'HTTP %{http_code} (%{size_download} bytes)\n' '${BASE_URL}/api/v1/snapshot.jpg?width=480'
 curl -sS -i${auth_flag} ${BASE_URL}/api/v1/ws
 EOF
 }
@@ -947,6 +864,14 @@ case "$CMD" in
   health)
     run_interactive "GET" "/api/v1/health"
     ;;
+  start|visualizer-start)
+    body="$(json_build_visualizer_lifecycle "${1:-}")"
+    run_interactive "POST" "/api/v1/visualizer/start" "$body"
+    ;;
+  stop|visualizer-stop)
+    body="$(json_build_visualizer_lifecycle "${1:-}")"
+    run_interactive "POST" "/api/v1/visualizer/stop" "$body"
+    ;;
   state)
     run_interactive "GET" "/api/v1/state"
     ;;
@@ -1003,36 +928,13 @@ case "$CMD" in
       run_interactive "POST" "/api/v1/presets/random" ""
     fi
     ;;
-  patch-preset)
-    [ "$#" -ge 2 ] || die "Usage: patch-preset <id-or-slug> <json>"
-    id_enc="$(urlencode "$1")"
-    run_interactive "PATCH" "/api/v1/presets/${id_enc}" "$2"
-    ;;
-  rescan)
-    run_interactive "POST" "/api/v1/presets/rescan" ""
-    ;;
   playlists)
     run_interactive "GET" "/api/v1/playlists"
-    ;;
-  create-playlist)
-    [ "$#" -ge 1 ] || die "Usage: create-playlist <name> [presetId...]"
-    body="$(json_build_create_playlist "$@")"
-    run_interactive "POST" "/api/v1/playlists" "$body"
-    ;;
-  patch-playlist)
-    [ "$#" -ge 2 ] || die "Usage: patch-playlist <id-or-slug> <json>"
-    id_enc="$(urlencode "$1")"
-    run_interactive "PATCH" "/api/v1/playlists/${id_enc}" "$2"
     ;;
   active-playlist)
     [ "$#" -ge 1 ] || die "Usage: active-playlist <id-or-slug|null>"
     body="$(json_build_active_playlist "$1")"
     run_interactive "PUT" "/api/v1/playlists/active" "$body"
-    ;;
-  delete-playlist)
-    [ "$#" -ge 1 ] || die "Usage: delete-playlist <id-or-slug>"
-    id_enc="$(urlencode "$1")"
-    run_interactive "DELETE" "/api/v1/playlists/${id_enc}" ""
     ;;
   tags)
     run_interactive "GET" "/api/v1/tags"
@@ -1041,33 +943,17 @@ case "$CMD" in
     [ "$#" -ge 1 ] || die "Usage: playback <json>"
     run_interactive "PATCH" "/api/v1/playback" "$1"
     ;;
-  audio-sources)
-    run_interactive "GET" "/api/v1/audio/sources"
+  mute|audio-mute)
+    body="$(json_build_audio_mute "${1:-true}")"
+    run_interactive "PUT" "/api/v1/audio/mute" "$body"
     ;;
-  audio-source)
-    [ "$#" -ge 1 ] || die "Usage: audio-source <json>"
-    run_interactive "PUT" "/api/v1/audio/source" "$1"
-    ;;
-  audio-settings)
-    [ "$#" -ge 1 ] || die "Usage: audio-settings <json>"
-    run_interactive "PATCH" "/api/v1/audio/settings" "$1"
-    ;;
-  displays)
-    run_interactive "GET" "/api/v1/video/displays"
-    ;;
-  video-local)
-    [ "$#" -ge 1 ] || die "Usage: video-local <json>"
-    run_interactive "PATCH" "/api/v1/video/local" "$1"
-    ;;
-  video-ndi)
-    [ "$#" -ge 1 ] || die "Usage: video-ndi <json>"
-    run_interactive "PATCH" "/api/v1/video/ndi" "$1"
+  unmute)
+    run_interactive "PUT" "/api/v1/audio/mute" '{"isMuted":false}'
     ;;
   snapshot)
     out_path="${1:-$DEFAULT_SNAPSHOT_OUT}"
     width="${2:-480}"
-    quality="${3:-75}"
-    if ! api_request "GET" "/api/v1/snapshot.jpg?width=$(urlencode "$width")&quality=$(urlencode "$quality")" "" "$out_path"; then
+    if ! api_request "GET" "/api/v1/snapshot.jpg?width=$(urlencode "$width")" "" "$out_path"; then
       die "curl failed connecting to ${BASE_URL}/api/v1/snapshot.jpg"
     fi
     if [ "$LAST_STATUS" = "200" ]; then
@@ -1081,9 +967,6 @@ case "$CMD" in
       exit 1
     fi
     ;;
-  clients)
-    run_interactive "GET" "/api/v1/auth/clients"
-    ;;
   pair)
     [ "$#" -ge 1 ] || die "Usage: pair <pin> [clientName] [clientType]"
     pin="$1"
@@ -1091,11 +974,6 @@ case "$CMD" in
     client_type="${3:-cli}"
     body="$(json_build_pair "$pin" "$client_name" "$client_type")"
     run_interactive "POST" "/api/v1/auth/pair" "$body"
-    ;;
-  revoke-client)
-    [ "$#" -ge 1 ] || die "Usage: revoke-client <clientId>"
-    id_enc="$(urlencode "$1")"
-    run_interactive "DELETE" "/api/v1/auth/clients/${id_enc}" ""
     ;;
   *)
     die "Unknown command: ${CMD} (use --help for usage)"
