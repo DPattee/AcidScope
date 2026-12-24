@@ -38,6 +38,7 @@ targets:
       properties:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        TeamIdentifierPrefix: "$(TeamIdentifierPrefix)"
         NSAudioCaptureUsageDescription: "AcidScope captures macOS system and per-application audio to drive real-time MilkDrop audio visualizations."
         NSMicrophoneUsageDescription: "AcidScope captures audio from microphones and audio input interfaces to drive real-time MilkDrop audio visualizations."
         NSLocalNetworkUsageDescription: "AcidScope uses the local network for NDI audio/video discovery and streaming and for LAN remote control API discovery."
@@ -123,6 +124,7 @@ targets:
       properties:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        TeamIdentifierPrefix: "$(TeamIdentifierPrefix)"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     entitlements:

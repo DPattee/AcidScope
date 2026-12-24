@@ -135,7 +135,7 @@ struct AppControllerSettingsTests {
         #expect(decoded.ndiVideo == NDIVideoState())
         #expect(decoded.remoteControl.enabled == true)
         #expect(decoded.remoteControl.port == AcidScopeBonjourConstants.defaultPort)
-        #expect(decoded.remoteControl.localhostOnly == true)
+        #expect(decoded.remoteControl.localhostOnly == false)
     }
 
     @Test func remoteControlSettingsPersistAcrossInstances() {

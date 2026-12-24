@@ -29,5 +29,7 @@
 	<string>AcidScope uses the local network for NDI audio/video discovery and streaming and for LAN remote control API discovery.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>AcidScope captures audio from microphones and audio input interfaces to drive real-time MilkDrop audio visualizations.</string>
+	<key>TeamIdentifierPrefix</key>
+	<string>$(TeamIdentifierPrefix)</string>
 </dict>
 </plist>

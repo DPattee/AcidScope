@@ -223,8 +223,9 @@ public actor ControlAPIServer {
             let authenticatedClientId: String?
             if authProvider.authRequired {
                 let token = Self.extractBearerToken(from: head.headerFields)
+                let isLoopback = Self.isLoopbackAddress(channel.remoteAddress)
                 guard let token,
-                      let client = await authProvider.authenticate(bearerToken: token) else {
+                      let client = await authProvider.authenticate(bearerToken: token, isLoopback: isLoopback) else {
                     // HummingbirdWebSocket writes HTTP 400 on declined upgrades; flag this channel
                     // so WSUnauthorizedStatusHandler rewrites the status to HTTP 401.
                     unauthorizedRegistry.mark(ObjectIdentifier(channel))
@@ -281,8 +282,8 @@ public actor ControlAPIServer {
 
     // MARK: - REST Router
 
-    private func buildRouter() -> Router<BasicRequestContext> {
-        let router = Router()
+    private func buildRouter() -> Router<ControlRequestContext> {
+        let router = Router(context: ControlRequestContext.self)
         let handlers = self.handlers
         let authProvider = self.authProvider
 
@@ -311,15 +312,15 @@ public actor ControlAPIServer {
         }
 
         // State
-        router.get("/api/v1/state") { request, _ in
-            if let denied = await Self.requireAuth(request, authProvider: authProvider) { return denied }
+        router.get("/api/v1/state") { request, context in
+            if let denied = await Self.requireAuth(request, context: context, authProvider: authProvider) { return denied }
             let state = await handlers.getState()
             return Self.jsonResponse(state, status: .ok)
         }
 
         // Visualizer Lifecycle
-        router.post("/api/v1/visualizer/start") { request, _ in
-            if let denied = await Self.requireAuth(request, authProvider: authProvider) { return denied }
+        router.post("/api/v1/visualizer/start") { request, context in
+            if let denied = await Self.requireAuth(request, context: context, authProvider: authProvider) { return denied }
             let body: VisualizerLifecycleRequest?
             do {
                 body = try await Self.decodeOptionalBody(VisualizerLifecycleRequest.self, from: request)
@@ -330,8 +331,8 @@ public actor ControlAPIServer {
             return Self.jsonResponse(state, status: .ok)
         }
 
-        router.post("/api/v1/visualizer/stop") { request, _ in
-            if let denied = await Self.requireAuth(request, authProvider: authProvider) { return denied }
+        router.post("/api/v1/visualizer/stop") { request, context in
+            if let denied = await Self.requireAuth(request, context: context, authProvider: authProvider) { return denied }
             let body: VisualizerLifecycleRequest?
             do {
                 body = try await Self.decodeOptionalBody(VisualizerLifecycleRequest.self, from: request)
@@ -343,8 +344,8 @@ public actor ControlAPIServer {
         }
 
         // Presets
-        router.get("/api/v1/presets") { request, _ in
-            if let denied = await Self.requireAuth(request, authProvider: authProvider) { return denied }
+        router.get("/api/v1/presets") { request, context in
+            if let denied = await Self.requireAuth(request, context: context, authProvider: authProvider) { return denied }
             let queryItems = Self.parseQueryItems(from: request.uri.string)
             let q = queryItems["q"]
             let favoritesOnly = Self.parseBool(queryItems["favoritesOnly"])
@@ -356,8 +357,8 @@ public actor ControlAPIServer {
             return Self.jsonResponse(result, status: .ok)
         }
 
-        router.post("/api/v1/presets/select") { request, _ in
-            if let denied = await Self.requireAuth(request, authProvider: authProvider) { return denied }
+        router.post("/api/v1/presets/select") { request, context in
+            if let denied = await Self.requireAuth(request, context: context, authProvider: authProvider) { return denied }
             let body: PresetSelectRequest
             do {
                 body = try await Self.decodeRequiredBody(PresetSelectRequest.self, from: request)
@@ -372,8 +373,8 @@ public actor ControlAPIServer {
             }
         }
 
-        router.post("/api/v1/presets/next") { request, _ in
-            if let denied = await Self.requireAuth(request, authProvider: authProvider) { return denied }
+        router.post("/api/v1/presets/next") { request, context in
+            if let denied = await Self.requireAuth(request, context: context, authProvider: authProvider) { return denied }
             let body: PresetStepRequest?
             do {
                 body = try await Self.decodeOptionalBody(PresetStepRequest.self, from: request)
@@ -384,8 +385,8 @@ public actor ControlAPIServer {
             return Self.jsonResponse(state, status: .ok)
         }
 
-        router.post("/api/v1/presets/previous") { request, _ in
-            if let denied = await Self.requireAuth(request, authProvider: authProvider) { return denied }
+        router.post("/api/v1/presets/previous") { request, context in
+            if let denied = await Self.requireAuth(request, context: context, authProvider: authProvider) { return denied }
             let body: PresetStepRequest?
             do {
                 body = try await Self.decodeOptionalBody(PresetStepRequest.self, from: request)
@@ -396,8 +397,8 @@ public actor ControlAPIServer {
             return Self.jsonResponse(state, status: .ok)
         }
 
-        router.post("/api/v1/presets/random") { request, _ in
-            if let denied = await Self.requireAuth(request, authProvider: authProvider) { return denied }
+        router.post("/api/v1/presets/random") { request, context in
+            if let denied = await Self.requireAuth(request, context: context, authProvider: authProvider) { return denied }
             let body: PresetRandomRequest?
             do {
                 body = try await Self.decodeOptionalBody(PresetRandomRequest.self, from: request)
@@ -413,14 +414,14 @@ public actor ControlAPIServer {
         }
 
         // Playlists & Tags
-        router.get("/api/v1/playlists") { request, _ in
-            if let denied = await Self.requireAuth(request, authProvider: authProvider) { return denied }
+        router.get("/api/v1/playlists") { request, context in
+            if let denied = await Self.requireAuth(request, context: context, authProvider: authProvider) { return denied }
             let playlists = await handlers.listPlaylists()
             return Self.jsonResponse(playlists, status: .ok)
         }
 
-        router.put("/api/v1/playlists/active") { request, _ in
-            if let denied = await Self.requireAuth(request, authProvider: authProvider) { return denied }
+        router.put("/api/v1/playlists/active") { request, context in
+            if let denied = await Self.requireAuth(request, context: context, authProvider: authProvider) { return denied }
             let body: ActivePlaylistSelectRequest
             do {
                 body = try await Self.decodeRequiredBody(ActivePlaylistSelectRequest.self, from: request)
@@ -435,15 +436,15 @@ public actor ControlAPIServer {
             }
         }
 
-        router.get("/api/v1/tags") { request, _ in
-            if let denied = await Self.requireAuth(request, authProvider: authProvider) { return denied }
+        router.get("/api/v1/tags") { request, context in
+            if let denied = await Self.requireAuth(request, context: context, authProvider: authProvider) { return denied }
             let tags = await handlers.listTags()
             return Self.jsonResponse(tags, status: .ok)
         }
 
         // Playback
-        router.patch("/api/v1/playback") { request, _ in
-            if let denied = await Self.requireAuth(request, authProvider: authProvider) { return denied }
+        router.patch("/api/v1/playback") { request, context in
+            if let denied = await Self.requireAuth(request, context: context, authProvider: authProvider) { return denied }
             let body: PlaybackPatchRequest
             do {
                 body = try await Self.decodeRequiredBody(PlaybackPatchRequest.self, from: request)
@@ -459,8 +460,8 @@ public actor ControlAPIServer {
         }
 
         // Audio
-        router.put("/api/v1/audio/mute") { request, _ in
-            if let denied = await Self.requireAuth(request, authProvider: authProvider) { return denied }
+        router.put("/api/v1/audio/mute") { request, context in
+            if let denied = await Self.requireAuth(request, context: context, authProvider: authProvider) { return denied }
             let body: AudioMuteRequest
             do {
                 body = try await Self.decodeRequiredBody(AudioMuteRequest.self, from: request)
@@ -472,8 +473,8 @@ public actor ControlAPIServer {
         }
 
         // Snapshot JPEG
-        router.get("/api/v1/snapshot.jpg") { request, _ in
-            if let denied = await Self.requireAuth(request, authProvider: authProvider) { return denied }
+        router.get("/api/v1/snapshot.jpg") { request, context in
+            if let denied = await Self.requireAuth(request, context: context, authProvider: authProvider) { return denied }
             let queryItems = Self.parseQueryItems(from: request.uri.string)
             let width = max(64, min(Int(queryItems["width"] ?? "") ?? 480, 1920))
 
@@ -496,8 +497,8 @@ public actor ControlAPIServer {
         }
 
         // WebSocket fallback when upgrade was declined (returns 401 when unauthorized)
-        router.get("/api/v1/ws") { request, _ in
-            if let denied = await Self.requireAuth(request, authProvider: authProvider) {
+        router.get("/api/v1/ws") { request, context in
+            if let denied = await Self.requireAuth(request, context: context, authProvider: authProvider) {
                 return denied
             }
             return Self.errorResponse(
@@ -512,10 +513,15 @@ public actor ControlAPIServer {
 
     // MARK: - Auth & Encoding Helpers
 
-    private static func requireAuth(_ request: Request, authProvider: any ControlAuthProvider) async -> Response? {
+    private static func requireAuth(
+        _ request: Request,
+        context: ControlRequestContext,
+        authProvider: any ControlAuthProvider
+    ) async -> Response? {
         guard authProvider.authRequired else { return nil }
         let token = Self.extractBearerToken(from: request.headers)
-        guard let token, await authProvider.authenticate(bearerToken: token) != nil else {
+        let isLoopback = Self.isLoopbackAddress(context.remoteAddress)
+        guard let token, await authProvider.authenticate(bearerToken: token, isLoopback: isLoopback) != nil else {
             return errorResponse(
                 status: .unauthorized,
                 code: "unauthorized",
@@ -523,6 +529,28 @@ public actor ControlAPIServer {
             )
         }
         return nil
+    }
+
+    static func isLoopbackAddress(_ address: SocketAddress?) -> Bool {
+        guard let address else { return false }
+        return isLoopbackIP(address.ipAddress)
+    }
+
+    static func isLoopbackIP(_ ip: String?) -> Bool {
+        guard let raw = ip?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty else {
+            return false
+        }
+        if raw == "::1" || raw == "0:0:0:0:0:0:0:1" {
+            return true
+        }
+        if raw.hasPrefix("127.") {
+            return true
+        }
+        if raw.hasPrefix("::ffff:127.") {
+            return true
+        }
+        return false
     }
 
     private static func decodeRequiredBody<T: Decodable>(_ type: T.Type, from request: Request) async throws -> T {
@@ -638,6 +666,16 @@ public actor ControlAPIServer {
         case "1", "true", "yes": return true
         default: return false
         }
+    }
+}
+
+private struct ControlRequestContext: RequestContext {
+    var coreContext: CoreRequestContextStorage
+    let remoteAddress: SocketAddress?
+
+    init(source: ApplicationRequestContextSource) {
+        self.coreContext = .init(source: source)
+        self.remoteAddress = source.channel.remoteAddress
     }
 }
 

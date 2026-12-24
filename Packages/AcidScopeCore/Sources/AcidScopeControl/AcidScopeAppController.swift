@@ -66,7 +66,7 @@ public struct RemoteControlSettings: Codable, Equatable, Sendable {
     public init(
         enabled: Bool = true,
         port: UInt16 = AcidScopeBonjourConstants.defaultPort,
-        localhostOnly: Bool = true,
+        localhostOnly: Bool = false,
         bonjourEnabled: Bool = true,
         serverName: String = RemoteControlSettings.defaultServerName()
     ) {
@@ -203,8 +203,11 @@ public final class AcidScopeAppController {
     public let presetManager: PresetManager
     public let displaySleepManager = DisplaySleepManager()
     public let serverId: String
+    public let authManager: AuthManager
     public let authProvider: any ControlAuthProvider
     public let webSocketHub: WebSocketHub
+    public let bonjourAdvertiser = BonjourAdvertiser()
+    public let tokenStore: any LocalAuthTokenStore
     public private(set) var controlAPIServer: ControlAPIServer?
 
     private let userDefaults: UserDefaults
@@ -324,10 +327,22 @@ public final class AcidScopeAppController {
     public private(set) var isControlServerRunning: Bool = false
     public private(set) var controlServerBoundPort: UInt16?
     public private(set) var controlServerError: String?
+    public private(set) var isBonjourAdvertising: Bool = false
+    public private(set) var bonjourRegisteredName: String?
+    public private(set) var bonjourError: String?
+    public private(set) var pairedClients: [ClientInfo] = []
+    public private(set) var activePairingSession: PairingSession?
     public private(set) var activeWebSocketCount: Int = 0
 
+    public var localTokenPath: String {
+        if let fileStore = tokenStore as? FileLocalAuthTokenStore {
+            return fileStore.localTokenURL.path
+        }
+        return "~/.config/acidscope/local.token"
+    }
+
     public var apiDisplayHost: String {
-        "127.0.0.1"
+        remoteControlSettings.localhostOnly ? "127.0.0.1" : LocalNetworkAddressResolver.primaryLANIPv4()
     }
 
     public var apiDisplayURL: String {
@@ -351,11 +366,12 @@ public final class AcidScopeAppController {
         userDefaults: UserDefaults = .standard,
         presetStoreURL: URL = PresetStore.defaultStoreURL(),
         autoStartControlServer: Bool = true,
-        authProvider: (any ControlAuthProvider)? = nil
+        authStorageURL: URL? = nil,
+        tokenStore: (any LocalAuthTokenStore)? = nil
     ) {
         self.userDefaults = userDefaults
         self.autoStartControlServer = autoStartControlServer
-        self.authProvider = authProvider ?? LocalDevelopmentAuthProvider()
+        self.tokenStore = tokenStore ?? FileLocalAuthTokenStore()
         self.isRestoringSettings = true
 
         let resolvedServerId: String
@@ -391,6 +407,7 @@ public final class AcidScopeAppController {
         self.availableTags = self.presetManager.allTags()
 
         var initialFPS = 60
+        var initialServerName = RemoteControlSettings.defaultServerName()
         if let data = userDefaults.data(forKey: Self.appSettingsDefaultsKey),
            let saved = try? JSONDecoder().decode(PersistedAppSettings.self, from: data) {
             let restoredPlayback = PlaybackState(
@@ -455,6 +472,7 @@ public final class AcidScopeAppController {
             )
             self.ndiMatchCanvasResolution = saved.ndiMatchCanvasResolution
             self.remoteControlSettings = saved.remoteControl
+            initialServerName = saved.remoteControl.serverName
         }
 
         let pool = IOSurfacePool()
@@ -476,11 +494,18 @@ public final class AcidScopeAppController {
             self.ndiVideoSink = nil
         }
 
+        let resolvedAuthManager = AuthManager(
+            serverId: resolvedServerId,
+            serverName: initialServerName,
+            storageURL: authStorageURL
+        )
+        self.authManager = resolvedAuthManager
+        self.authProvider = resolvedAuthManager
         self.webSocketHub = WebSocketHub()
 
         self.isRestoringSettings = false
         self.controlAPIServer = ControlAPIServer(
-            authProvider: self.authProvider,
+            authProvider: resolvedAuthManager,
             webSocketHub: self.webSocketHub,
             handlers: self.makeControlAPIHandlers()
         )
@@ -564,6 +589,7 @@ public final class AcidScopeAppController {
 
         Task { @MainActor [weak self] in
             guard let self else { return }
+            self.pairedClients = await self.authManager.listClients()
             if self.autoStartControlServer && self.remoteControlSettings.enabled {
                 await self.startControlServerAsync()
             }
@@ -587,6 +613,7 @@ public final class AcidScopeAppController {
         resizeDebounceTask = nil
         controlServerTask?.cancel()
         controlServerTask = nil
+        bonjourAdvertiser.stop()
         let server = controlAPIServer
         Task {
             await server?.stop()
@@ -1828,16 +1855,45 @@ public final class AcidScopeAppController {
         let targetPort = overridePort ?? remoteControlSettings.port
         let host = remoteControlSettings.localhostOnly ? "127.0.0.1" : "0.0.0.0"
 
+        await authManager.updateServerIdentity(serverId: serverId, serverName: remoteControlSettings.serverName)
+
+        do {
+            let localToken = try await tokenStore.loadOrCreateLocalToken(port: targetPort)
+            await authManager.setLocalToken(localToken)
+        } catch {
+            Self.logger.error("Failed to persist local auth token: \(error.localizedDescription, privacy: .public)")
+        }
+
         do {
             let actualPort = try await server.start(host: host, port: targetPort)
+            if actualPort != targetPort {
+                _ = try? await tokenStore.loadOrCreateLocalToken(port: actualPort)
+            }
             isControlServerRunning = true
             controlServerBoundPort = actualPort
             controlServerError = nil
+
+            if remoteControlSettings.bonjourEnabled && !remoteControlSettings.localhostOnly {
+                do {
+                    try bonjourAdvertiser.start(
+                        name: remoteControlSettings.serverName,
+                        port: actualPort,
+                        serverId: serverId
+                    )
+                    bonjourError = nil
+                } catch {
+                    bonjourError = error.localizedDescription
+                }
+            } else {
+                bonjourAdvertiser.stop()
+                bonjourError = nil
+            }
             return actualPort
         } catch {
             isControlServerRunning = false
             controlServerBoundPort = nil
             controlServerError = error.localizedDescription
+            bonjourAdvertiser.stop()
             return nil
         }
     }
@@ -1845,8 +1901,14 @@ public final class AcidScopeAppController {
     public func stopControlServer() {
         controlServerTask?.cancel()
         controlServerTask = nil
-        guard let server = controlAPIServer else { return }
+        bonjourAdvertiser.stop()
+        let auth = authManager
+        guard let server = controlAPIServer else {
+            Task { await auth.cancelPairingSession() }
+            return
+        }
         controlServerTask = Task { @MainActor [weak self] in
+            await auth.cancelPairingSession()
             await server.stop()
             self?.isControlServerRunning = false
             self?.controlServerBoundPort = nil
@@ -1856,6 +1918,8 @@ public final class AcidScopeAppController {
     public func stopControlServerAsync() async {
         controlServerTask?.cancel()
         controlServerTask = nil
+        bonjourAdvertiser.stop()
+        await authManager.cancelPairingSession()
         await controlAPIServer?.stop()
         isControlServerRunning = false
         controlServerBoundPort = nil
@@ -1873,12 +1937,48 @@ public final class AcidScopeAppController {
         remoteControlSettings = normalized
         persistAppSettings()
 
+        Task {
+            await authManager.updateServerIdentity(serverId: serverId, serverName: normalized.serverName)
+        }
+
         guard restartIfNeeded else { return }
         if normalized.enabled {
             startControlServer()
         } else {
             stopControlServer()
         }
+    }
+
+    public func startPairingSession() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.authManager.startPairingSession()
+        }
+    }
+
+    public func cancelPairingSession() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.authManager.cancelPairingSession()
+        }
+    }
+
+    public func revokePairedClient(id: String) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.authManager.revokeClient(id: id)
+        }
+    }
+
+    public func pairingURL(for session: PairingSession? = nil) -> AcidScopePairingURL? {
+        guard let active = session ?? activePairingSession else { return nil }
+        let port = controlServerBoundPort ?? remoteControlSettings.port
+        return AcidScopePairingURL(
+            serverId: serverId,
+            host: apiDisplayHost,
+            port: port,
+            pin: active.pin
+        )
     }
 
     private func broadcastWebSocketEvent(_ event: WebSocketEvent) {
@@ -2117,8 +2217,35 @@ public final class AcidScopeAppController {
     // MARK: - Internal Wiring
 
     private func wireCallbacks() {
+        bonjourAdvertiser.onStateChanged = { [weak self] advertising, name, error in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isBonjourAdvertising = advertising
+                self.bonjourRegisteredName = name
+                self.bonjourError = error
+            }
+        }
+
         let hub = webSocketHub
+        let auth = authManager
         Task {
+            await auth.setCallbacks(
+                onClientsChanged: { [weak self] clients in
+                    Task { @MainActor [weak self] in
+                        self?.pairedClients = clients
+                    }
+                },
+                onPairingSessionChanged: { [weak self] session in
+                    Task { @MainActor [weak self] in
+                        self?.activePairingSession = session
+                    }
+                },
+                onClientRevoked: { clientId in
+                    Task {
+                        await hub.disconnectClients(withClientId: clientId)
+                    }
+                }
+            )
             await hub.setOnConnectionCountChanged { [weak self] count in
                 Task { @MainActor [weak self] in
                     self?.activeWebSocketCount = count

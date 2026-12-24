@@ -4,37 +4,13 @@ import Foundation
 import Testing
 @testable import AcidScopeControl
 
-private struct StubTokenAuthProvider: ControlAuthProvider {
-    let validToken: String
-    nonisolated var authRequired: Bool { true }
-
-    func authenticate(bearerToken: String) async -> AuthenticatedClient? {
-        guard bearerToken == validToken else { return nil }
-        return .paired(
-            ClientInfo(
-                clientId: "stub-client",
-                clientName: "Stub",
-                clientType: .cli,
-                createdAt: Date(),
-                lastSeenAt: Date()
-            )
-        )
-    }
-
-    func pair(request: PairingRequest) async throws -> PairingResponse {
-        throw AuthError.unavailable("Disabled in stub.")
-    }
-
-    func listClients() async -> [ClientInfo] { [] }
-    func revokeClient(id: String) async -> Bool { false }
-}
-
 @MainActor
 struct ControlAPIIntegrationTests {
     @MainActor
     private struct TestHarness {
         let controller: AcidScopeAppController
         let baseURL: URL
+        let localToken: String
         let suiteName: String
         let tempDir: URL
         let defaults: UserDefaults
@@ -50,10 +26,7 @@ struct ControlAPIIntegrationTests {
         }
     }
 
-    private func makeHarness(
-        seedPresets: Bool = true,
-        authProvider: (any ControlAuthProvider)? = nil
-    ) async throws -> TestHarness {
+    private func makeHarness(seedPresets: Bool = true) async throws -> TestHarness {
         let suiteName = "com.acidscope.tests.api.\(UUID().uuidString)"
         guard let defaults = UserDefaults(suiteName: suiteName) else {
             throw NSError(domain: "Test", code: 1)
@@ -63,6 +36,9 @@ struct ControlAPIIntegrationTests {
             .appendingPathComponent("acidscope-api-test-\(UUID().uuidString)", isDirectory: true)
         let presetsDir = tempDir.appendingPathComponent("Presets", isDirectory: true)
         let storeURL = tempDir.appendingPathComponent("preset-library.json")
+        let authURL = tempDir.appendingPathComponent("paired-clients.json")
+        let tokenURL = tempDir.appendingPathComponent("local.token")
+        let appGroupDir = tempDir.appendingPathComponent("appgroup", isDirectory: true)
         try FileManager.default.createDirectory(at: presetsDir, withIntermediateDirectories: true)
 
         if seedPresets {
@@ -72,11 +48,13 @@ struct ControlAPIIntegrationTests {
             try milkA.write(to: presetsDir.appendingPathComponent("Acid - Gamma Vortex.milk"), atomically: true, encoding: .utf8)
         }
 
+        let tokenStore = FileLocalAuthTokenStore(localTokenURL: tokenURL, appGroupDirectory: appGroupDir)
         let controller = AcidScopeAppController(
             userDefaults: defaults,
             presetStoreURL: storeURL,
             autoStartControlServer: false,
-            authProvider: authProvider
+            authStorageURL: authURL,
+            tokenStore: tokenStore
         )
 
         var rcSettings = controller.remoteControlSettings
@@ -98,7 +76,8 @@ struct ControlAPIIntegrationTests {
             }
         }
 
-        guard let boundPort = await controller.startControlServerAsync(overridePort: 0) else {
+        guard let boundPort = await controller.startControlServerAsync(overridePort: 0),
+              let localToken = await tokenStore.currentToken() else {
             throw NSError(domain: "Test", code: 2, userInfo: [NSLocalizedDescriptionKey: "Failed to start test server"])
         }
 
@@ -106,6 +85,7 @@ struct ControlAPIIntegrationTests {
         return TestHarness(
             controller: controller,
             baseURL: baseURL,
+            localToken: localToken,
             suiteName: suiteName,
             tempDir: tempDir,
             defaults: defaults
@@ -114,10 +94,9 @@ struct ControlAPIIntegrationTests {
 
     private func withHarness(
         seedPresets: Bool = true,
-        authProvider: (any ControlAuthProvider)? = nil,
         _ body: @MainActor (TestHarness) async throws -> Void
     ) async throws {
-        let harness = try await makeHarness(seedPresets: seedPresets, authProvider: authProvider)
+        let harness = try await makeHarness(seedPresets: seedPresets)
         do {
             try await body(harness)
             await harness.tearDown()
@@ -127,27 +106,88 @@ struct ControlAPIIntegrationTests {
         }
     }
 
-    @Test func exercisesImplementedRestEndpointsAndRejectsRemovedOnes() async throws {
+    @Test func healthAuthLockoutPairingRevocationAndWSRejection() async throws {
         try await withHarness { harness in
-            let client = harness.makeClient()
-
-            // Health reports authRequired == false in Slice 4A
-            let health = try await client.health()
+            // 1. Unauthenticated /health succeeds and reports authRequired == true
+            let anonClient = harness.makeClient(token: nil)
+            let health = try await anonClient.health()
             #expect(health.serverName == "Test API Mac")
-            #expect(health.authRequired == false)
+            #expect(health.authRequired == true)
             #expect(health.apiVersion == AcidScopeBonjourConstants.apiVersion)
 
-            // Pair returns 501 when auth provider is disabled in Slice 4A
+            // 2. Protected REST endpoints reject missing/invalid token with 401
             do {
-                _ = try await client.pair(PairingRequest(pin: "123456", clientName: "CLI", clientType: .cli))
-                Issue.record("Expected 501 auth_unavailable in Slice 4A")
+                _ = try await anonClient.getState()
+                Issue.record("Expected 401 without token")
             } catch let error as AcidScopeClientError {
-                if case .httpError(let status, _) = error {
-                    #expect(status == 501)
-                } else {
-                    Issue.record("Expected httpError(501), got \(error)")
+                if case .unauthorized = error { } else { Issue.record("Expected unauthorized, got \(error)") }
+            }
+
+            let badClient = harness.makeClient(token: "bogus-token")
+            do {
+                _ = try await badClient.listPresets()
+                Issue.record("Expected 401 with bad token")
+            } catch let error as AcidScopeClientError {
+                if case .unauthorized = error { } else { Issue.record("Expected unauthorized, got \(error)") }
+            }
+
+            // 3. Unauthorized WS handshake returns HTTP 401
+            var wsReq = URLRequest(url: harness.baseURL.appendingPathComponent("api/v1/ws"))
+            wsReq.setValue("websocket", forHTTPHeaderField: "Upgrade")
+            wsReq.setValue("Upgrade", forHTTPHeaderField: "Connection")
+            wsReq.setValue("13", forHTTPHeaderField: "Sec-WebSocket-Version")
+            wsReq.setValue("dGhlIHNhbXBsZSBub25jZQ==", forHTTPHeaderField: "Sec-WebSocket-Key")
+            let (_, wsResp) = try await URLSession.shared.data(for: wsReq)
+            #expect((wsResp as? HTTPURLResponse)?.statusCode == 401)
+
+            // 4. Wrong PIN -> 401, 5th failure -> 429
+            let sessionLock = await harness.controller.authManager.startPairingSession()
+            let wrongPin = sessionLock.pin == "000000" ? "111111" : "000000"
+            for _ in 1...4 {
+                do {
+                    _ = try await anonClient.pair(PairingRequest(pin: wrongPin, clientName: "Bad", clientType: .cli))
+                    Issue.record("Expected 401")
+                } catch let error as AcidScopeClientError {
+                    if case .unauthorized = error { } else { Issue.record("Expected unauthorized, got \(error)") }
                 }
             }
+            do {
+                _ = try await anonClient.pair(PairingRequest(pin: wrongPin, clientName: "Bad", clientType: .cli))
+                Issue.record("Expected 429")
+            } catch let error as AcidScopeClientError {
+                if case .rateLimited = error { } else { Issue.record("Expected rateLimited, got \(error)") }
+            }
+
+            // 5. Valid PIN pairing -> Bearer access -> host-side client list & revoke -> 401
+            let session = await harness.controller.authManager.startPairingSession()
+            let pairResp = try await anonClient.pair(PairingRequest(pin: session.pin, clientName: "Test iPhone", clientType: .ios))
+            let pairedClient = harness.makeClient(token: pairResp.token)
+
+            let state = try await pairedClient.getState()
+            #expect(state.serverId == harness.controller.serverId)
+
+            let clients = await harness.controller.authManager.listClients()
+            #expect(clients.contains(where: { $0.clientId == pairResp.clientId && $0.clientName == "Test iPhone" }))
+
+            #expect(await harness.controller.authManager.revokeClient(id: pairResp.clientId) == true)
+            do {
+                _ = try await pairedClient.getState()
+                Issue.record("Expected 401 after revocation")
+            } catch let error as AcidScopeClientError {
+                if case .unauthorized = error { } else { Issue.record("Expected unauthorized, got \(error)") }
+            }
+
+            // 6. Localhost auto-token works
+            let localClient = harness.makeClient(token: harness.localToken)
+            let localState = try await localClient.getState()
+            #expect(localState.presetCount == 3)
+        }
+    }
+
+    @Test func exercisesImplementedRestEndpointsAndRejectsRemovedOnes() async throws {
+        try await withHarness { harness in
+            let client = harness.makeClient(token: harness.localToken)
+            let authHeader = "Bearer \(harness.localToken)"
 
             let state = try await client.getState()
             #expect(state.serverId == harness.controller.serverId)
@@ -162,6 +202,7 @@ struct ControlAPIIntegrationTests {
 
             var emptyStartReq = URLRequest(url: harness.baseURL.appendingPathComponent("api/v1/visualizer/start"))
             emptyStartReq.httpMethod = "POST"
+            emptyStartReq.setValue(authHeader, forHTTPHeaderField: "Authorization")
             let (emptyStartData, emptyStartResp) = try await URLSession.shared.data(for: emptyStartReq)
             #expect((emptyStartResp as? HTTPURLResponse)?.statusCode == 200)
             let startedSnapshot = try AcidScopeJSONCodec.makeDecoder().decode(AppStateSnapshot.self, from: emptyStartData)
@@ -182,6 +223,7 @@ struct ControlAPIIntegrationTests {
 
             var emptyStopReq = URLRequest(url: harness.baseURL.appendingPathComponent("api/v1/visualizer/stop"))
             emptyStopReq.httpMethod = "POST"
+            emptyStopReq.setValue(authHeader, forHTTPHeaderField: "Authorization")
             let (emptyStopData, emptyStopResp) = try await URLSession.shared.data(for: emptyStopReq)
             #expect((emptyStopResp as? HTTPURLResponse)?.statusCode == 200)
             let stoppedSnapshot = try AcidScopeJSONCodec.makeDecoder().decode(AppStateSnapshot.self, from: emptyStopData)
@@ -195,7 +237,8 @@ struct ControlAPIIntegrationTests {
             #expect(synthFiltered.totalCount == 1)
             let firstPreset = try #require(allPresets.items.first)
 
-            let folderReq = URLRequest(url: URL(string: "\(harness.baseURL.absoluteString)/api/v1/presets?folder=NonexistentFolder")!)
+            var folderReq = URLRequest(url: URL(string: "\(harness.baseURL.absoluteString)/api/v1/presets?folder=NonexistentFolder")!)
+            folderReq.setValue(authHeader, forHTTPHeaderField: "Authorization")
             let (folderData, folderResp) = try await URLSession.shared.data(for: folderReq)
             #expect((folderResp as? HTTPURLResponse)?.statusCode == 200)
             let folderList = try AcidScopeJSONCodec.makeDecoder().decode(PresetListResponse.self, from: folderData)
@@ -204,6 +247,7 @@ struct ControlAPIIntegrationTests {
             // Select by slug with omitted transition defaults to soft
             var rawSelectReq = URLRequest(url: harness.baseURL.appendingPathComponent("api/v1/presets/select"))
             rawSelectReq.httpMethod = "POST"
+            rawSelectReq.setValue(authHeader, forHTTPHeaderField: "Authorization")
             rawSelectReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
             rawSelectReq.httpBody = Data(#"{"presetId":"\#(firstPreset.slug)"}"#.utf8)
             let (rawSelectData, rawSelectResp) = try await URLSession.shared.data(for: rawSelectReq)
@@ -218,6 +262,7 @@ struct ControlAPIIntegrationTests {
 
             var emptyNextReq = URLRequest(url: harness.baseURL.appendingPathComponent("api/v1/presets/next"))
             emptyNextReq.httpMethod = "POST"
+            emptyNextReq.setValue(authHeader, forHTTPHeaderField: "Authorization")
             let (_, emptyNextResp) = try await URLSession.shared.data(for: emptyNextReq)
             #expect((emptyNextResp as? HTTPURLResponse)?.statusCode == 200)
 
@@ -268,6 +313,7 @@ struct ControlAPIIntegrationTests {
 
             var rawPlaybackReq = URLRequest(url: harness.baseURL.appendingPathComponent("api/v1/playback"))
             rawPlaybackReq.httpMethod = "PATCH"
+            rawPlaybackReq.setValue(authHeader, forHTTPHeaderField: "Authorization")
             rawPlaybackReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
             rawPlaybackReq.httpBody = Data(#"{"hardCutEnabled":true,"hardCutSensitivity":9.0,"hardCutDurationSec":5.0,"meshWidth":128,"meshHeight":96}"#.utf8)
             let (rawPlaybackData, rawPlaybackResp) = try await URLSession.shared.data(for: rawPlaybackReq)
@@ -345,6 +391,7 @@ struct ControlAPIIntegrationTests {
             for (method, path) in removedRoutes {
                 var req = URLRequest(url: harness.baseURL.appendingPathComponent(path))
                 req.httpMethod = method
+                req.setValue(authHeader, forHTTPHeaderField: "Authorization")
                 let (_, resp) = try await URLSession.shared.data(for: req)
                 #expect(
                     (resp as? HTTPURLResponse)?.statusCode == 404,
@@ -354,9 +401,13 @@ struct ControlAPIIntegrationTests {
         }
     }
 
-    @Test func webSocketDeliversSnapshotPongEventsStateSyncAndTelemetry() async throws {
+    @Test func webSocketDeliversInitialSnapshotPongEventsStateSyncTelemetryAndRevocationDisconnect() async throws {
         try await withHarness { harness in
-            let client = harness.makeClient()
+            let anonClient = harness.makeClient(token: nil)
+            let session = await harness.controller.authManager.startPairingSession()
+            let pairResp = try await anonClient.pair(PairingRequest(pin: session.pin, clientName: "WS Client", clientType: .cli))
+
+            let client = harness.makeClient(token: pairResp.token)
             let allPresets = try await client.listPresets()
             let firstPreset = try #require(allPresets.items.first)
             let playlist = try #require(
@@ -382,7 +433,7 @@ struct ControlAPIIntegrationTests {
                 }
             }
 
-            // 1. Initial state.snapshot
+            // 1. Initial state.snapshot on connect
             let initial = try await receiveEvent()
             if case .stateSnapshot(let snapshot) = initial {
                 #expect(snapshot.serverId == harness.controller.serverId)
@@ -401,7 +452,7 @@ struct ControlAPIIntegrationTests {
             try await wsTask.send(.string(String(decoding: subData, as: UTF8.self)))
             try await Task.sleep(for: .milliseconds(50))
 
-            // 4. Select preset, activate then clear playlist (must emit state.snapshot!), patch favorite
+            // 4. Select preset, activate/clear playlist (state.snapshot!), toggle favorite
             _ = try await client.selectPreset(PresetSelectRequest(presetId: firstPreset.id))
             _ = try await client.setActivePlaylist(ActivePlaylistSelectRequest(playlistId: playlist.id))
             _ = try await client.setActivePlaylist(ActivePlaylistSelectRequest(playlistId: nil))
@@ -419,7 +470,6 @@ struct ControlAPIIntegrationTests {
             var sawPlayback = false
             var sawLevels = false
             var sawMetrics = false
-
             for _ in 0..<15 where !(sawClearedPlaylist && sawUpdatedFavorite && sawPlayback && sawLevels && sawMetrics) {
                 let evt = try await receiveEvent()
                 switch evt {
@@ -445,12 +495,19 @@ struct ControlAPIIntegrationTests {
             #expect(sawPlayback == true)
             #expect(sawLevels == true)
             #expect(sawMetrics == true)
+
+            // 6. Revoking client via host AuthManager forces WebSocket disconnect
+            #expect(await harness.controller.authManager.revokeClient(id: pairResp.clientId) == true)
+            try await Task.sleep(for: .milliseconds(150))
+            let count = await harness.controller.webSocketHub.connectionCount
+            #expect(count == 0)
         }
     }
 
     @Test func webSocketRejectsQueryTokenAndRequiresBearerHeader() async throws {
-        let token = "secret-test-token"
-        try await withHarness(seedPresets: false, authProvider: StubTokenAuthProvider(validToken: token)) { harness in
+        try await withHarness(seedPresets: false) { harness in
+            let token = harness.localToken
+
             // 1. Plain HTTP fallback with ?token= must return 401
             let queryHTTPURL = URL(string: "\(harness.baseURL.absoluteString)/api/v1/ws?token=\(token)")!
             let (_, httpResp) = try await URLSession.shared.data(from: queryHTTPURL)
@@ -485,5 +542,94 @@ struct ControlAPIIntegrationTests {
                 Issue.record("Expected stateSnapshot, got \(evt)")
             }
         }
+    }
+
+    @Test func localTokenIsRejectedOnNonLoopbackPeerWhilePairedTokenSucceeds() async throws {
+        let suiteName = "com.acidscope.tests.api.lan.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            throw NSError(domain: "Test", code: 1)
+        }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("acidscope-api-lan-\(UUID().uuidString)", isDirectory: true)
+        let storeURL = tempDir.appendingPathComponent("preset-library.json")
+        let authURL = tempDir.appendingPathComponent("paired-clients.json")
+        let tokenURL = tempDir.appendingPathComponent("local.token")
+        let appGroupDir = tempDir.appendingPathComponent("appgroup", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let tokenStore = FileLocalAuthTokenStore(localTokenURL: tokenURL, appGroupDirectory: appGroupDir)
+        let controller = AcidScopeAppController(
+            userDefaults: defaults,
+            presetStoreURL: storeURL,
+            autoStartControlServer: false,
+            authStorageURL: authURL,
+            tokenStore: tokenStore
+        )
+
+        var rcSettings = controller.remoteControlSettings
+        rcSettings.enabled = true
+        rcSettings.localhostOnly = false
+        rcSettings.bonjourEnabled = false
+        rcSettings.port = 8765
+        rcSettings.serverName = "LAN Auth Test Mac"
+        controller.updateRemoteControlSettings(rcSettings, restartIfNeeded: false)
+
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        guard let boundPort = await controller.startControlServerAsync(overridePort: 0),
+              let localToken = await tokenStore.currentToken() else {
+            Issue.record("Failed to start LAN test server")
+            return
+        }
+        defer {
+            Task { await controller.stopControlServerAsync() }
+        }
+
+        // Loopback access succeeds with localToken
+        let loopbackClient = AcidScopeAPIClient(
+            baseURL: URL(string: "http://127.0.0.1:\(boundPort)")!,
+            bearerToken: localToken
+        )
+        let loopbackState = try await loopbackClient.getState()
+        #expect(loopbackState.serverId == controller.serverId)
+
+        let lanIP = LocalNetworkAddressResolver.primaryLANIPv4()
+        guard !ControlAPIServer.isLoopbackIP(lanIP) else {
+            return
+        }
+
+        let lanBaseURL = URL(string: "http://\(lanIP):\(boundPort)")!
+        let lanLocalClient = AcidScopeAPIClient(baseURL: lanBaseURL, bearerToken: localToken)
+        do {
+            _ = try await lanLocalClient.getState()
+            Issue.record("Expected 401 for localToken over non-loopback LAN IP \(lanIP)")
+        } catch let error as AcidScopeClientError {
+            if case .unauthorized = error { } else { Issue.record("Expected unauthorized, got \(error)") }
+        }
+
+        // WebSocket upgrade with localToken over LAN IP must also be rejected with 401
+        var wsReq = URLRequest(url: lanBaseURL.appendingPathComponent("api/v1/ws"))
+        wsReq.setValue("Bearer \(localToken)", forHTTPHeaderField: "Authorization")
+        wsReq.setValue("websocket", forHTTPHeaderField: "Upgrade")
+        wsReq.setValue("Upgrade", forHTTPHeaderField: "Connection")
+        wsReq.setValue("13", forHTTPHeaderField: "Sec-WebSocket-Version")
+        wsReq.setValue("dGhlIHNhbXBsZSBub25jZQ==", forHTTPHeaderField: "Sec-WebSocket-Key")
+        let (_, wsResp) = try await URLSession.shared.data(for: wsReq)
+        #expect((wsResp as? HTTPURLResponse)?.statusCode == 401)
+
+        // Paired client token succeeds over LAN IP
+        let anonLANClient = AcidScopeAPIClient(baseURL: lanBaseURL, bearerToken: nil)
+        let session = await controller.authManager.startPairingSession()
+        let pairResp = try await anonLANClient.pair(
+            PairingRequest(pin: session.pin, clientName: "LAN Paired Client", clientType: .ios)
+        )
+        let pairedLANClient = AcidScopeAPIClient(baseURL: lanBaseURL, bearerToken: pairResp.token)
+        let lanState = try await pairedLANClient.getState()
+        #expect(lanState.serverId == controller.serverId)
+
+        await controller.stopControlServerAsync()
     }
 }
