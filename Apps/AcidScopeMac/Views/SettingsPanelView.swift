@@ -1,9 +1,11 @@
 import AcidScopeControl
+import AcidScopePresets
 import SwiftUI
 
 struct SettingsPanelView: View {
     @Bindable var controller: AcidScopeAppController
     @Environment(\.colorScheme) private var systemColorScheme
+    @State private var isManageFoldersPresented = false
 
     var body: some View {
         let palette = AcidScopeTheme.palette(
@@ -48,11 +50,45 @@ struct SettingsPanelView: View {
                 } label: {
                     Label("Color Scheme", systemImage: "paintpalette")
                 }
+
+                GroupBox {
+                    let _ = controller.libraryRevision
+                    let folders = controller.userPresetFolderInfos
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Custom Preset Folders")
+                                .font(.caption)
+                                .foregroundStyle(palette.primaryText)
+                            Text(
+                                folders.isEmpty
+                                    ? "Using bundled Starter presets only."
+                                    : "\(folders.count) custom folder\(folders.count == 1 ? "" : "s") configured"
+                            )
+                            .font(.caption2)
+                            .foregroundStyle(palette.secondaryText)
+                        }
+
+                        Spacer()
+
+                        Button {
+                            isManageFoldersPresented = true
+                        } label: {
+                            Label("Manage Folders…", systemImage: "folder.badge.gearshape")
+                        }
+                        .controlSize(.small)
+                    }
+                    .padding(6)
+                } label: {
+                    Label("Preset Folders", systemImage: "folder")
+                }
             }
             .padding(14)
         }
         .groupBoxStyle(AcidScopeGroupBoxStyle(palette: palette))
         .tint(palette.accent)
+        .sheet(isPresented: $isManageFoldersPresented) {
+            ManagePresetFoldersSheet(controller: controller)
+        }
     }
 
     private func themeCard(for mode: UIThemeMode, activePalette: AcidScopePalette) -> some View {

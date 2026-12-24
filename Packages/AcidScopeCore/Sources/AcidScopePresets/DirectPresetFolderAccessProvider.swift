@@ -6,7 +6,7 @@ public final class DirectPresetFolderAccessProvider: PresetFolderAccessProvider,
     private let foldersBox: Mutex<[URL]>
 
     public init(initialFolders: [URL] = []) {
-        self.foldersBox = Mutex(initialFolders)
+        self.foldersBox = Mutex(Self.deduplicatedNormalized(initialFolders))
     }
 
     public func configuredFolders() async -> [URL] {
@@ -18,18 +18,18 @@ public final class DirectPresetFolderAccessProvider: PresetFolderAccessProvider,
     }
 
     public func addFolder(_ url: URL) async throws {
-        let standardized = url.standardizedFileURL
+        let normalized = Self.normalizedFolderURL(url)
         foldersBox.withLock { list in
-            if !list.contains(standardized) {
-                list.append(standardized)
+            if !list.contains(where: { $0.standardizedFileURL.path == normalized.path }) {
+                list.append(normalized)
             }
         }
     }
 
     public func removeFolder(_ url: URL) async throws {
-        let standardized = url.standardizedFileURL
+        let targetPath = Self.normalizedFolderURL(url).path
         foldersBox.withLock { list in
-            list.removeAll { $0.standardizedFileURL == standardized }
+            list.removeAll { $0.standardizedFileURL.path == targetPath }
         }
     }
 
@@ -39,5 +39,21 @@ public final class DirectPresetFolderAccessProvider: PresetFolderAccessProvider,
 
     public func withAccessSync<T>(to folder: URL, _ operation: (URL) throws -> T) throws -> T {
         try operation(folder)
+    }
+
+    private static func normalizedFolderURL(_ url: URL) -> URL {
+        URL(fileURLWithPath: url.standardizedFileURL.path, isDirectory: true)
+    }
+
+    private static func deduplicatedNormalized(_ urls: [URL]) -> [URL] {
+        var seen = Set<String>()
+        var result: [URL] = []
+        for url in urls {
+            let normalized = normalizedFolderURL(url)
+            if seen.insert(normalized.path).inserted {
+                result.append(normalized)
+            }
+        }
+        return result
     }
 }
