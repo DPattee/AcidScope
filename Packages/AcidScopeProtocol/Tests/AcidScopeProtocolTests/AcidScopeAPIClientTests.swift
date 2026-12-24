@@ -180,6 +180,34 @@ struct AcidScopeAPIClientTests {
         }
     }
 
+    @Test func webSocketURLConvertsSchemesAndPreservesBasePath() throws {
+        let httpClient = AcidScopeAPIClient(baseURL: URL(string: "http://127.0.0.1:8765")!, bearerToken: "tok")
+        #expect(try httpClient.webSocketURL().absoluteString == "ws://127.0.0.1:8765/api/v1/ws")
+
+        let httpsClient = AcidScopeAPIClient(baseURL: URL(string: "https://acid.example.com/proxy/")!, bearerToken: "tok")
+        #expect(try httpsClient.webSocketURL().absoluteString == "wss://acid.example.com/proxy/api/v1/ws")
+    }
+
+    @Test func discoveredHostCodableAndBaseURL() throws {
+        let host = DiscoveredAcidScopeHost(
+            name: "Studio Mac",
+            host: "192.168.1.42",
+            port: 8765,
+            serverId: "srv-1",
+            apiVersion: 1,
+            webSocketPath: "/api/v1/ws",
+            authScheme: "bearer",
+            addresses: ["192.168.1.42"]
+        )
+        let data = try encoder.encode(host)
+        let decoded = try AcidScopeJSONCodec.makeDecoder().decode(DiscoveredAcidScopeHost.self, from: data)
+        #expect(decoded == host)
+        #expect(decoded.baseURL?.absoluteString == "http://192.168.1.42:8765")
+
+        let ipv6Host = DiscoveredAcidScopeHost(name: "IPv6 Mac", host: "::1", port: 9000)
+        #expect(ipv6Host.baseURL?.absoluteString == "http://[::1]:9000")
+    }
+
     #if canImport(Darwin)
     @Test func webSocketTaskUsesWSAndBearerHeader() throws {
         let client = makeClient(token: "ws-token")
@@ -205,7 +233,7 @@ struct AcidScopeAPIClientTests {
 
         MockURLProtocol.handler = { req in
             #expect(req.value(forHTTPHeaderField: "Authorization") == "Bearer test-token")
-            let encodedPath = req.url?.path(percentEncoded: true) ?? ""
+            let encodedPath = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?.percentEncodedPath ?? ""
             switch (req.httpMethod, encodedPath) {
             case ("GET", "/api/v1/playlists"):
                 return (self.response(url: req.url!, status: 200), try self.encoder.encode([playlist]))
