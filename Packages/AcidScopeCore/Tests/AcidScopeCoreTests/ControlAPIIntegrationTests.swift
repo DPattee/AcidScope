@@ -90,6 +90,12 @@ struct ControlAPIIntegrationTests {
         if seedPresets {
             _ = try await controller.presetManager.addUserFolder(presetsDir)
             controller.rescanPresets()
+            if let alpha = controller.presets.first(where: { $0.fileName == "Neon - Alpha Wave [synth].milk" }) {
+                controller.addTag("synth", to: alpha.id)
+            }
+            if let beta = controller.presets.first(where: { $0.fileName == "Retro - Beta Tunnel [tunnel].milk" }) {
+                controller.addTag("tunnel", to: beta.id)
+            }
         }
 
         guard let boundPort = await controller.startControlServerAsync(overridePort: 0) else {

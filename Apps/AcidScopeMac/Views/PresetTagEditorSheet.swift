@@ -12,7 +12,7 @@ struct PresetTagEditorSheet: View {
 
     private var preset: PresetInfo? {
         let _ = controller.libraryRevision
-        return controller.presets.first { $0.id == presetId }
+        return controller.presetManager.preset(id: presetId)
     }
 
     private var suggestedTags: [TagSummary] {
