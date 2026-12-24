@@ -159,8 +159,27 @@ targets:
     info:
       path: Apps/AcidScopeiOS/Resources/Info.plist
       properties:
+        CFBundleDisplayName: AcidScope
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        "UISupportedInterfaceOrientations~ipad":
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+          NSAllowsArbitraryLoads: true
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Editor
+            CFBundleURLName: com.acidscope.ios.pair
+            CFBundleURLSchemes:
+              - acidscope
         NSLocalNetworkUsageDescription: "AcidScope Remote discovers and connects to AcidScope on your Mac over the local network."
         NSBonjourServices:
           - _acidscope._tcp
@@ -179,6 +198,22 @@ targets:
         script: |
           "${SRCROOT}/Scripts/stamp-build-version.sh"
         basedOnDependencyAnalysis: false
+
+  AcidScopeiOSTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Tests/AcidScopeiOSTests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.acidscope.ios.tests
+        CODE_SIGN_STYLE: Automatic
+        GENERATE_INFOPLIST_FILE: YES
+    dependencies:
+      - target: AcidScopeiOS
+      - package: AcidScopeProtocol
+        product: AcidScopeProtocol
 
 schemes:
   AcidScopeMac:
@@ -223,3 +258,6 @@ schemes:
           settingsTarget: AcidScopeiOS
       targets:
         AcidScopeiOS: all
+    test:
+      targets:
+        - AcidScopeiOSTests
