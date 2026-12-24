@@ -81,11 +81,74 @@ struct SettingsPanelView: View {
                 } label: {
                     Label("Preset Folders", systemImage: "folder")
                 }
+
+                GroupBox {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Launch at Login")
+                                    .font(.caption)
+                                    .foregroundStyle(palette.primaryText)
+                                Text(controller.launchAtLoginStatus.statusSummary)
+                                    .font(.caption2)
+                                    .foregroundStyle(palette.secondaryText)
+                            }
+
+                            Spacer()
+
+                            Toggle(
+                                "Launch at Login",
+                                isOn: Binding(
+                                    get: { controller.isLaunchAtLoginEnabled },
+                                    set: { controller.setLaunchAtLoginEnabled($0) }
+                                )
+                            )
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .disabled(controller.launchAtLoginStatus == .notFound)
+                        }
+
+                        if controller.launchAtLoginStatus == .requiresApproval {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(palette.warning)
+                                Text("Approve AcidScope in Login Items to finish enabling Launch at Login.")
+                                    .font(.caption2)
+                                    .foregroundStyle(palette.primaryText)
+                                Spacer()
+                                Button("Open Login Items…") {
+                                    controller.openLoginItemsSettings()
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+
+                        if let error = controller.launchAtLoginError {
+                            HStack(spacing: 8) {
+                                Text(error)
+                                    .font(.caption2)
+                                    .foregroundStyle(palette.danger)
+                                Spacer()
+                                Button("Open Login Items…") {
+                                    controller.openLoginItemsSettings()
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                    .padding(6)
+                } label: {
+                    Label("Startup", systemImage: "power")
+                }
             }
             .padding(14)
         }
         .groupBoxStyle(AcidScopeGroupBoxStyle(palette: palette))
         .tint(palette.accent)
+        .onAppear {
+            controller.refreshLaunchAtLoginStatus()
+        }
         .sheet(isPresented: $isManageFoldersPresented) {
             ManagePresetFoldersSheet(controller: controller)
         }
