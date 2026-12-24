@@ -441,4 +441,177 @@ struct PresetManagerTests {
         #expect(!persisted.userFolders.contains { $0.contains("MegaPack/") || $0.hasSuffix("/MegaPack") })
         #expect(persisted.userFolders.count == 2)
     }
+
+    @Test func searchTextAndSummaryHelpersStayInSyncAcrossMutations() throws {
+        let storeURL = tempStoreURL()
+        defer { try? FileManager.default.removeItem(at: storeURL.deletingLastPathComponent()) }
+
+        let manager = PresetManager(
+            bundledFolder: Self.repoPresetsDir(),
+            storeURL: storeURL,
+            enableFileWatcher: false
+        )
+        _ = manager.rescan()
+        let all = manager.list()
+        #expect(all.count >= 3)
+        let p0 = all[0]
+        let p1 = all[1]
+
+        #expect(manager.preset(id: p0.id) == p0)
+        #expect(manager.index(of: p0.id) == 0)
+        #expect(manager.preset(id: "does-not-exist") == nil)
+        #expect(manager.index(of: "does-not-exist") == nil)
+        #expect(manager.favoritesCount == 0)
+
+        let playlist = try #require(manager.createPlaylist(name: "Sync Test", presetIds: [p0.id, p1.id, "stale"]))
+        #expect(manager.playlistPlayableCounts()[playlist.id] == 2)
+
+        _ = manager.addTag("hyperspace", to: p0.id)
+        #expect(manager.list(query: "hyperspace").map(\.id) == [p0.id])
+
+        _ = manager.setFavorite(id: p0.id, isFavorite: true)
+        #expect(manager.favoritesCount == 1)
+        #expect(manager.list(query: "favorite").map(\.id) == [p0.id])
+
+        _ = manager.renameTag(from: "hyperspace", to: "warpspeed")
+        #expect(manager.list(query: "hyperspace").isEmpty)
+        #expect(manager.list(query: "warpspeed").map(\.id) == [p0.id])
+
+        _ = manager.removeTag("warpspeed", from: p0.id)
+        #expect(manager.list(query: "warpspeed").isEmpty)
+
+        _ = manager.setFavorite(id: p0.id, isFavorite: false)
+        #expect(manager.favoritesCount == 0)
+        #expect(manager.list(query: "favorite").isEmpty)
+
+        _ = manager.addTag("tempdelete", to: p1.id)
+        #expect(manager.list(query: "tempdelete").map(\.id) == [p1.id])
+        _ = manager.deleteTag("tempdelete")
+        #expect(manager.list(query: "tempdelete").isEmpty)
+
+        _ = manager.quarantine(pathOrId: p1.id, reason: "bad shader")
+        #expect(manager.playlistPlayableCounts()[playlist.id] == 1)
+
+        let snapshot = manager.librarySnapshot()
+        #expect(snapshot.presets.count == all.count)
+        #expect(snapshot.favoritesCount == 0)
+        #expect(snapshot.playlistPlayableCounts[playlist.id] == 1)
+        #expect(snapshot.playlists.first?.id == playlist.id)
+        #expect(snapshot.generation >= 1)
+    }
+
+    @Test func navigationWorksOnLargeSyntheticLibraryWithAndWithoutPlaylist() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("acidscope-large-lib-\(UUID().uuidString)", isDirectory: true)
+        let packDir = tempRoot.appendingPathComponent("LargePack", isDirectory: true)
+        try FileManager.default.createDirectory(at: packDir, withIntermediateDirectories: true)
+        let storeURL = tempRoot.appendingPathComponent("store.json")
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let sample = try Data(contentsOf: Self.repoPresetsDir().appendingPathComponent("AcidScope - Neon Oscilloscope.milk"))
+        for i in 0..<1_000 {
+            let name = String(format: "Author%02d - Preset %04d.milk", i % 10, i)
+            try sample.write(to: packDir.appendingPathComponent(name))
+        }
+
+        let manager = PresetManager(
+            bundledFolder: nil,
+            storeURL: storeURL,
+            accessProvider: DirectPresetFolderAccessProvider(initialFolders: [packDir]),
+            enableFileWatcher: false
+        )
+        let rescan = manager.rescan()
+        #expect(rescan.totalCount == 1_000)
+
+        let all = manager.list()
+        let first = all[0]
+        let second = all[1]
+        let third = all[2]
+        let last = all[999]
+
+        // Quarantine second preset to verify skipping without full-library set allocations
+        _ = manager.quarantine(pathOrId: second.id, reason: "broken")
+
+        #expect(manager.select(id: first.id)?.info.id == first.id)
+        #expect(manager.next()?.info.id == third.id)
+        #expect(manager.previous()?.info.id == first.id)
+        #expect(manager.previous()?.info.id == last.id)
+
+        // Fresh wrap check using a fresh manager instance
+        let fresh = PresetManager(
+            bundledFolder: nil,
+            storeURL: storeURL,
+            accessProvider: DirectPresetFolderAccessProvider(initialFolders: [packDir]),
+            enableFileWatcher: false
+        )
+        _ = fresh.rescan()
+        #expect(fresh.select(id: first.id)?.info.id == first.id)
+        #expect(fresh.previous()?.info.id == last.id)
+        #expect(fresh.next()?.info.id == first.id)
+
+        // Shuffled next & random never pick quarantined preset or repeat current
+        fresh.isShuffled = true
+        var prevId = first.id
+        for _ in 0..<25 {
+            let pick = try #require(fresh.next())
+            #expect(pick.info.id != second.id)
+            #expect(pick.info.id != prevId)
+            prevId = pick.info.id
+        }
+        for _ in 0..<25 {
+            let pick = try #require(fresh.random())
+            #expect(pick.info.id != second.id)
+            #expect(pick.info.id != prevId)
+            prevId = pick.info.id
+        }
+
+        // Playlist scoping skips quarantined items and stays inside playlist
+        let pl = try #require(fresh.createPlaylist(name: "Small", presetIds: [first.id, second.id, third.id]))
+        #expect(fresh.setActivePlaylist(id: pl.id))
+        fresh.isShuffled = false
+        #expect(fresh.select(id: first.id)?.info.id == first.id)
+        #expect(fresh.next()?.info.id == third.id)
+        #expect(fresh.next()?.info.id == first.id)
+        for _ in 0..<10 {
+            let pick = try #require(fresh.random())
+            #expect(pick.info.id == first.id || pick.info.id == third.id)
+        }
+    }
+
+    @Test func fileWatcherIgnoresNonMilkFilesAndTriggersOnMilkAdditions() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("acidscope-fsevents-filter-\(UUID().uuidString)", isDirectory: true)
+        let watchedDir = tempRoot.appendingPathComponent("Watched", isDirectory: true)
+        try FileManager.default.createDirectory(at: watchedDir, withIntermediateDirectories: true)
+        let storeURL = tempRoot.appendingPathComponent("store.json")
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let manager = PresetManager(
+            bundledFolder: nil,
+            storeURL: storeURL,
+            enableFileWatcher: true
+        )
+        let callbackCount = Mutex<Int>(0)
+        manager.onLibraryChanged = { _ in
+            callbackCount.withLock { $0 += 1 }
+        }
+
+        _ = try await manager.addUserFolder(watchedDir)
+        try await Task.sleep(for: .milliseconds(300))
+        let baseline = callbackCount.withLock { $0 }
+
+        try Data("ignore me".utf8).write(to: watchedDir.appendingPathComponent("readme.txt"))
+        try Data([0, 1, 2]).write(to: watchedDir.appendingPathComponent(".DS_Store"))
+        try await Task.sleep(for: .milliseconds(900))
+        #expect(callbackCount.withLock { $0 } == baseline, "Expected non-.milk files not to trigger rescan")
+
+        let sampleMilk = try Data(contentsOf: Self.repoPresetsDir().appendingPathComponent("AcidScope - Neon Oscilloscope.milk"))
+        try sampleMilk.write(to: watchedDir.appendingPathComponent("Added.milk"))
+
+        let deadline = Date().addingTimeInterval(3.0)
+        while callbackCount.withLock({ $0 }) <= baseline && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(callbackCount.withLock { $0 } > baseline, "Expected .milk addition to trigger rescan")
+    }
 }

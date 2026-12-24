@@ -4,11 +4,27 @@ import AcidScopeProtocol
 import AppKit
 import SwiftUI
 
+enum PresetLibrarySelection: Hashable {
+    case allPresets
+    case favorites
+    case playlist(String)
+}
+
+struct PresetBrowserState: Equatable {
+    var selection: PresetLibrarySelection = .allPresets
+    var searchText: String = ""
+    var selectedFolder: String = ""
+    var expandedLibraryFolders: Set<String> = []
+    var selectedTags: Set<String> = []
+}
+
 struct PresetBrowserView: View {
-    private enum LibrarySelection: Hashable {
-        case allPresets
-        case favorites
-        case playlist(String)
+    private struct FilterRequest: Equatable {
+        let selection: PresetLibrarySelection
+        let query: String
+        let folder: String
+        let tags: Set<String>
+        let libraryRevision: Int
     }
 
     private enum ActiveSheet: Identifiable {
@@ -31,40 +47,45 @@ struct PresetBrowserView: View {
         }
     }
 
-    private nonisolated static let playlistCoordinateSpace = "presetPlaylistStack"
     private nonisolated static let sidebarPlaylistsCoordinateSpace = "sidebarPlaylistsStack"
 
     @Bindable var controller: AcidScopeAppController
+    @Binding var state: PresetBrowserState
     @Environment(\.colorScheme) private var systemColorScheme
-    @State private var selection: LibrarySelection = .allPresets
-    @State private var searchText = ""
-    @State private var selectedFolder = ""
-    @State private var expandedLibraryFolders: Set<String> = []
-    @State private var selectedTags: Set<String> = []
     @State private var activeSheet: ActiveSheet?
-    @State private var hoveredPresetId: String?
-    @State private var rowFrames: [String: CGRect] = [:]
-    @State private var draggingPresetId: String?
-    @State private var dragStartYInStack: CGFloat = 0
-    @State private var dragPointerYInStack: CGFloat = 0
-    @State private var dragLastPointerYInViewport: CGFloat = 0
-    @State private var dragDropIndex: Int?
-    @State private var scrollPosition = ScrollPosition(edge: .top)
-    @State private var scrollContentOffsetY: CGFloat = 0
-    @State private var scrollViewportHeight: CGFloat = 0
-    @State private var scrollContentHeight: CGFloat = 0
-    @State private var autoScrollTask: Task<Void, Never>?
-    @State private var latestReorderItems: [PresetInfo] = []
+    @State private var displayedPresets: [PresetInfo]
+    @State private var displayedPresetsRevision: Int = 0
+    @State private var scrollResetToken: Int = 0
+    @State private var lastFilterRequest: FilterRequest?
     @State private var sidebarPlaylistFrames: [String: CGRect] = [:]
     @State private var draggingSidebarPlaylistId: String?
     @State private var sidebarDragStartY: CGFloat = 0
     @State private var sidebarDragPointerY: CGFloat = 0
     @State private var sidebarDropIndex: Int?
 
-    private var clampedDragOffsetY: CGFloat {
-        let raw = dragPointerYInStack - dragStartYInStack
-        guard scrollContentHeight > 0 else { return raw }
-        return min(max(raw, -dragStartYInStack), max(0, scrollContentHeight - dragStartYInStack))
+    init(controller: AcidScopeAppController, state: Binding<PresetBrowserState>) {
+        self.controller = controller
+        self._state = state
+        let initial = state.wrappedValue
+        let isUnfiltered = initial.selection == .allPresets
+            && initial.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && initial.selectedFolder.isEmpty
+            && initial.selectedTags.isEmpty
+        if isUnfiltered {
+            self._displayedPresets = State(initialValue: controller.presets)
+            self._lastFilterRequest = State(
+                initialValue: FilterRequest(
+                    selection: .allPresets,
+                    query: "",
+                    folder: "",
+                    tags: [],
+                    libraryRevision: controller.libraryRevision
+                )
+            )
+        } else {
+            self._displayedPresets = State(initialValue: [])
+            self._lastFilterRequest = State(initialValue: nil)
+        }
     }
 
     private var clampedSidebarDragOffsetY: CGFloat {
@@ -72,49 +93,42 @@ struct PresetBrowserView: View {
     }
 
     private var selectedPlaylist: PresetPlaylist? {
-        guard case .playlist(let id) = selection else { return nil }
+        guard case .playlist(let id) = state.selection else { return nil }
         return controller.playlists.first { $0.id == id }
     }
 
     private var isFavoritesSelected: Bool {
-        if case .favorites = selection { return true }
+        if case .favorites = state.selection { return true }
         return false
     }
 
-    private var filteredPresets: [PresetInfo] {
-        let _ = controller.libraryRevision
-        let playlistId: String?
-        if case .playlist(let id) = selection {
-            playlistId = id
-        } else {
-            playlistId = nil
-        }
-        return controller.presetManager.list(
-            query: searchText,
-            folder: selectedFolder.isEmpty ? nil : selectedFolder,
-            favoritesOnly: isFavoritesSelected,
-            tags: selectedTags,
-            playlistId: playlistId
+    private var currentFilterRequest: FilterRequest {
+        FilterRequest(
+            selection: state.selection,
+            query: state.searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            folder: state.selectedFolder,
+            tags: state.selectedTags,
+            libraryRevision: controller.libraryRevision
         )
     }
 
     private var canReorder: Bool {
         selectedPlaylist != nil
-            && searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && selectedFolder.isEmpty
-            && selectedTags.isEmpty
-    }
-
-    private var favoritesCount: Int {
-        let _ = controller.libraryRevision
-        return controller.presets.filter(\.isFavorite).count
+            && state.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && state.selectedFolder.isEmpty
+            && state.selectedTags.isEmpty
     }
 
     var body: some View {
+        let resolvedScheme = controller.appearanceMode.resolvedColorScheme(system: systemColorScheme)
         let palette = AcidScopeTheme.palette(
             for: controller.themeMode,
-            appearance: controller.appearanceMode,
-            system: systemColorScheme
+            colorScheme: resolvedScheme
+        )
+        let tablePalette = PresetTablePalette(
+            themeMode: controller.themeMode,
+            colorScheme: resolvedScheme,
+            palette: palette
         )
 
         HStack(spacing: 0) {
@@ -123,39 +137,55 @@ struct PresetBrowserView: View {
             Divider()
                 .overlay(palette.bezel.opacity(0.6))
 
-            presetListPane(palette: palette)
+            presetListPane(palette: palette, tablePalette: tablePalette)
         }
         .tint(palette.accent)
+        .task(id: currentFilterRequest) {
+            await refreshDisplayedPresets(for: currentFilterRequest)
+        }
+        .onAppear {
+            if case .playlist(let id) = state.selection,
+               !controller.playlists.contains(where: { $0.id == id }) {
+                state.selection = .allPresets
+            }
+            let validTags = Set(controller.availableTags.map(\.tag))
+            state.selectedTags = state.selectedTags.intersection(validTags)
+            let validFolders = Set(controller.folders)
+            if !state.selectedFolder.isEmpty && !validFolders.contains(state.selectedFolder) {
+                state.selectedFolder = ""
+            }
+            state.expandedLibraryFolders = state.expandedLibraryFolders.intersection(validFolders)
+            ensureAncestorsExpanded(for: state.selectedFolder)
+        }
         .onChange(of: controller.playlists) { _, newPlaylists in
-            if case .playlist(let id) = selection,
+            if case .playlist(let id) = state.selection,
                !newPlaylists.contains(where: { $0.id == id }) {
-                selection = .allPresets
+                state.selection = .allPresets
             }
             if newPlaylists.count <= 1 {
                 cancelSidebarDrag()
             }
+        }
+        .onChange(of: state.selection) { _, _ in
+            scrollResetToken &+= 1
         }
         .onDisappear {
             cancelSidebarDrag()
         }
         .onChange(of: controller.availableTags) { _, newTags in
             let valid = Set(newTags.map(\.tag))
-            selectedTags = selectedTags.intersection(valid)
+            state.selectedTags = state.selectedTags.intersection(valid)
         }
         .onChange(of: controller.folders) { _, newFolders in
             let valid = Set(newFolders)
-            if !selectedFolder.isEmpty && !valid.contains(selectedFolder) {
-                selectedFolder = ""
+            if !state.selectedFolder.isEmpty && !valid.contains(state.selectedFolder) {
+                state.selectedFolder = ""
             }
-            expandedLibraryFolders = expandedLibraryFolders.intersection(valid)
+            state.expandedLibraryFolders = state.expandedLibraryFolders.intersection(valid)
         }
-        .onChange(of: selectedFolder) { _, newFolder in
-            guard !newFolder.isEmpty else { return }
-            var ancestor = parentFolderPath(of: newFolder)
-            while let current = ancestor {
-                expandedLibraryFolders.insert(current)
-                ancestor = parentFolderPath(of: current)
-            }
+        .onChange(of: state.selectedFolder) { _, newFolder in
+            scrollResetToken &+= 1
+            ensureAncestorsExpanded(for: newFolder)
         }
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
@@ -170,8 +200,8 @@ struct PresetBrowserView: View {
                     confirmLabel: "Create"
                 ) { name in
                     if let created = controller.createPlaylist(name: name, presetIds: presetIds) {
-                        selection = .playlist(created.id)
-                        selectedFolder = ""
+                        state.selection = .playlist(created.id)
+                        state.selectedFolder = ""
                     }
                 }
 
@@ -209,6 +239,69 @@ struct PresetBrowserView: View {
         }
     }
 
+    // MARK: - Filtering
+
+    private func refreshDisplayedPresets(for request: FilterRequest) async {
+        if lastFilterRequest == request {
+            return
+        }
+
+        if request.selection == .allPresets
+            && request.query.isEmpty
+            && request.folder.isEmpty
+            && request.tags.isEmpty {
+            displayedPresets = controller.presets
+            displayedPresetsRevision &+= 1
+            lastFilterRequest = request
+            return
+        }
+
+        let shouldDebounce = !request.query.isEmpty && lastFilterRequest.map {
+            $0.query != request.query
+                && $0.selection == request.selection
+                && $0.folder == request.folder
+                && $0.tags == request.tags
+                && $0.libraryRevision == request.libraryRevision
+        } ?? false
+        if shouldDebounce {
+            try? await Task.sleep(for: .milliseconds(100))
+            guard !Task.isCancelled else { return }
+        }
+
+        let manager = controller.presetManager
+        let query = request.query
+        let folder = request.folder.isEmpty ? nil : request.folder
+        let favoritesOnly: Bool
+        let playlistId: String?
+        switch request.selection {
+        case .allPresets:
+            favoritesOnly = false
+            playlistId = nil
+        case .favorites:
+            favoritesOnly = true
+            playlistId = nil
+        case .playlist(let id):
+            favoritesOnly = false
+            playlistId = id
+        }
+        let tags = request.tags
+
+        let results = await Task.detached(priority: .userInitiated) {
+            manager.list(
+                query: query,
+                folder: folder,
+                favoritesOnly: favoritesOnly,
+                tags: tags,
+                playlistId: playlistId
+            )
+        }.value
+
+        guard !Task.isCancelled else { return }
+        displayedPresets = results
+        displayedPresetsRevision &+= 1
+        lastFilterRequest = request
+    }
+
     // MARK: - Left Library Sidebar
 
     private func librarySidebar(palette: AcidScopePalette) -> some View {
@@ -224,23 +317,23 @@ struct PresetBrowserView: View {
                     sidebarRow(
                         title: "All Presets",
                         icon: "sparkles",
-                        count: controller.presets.count,
-                        isSelected: selection == .allPresets && selectedFolder.isEmpty,
+                        count: controller.presetCount,
+                        isSelected: state.selection == .allPresets && state.selectedFolder.isEmpty,
                         palette: palette
                     ) {
-                        selection = .allPresets
-                        selectedFolder = ""
+                        state.selection = .allPresets
+                        state.selectedFolder = ""
                     }
 
                     sidebarRow(
                         title: "Favorites",
                         icon: "star.fill",
-                        count: favoritesCount,
-                        isSelected: selection == .favorites,
+                        count: controller.favoritesCount,
+                        isSelected: state.selection == .favorites,
                         palette: palette
                     ) {
-                        selection = .favorites
-                        selectedFolder = ""
+                        state.selection = .favorites
+                        state.selectedFolder = ""
                     }
 
                     let visibleFolders = visibleLibraryFolders(from: controller.folderSummaries)
@@ -288,11 +381,11 @@ struct PresetBrowserView: View {
                         VStack(alignment: .leading, spacing: 3) {
                             ForEach(Array(playlists.enumerated()), id: \.element.id) { index, playlist in
                                 let isActive = controller.activePlaylistId == playlist.id
-                                let isSelected = selection == .playlist(playlist.id)
+                                let isSelected = state.selection == .playlist(playlist.id)
                                 let isDragging = canReorderPlaylists && draggingSidebarPlaylistId == playlist.id
                                 let showDropBefore = canReorderPlaylists && isEffectiveSidebarDropSlot(index, sourceIndex: sourcePlaylistIndex)
                                 let showDropAfter = canReorderPlaylists && (index == playlists.count - 1) && isEffectiveSidebarDropSlot(playlists.count, sourceIndex: sourcePlaylistIndex)
-                                let count = playableCount(for: playlist)
+                                let count = controller.playlistPlayableCounts[playlist.id] ?? 0
 
                                 playlistSidebarRow(
                                     playlist: playlist,
@@ -364,8 +457,8 @@ struct PresetBrowserView: View {
                                     }
                                     Button("Duplicate") {
                                         if let copy = controller.duplicatePlaylist(id: playlist.id) {
-                                            selection = .playlist(copy.id)
-                                            selectedFolder = ""
+                                            state.selection = .playlist(copy.id)
+                                            state.selectedFolder = ""
                                         }
                                     }
                                     Divider()
@@ -386,9 +479,9 @@ struct PresetBrowserView: View {
                             .font(.system(size: 9, weight: .bold, design: .monospaced))
                             .foregroundStyle(palette.secondaryText)
                         Spacer()
-                        if !selectedTags.isEmpty {
+                        if !state.selectedTags.isEmpty {
                             Button("Clear") {
-                                selectedTags.removeAll()
+                                state.selectedTags.removeAll()
                             }
                             .font(.system(size: 9, weight: .semibold))
                             .buttonStyle(.plain)
@@ -405,7 +498,7 @@ struct PresetBrowserView: View {
                             .padding(.vertical, 2)
                     } else {
                         ForEach(controller.availableTags) { summary in
-                            let isFiltered = selectedTags.contains(summary.tag)
+                            let isFiltered = state.selectedTags.contains(summary.tag)
                             sidebarRow(
                                 title: "#\(summary.tag)",
                                 icon: "tag",
@@ -421,8 +514,8 @@ struct PresetBrowserView: View {
                                 Button("Create Playlist from \"#\(summary.tag)\"") {
                                     let ids = controller.presetManager.list(tag: summary.tag).map(\.id)
                                     if let created = controller.createPlaylist(name: "#\(summary.tag)", presetIds: ids) {
-                                        selection = .playlist(created.id)
-                                        selectedFolder = ""
+                                        state.selection = .playlist(created.id)
+                                        state.selectedFolder = ""
                                     }
                                 }
                                 Divider()
@@ -430,7 +523,7 @@ struct PresetBrowserView: View {
                                     activeSheet = .renameTag(summary.tag)
                                 }
                                 Button("Delete Tag", role: .destructive) {
-                                    selectedTags.remove(summary.tag)
+                                    state.selectedTags.remove(summary.tag)
                                     controller.deleteTag(summary.tag)
                                 }
                             }
@@ -544,8 +637,8 @@ struct PresetBrowserView: View {
         )
         .onTapGesture {
             guard draggingSidebarPlaylistId == nil else { return }
-            selection = .playlist(playlist.id)
-            selectedFolder = ""
+            state.selection = .playlist(playlist.id)
+            state.selectedFolder = ""
         }
     }
 
@@ -554,17 +647,17 @@ struct PresetBrowserView: View {
         hasChildren: Bool,
         palette: AcidScopePalette
     ) -> some View {
-        let isSelected = selection == .allPresets && selectedFolder == folder.path
-        let isExpanded = expandedLibraryFolders.contains(folder.path)
+        let isSelected = state.selection == .allPresets && state.selectedFolder == folder.path
+        let isExpanded = state.expandedLibraryFolders.contains(folder.path)
         let leadingIndent = CGFloat(folder.depth) * 12
 
         return HStack(spacing: 4) {
             if hasChildren {
                 Button {
                     if isExpanded {
-                        expandedLibraryFolders.remove(folder.path)
+                        state.expandedLibraryFolders.remove(folder.path)
                     } else {
-                        expandedLibraryFolders.insert(folder.path)
+                        state.expandedLibraryFolders.insert(folder.path)
                     }
                 } label: {
                     Image(systemName: "chevron.right")
@@ -582,8 +675,8 @@ struct PresetBrowserView: View {
             }
 
             Button {
-                selection = .allPresets
-                selectedFolder = folder.path
+                state.selection = .allPresets
+                state.selectedFolder = folder.path
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: isSelected ? "folder.fill" : "folder")
@@ -681,46 +774,96 @@ struct PresetBrowserView: View {
 
     // MARK: - Right Preset Pane
 
-    private func presetListPane(palette: AcidScopePalette) -> some View {
-        let items = filteredPresets
+    private func presetListPane(palette: AcidScopePalette, tablePalette: PresetTablePalette) -> some View {
         let reorderable = canReorder
+        let browsedPlaylist = selectedPlaylist
 
         return VStack(spacing: 0) {
             presetToolbar(palette: palette)
 
-            if let playlist = selectedPlaylist {
+            if let playlist = browsedPlaylist {
                 playlistHeaderBanner(playlist: playlist, palette: palette)
             } else if let active = controller.activePlaylist {
                 activePlaybackBanner(active: active, palette: palette)
             }
 
-            if !selectedTags.isEmpty {
+            if !state.selectedTags.isEmpty {
                 activeTagFilterBar(palette: palette)
             }
 
             Divider()
                 .overlay(palette.bezel.opacity(0.6))
 
-            presetListSection(items: items, canReorder: reorderable, palette: palette)
+            PresetTableView(
+                items: displayedPresets,
+                itemsRevision: displayedPresetsRevision,
+                currentPresetId: controller.currentPreset?.id,
+                selectedTags: state.selectedTags,
+                canReorder: reorderable,
+                browsedPlaylist: browsedPlaylist,
+                playlistsProvider: { controller.playlists },
+                palette: tablePalette,
+                scrollResetToken: scrollResetToken,
+                onActivatePreset: { presetId, transition in
+                    loadPresetInCurrentContext(id: presetId, transition: transition)
+                },
+                onToggleFavorite: { presetId in
+                    controller.toggleFavorite(id: presetId)
+                },
+                onToggleTagFilter: { tag in
+                    toggleTagFilter(tag)
+                },
+                onEditTags: { presetId in
+                    activeSheet = .editTags(presetId)
+                },
+                onRemoveFromPlaylist: { presetId, playlistId in
+                    controller.removePresets([presetId], fromPlaylist: playlistId)
+                },
+                onCopySlug: { slug in
+                    copyToPasteboard(slug)
+                },
+                onTogglePlaylistMembership: { presetId, playlistId, isMember in
+                    if isMember {
+                        controller.removePresets([presetId], fromPlaylist: playlistId)
+                    } else {
+                        controller.addPresets([presetId], toPlaylist: playlistId)
+                    }
+                },
+                onCreatePlaylistWithPreset: { presetId in
+                    activeSheet = .createPlaylist(initialPresetIds: [presetId])
+                },
+                onMovePresets: { playlistId, fromOffsets, toOffset in
+                    controller.moveVisiblePresets(
+                        inPlaylist: playlistId,
+                        visiblePresetIds: displayedPresets.map(\.id),
+                        fromOffsets: fromOffsets,
+                        toOffset: toOffset
+                    )
+                },
+                onClearQuarantine: { presetId in
+                    controller.unquarantinePreset(id: presetId)
+                }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             Divider()
                 .overlay(palette.bezel.opacity(0.5))
 
-            presetFooterBar(shownCount: items.count, canReorder: reorderable, palette: palette)
+            presetFooterBar(shownCount: displayedPresets.count, canReorder: reorderable, palette: palette)
         }
     }
 
     private func presetToolbar(palette: AcidScopePalette) -> some View {
         HStack(spacing: 8) {
-            TextField("Search presets, authors, or tags...", text: $searchText)
+            TextField("Search presets, authors, or tags...", text: $state.searchText)
                 .textFieldStyle(.roundedBorder)
 
             Menu {
                 Toggle(
                     "All Folders",
                     isOn: Binding(
-                        get: { selectedFolder.isEmpty },
-                        set: { _ in selectedFolder = "" }
+                        get: { state.selectedFolder.isEmpty },
+                        set: { _ in state.selectedFolder = "" }
                     )
                 )
 
@@ -730,8 +873,8 @@ struct PresetBrowserView: View {
                         Toggle(
                             folderMenuTitle(for: folder),
                             isOn: Binding(
-                                get: { selectedFolder == folder.path },
-                                set: { _ in selectedFolder = folder.path }
+                                get: { state.selectedFolder == folder.path },
+                                set: { _ in state.selectedFolder = folder.path }
                             )
                         )
                     }
@@ -755,21 +898,22 @@ struct PresetBrowserView: View {
                 HStack(spacing: 5) {
                     Image(systemName: "folder")
                         .font(.system(size: 11))
-                    Text(selectedFolder.isEmpty ? "All Folders" : selectedFolder)
+                    Text(state.selectedFolder.isEmpty ? "All Folders" : state.selectedFolder)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .frame(width: 185)
-            .help(selectedFolder.isEmpty ? "All Folders" : selectedFolder)
+            .help(state.selectedFolder.isEmpty ? "All Folders" : state.selectedFolder)
 
             Button {
-                controller.rescanPresets()
+                controller.rescanPresetsAsync()
             } label: {
                 Image(systemName: "arrow.clockwise")
             }
             .controlSize(.small)
+            .disabled(controller.isRescanningPresets)
             .help("Rescan Preset Folders")
         }
         .padding(10)
@@ -786,13 +930,22 @@ struct PresetBrowserView: View {
             if folder.depth > 0 {
                 var ancestor = folder.parentPath
                 while let current = ancestor {
-                    if !expandedLibraryFolders.contains(current) {
+                    if !state.expandedLibraryFolders.contains(current) {
                         return nil
                     }
                     ancestor = parentFolderPath(of: current)
                 }
             }
             return (folder: folder, hasChildren: parentPaths.contains(folder.path))
+        }
+    }
+
+    private func ensureAncestorsExpanded(for folderPath: String) {
+        guard !folderPath.isEmpty else { return }
+        var ancestor = parentFolderPath(of: folderPath)
+        while let current = ancestor {
+            state.expandedLibraryFolders.insert(current)
+            ancestor = parentFolderPath(of: current)
         }
     }
 
@@ -812,8 +965,8 @@ struct PresetBrowserView: View {
                 .lineLimit(1)
             Spacer()
             Button("Show") {
-                selection = .playlist(active.id)
-                selectedFolder = ""
+                state.selection = .playlist(active.id)
+                state.selectedFolder = ""
             }
             .buttonStyle(.borderless)
             .font(.caption2)
@@ -830,113 +983,6 @@ struct PresetBrowserView: View {
         .background(palette.accent.opacity(0.10))
     }
 
-    private func presetListSection(items: [PresetInfo], canReorder: Bool, palette: AcidScopePalette) -> some View {
-        let sourceIndex = draggingPresetId.flatMap { id in items.firstIndex(where: { $0.id == id }) }
-
-        return ScrollView(.vertical) {
-            Group {
-                if canReorder {
-                    VStack(spacing: 0) {
-                        presetRowsStack(items: items, canReorder: true, sourceIndex: sourceIndex, palette: palette)
-                    }
-                } else {
-                    LazyVStack(spacing: 0) {
-                        presetRowsStack(items: items, canReorder: false, sourceIndex: nil, palette: palette)
-                    }
-                }
-            }
-            .coordinateSpace(name: Self.playlistCoordinateSpace)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .scrollPosition($scrollPosition)
-        .onScrollGeometryChange(
-            for: ScrollMetrics.self,
-            of: { geometry in
-                ScrollMetrics(
-                    offsetY: geometry.contentOffset.y,
-                    viewportHeight: geometry.containerSize.height,
-                    contentHeight: geometry.contentSize.height
-                )
-            },
-            action: { _, metrics in
-                scrollContentOffsetY = metrics.offsetY
-                scrollViewportHeight = metrics.viewportHeight
-                scrollContentHeight = metrics.contentHeight
-            }
-        )
-        .background(palette.listBackground)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onChange(of: selection) { _, _ in
-            cancelDrag()
-            rowFrames.removeAll()
-            scrollPosition.scrollTo(edge: .top)
-        }
-        .onChange(of: canReorder) { _, newValue in
-            if !newValue {
-                cancelDrag()
-            }
-        }
-        .onDisappear {
-            cancelDrag()
-        }
-    }
-
-    @ViewBuilder
-    private func presetRowsStack(
-        items: [PresetInfo],
-        canReorder: Bool,
-        sourceIndex: Int?,
-        palette: AcidScopePalette
-    ) -> some View {
-        ForEach(Array(items.enumerated()), id: \.element.id) { index, preset in
-            let isDragging = canReorder && draggingPresetId == preset.id
-            let showDropBefore = canReorder && isEffectiveDropSlot(index, sourceIndex: sourceIndex)
-            let showDropAfter = canReorder && (index == items.count - 1) && isEffectiveDropSlot(items.count, sourceIndex: sourceIndex)
-
-            presetRow(
-                preset: preset,
-                index: index,
-                items: items,
-                canReorder: canReorder,
-                isDragging: isDragging,
-                palette: palette
-            )
-            .onGeometryChange(
-                for: CGRect.self,
-                of: { proxy in
-                    proxy.frame(in: .named(Self.playlistCoordinateSpace))
-                },
-                action: { frame in
-                    if draggingPresetId == nil {
-                        rowFrames[preset.id] = frame
-                    }
-                }
-            )
-            .overlay(alignment: .bottom) {
-                if index < items.count - 1 && !isDragging {
-                    Divider()
-                        .overlay(palette.bezel.opacity(0.35))
-                        .padding(.leading, 12)
-                }
-            }
-            .overlay(alignment: .top) {
-                if showDropBefore {
-                    dropIndicatorBar(palette: palette)
-                        .offset(y: -3.5)
-                }
-            }
-            .overlay(alignment: .bottom) {
-                if showDropAfter {
-                    dropIndicatorBar(palette: palette)
-                        .offset(y: 3.5)
-                }
-            }
-            .offset(y: isDragging ? clampedDragOffsetY : 0)
-            .zIndex(isDragging ? 10 : 0)
-            .shadow(color: isDragging ? Color.black.opacity(0.28) : .clear, radius: isDragging ? 6 : 0, y: isDragging ? 3 : 0)
-        }
-    }
-
     private func dropIndicatorBar(palette: AcidScopePalette) -> some View {
         HStack(spacing: 0) {
             Circle()
@@ -950,14 +996,9 @@ struct PresetBrowserView: View {
         .allowsHitTesting(false)
     }
 
-    private func isEffectiveDropSlot(_ slot: Int, sourceIndex: Int?) -> Bool {
-        guard let drop = dragDropIndex, let src = sourceIndex else { return false }
-        return drop == slot && drop != src && drop != src + 1
-    }
-
     private func presetFooterBar(shownCount: Int, canReorder: Bool, palette: AcidScopePalette) -> some View {
         HStack(spacing: 8) {
-            Text("\(shownCount) presets shown (\(controller.presets.count) total)")
+            Text("\(shownCount) presets shown (\(controller.presetCount) total)")
                 .font(.caption2)
                 .foregroundStyle(palette.secondaryText)
             if let active = controller.activePlaylist {
@@ -980,7 +1021,7 @@ struct PresetBrowserView: View {
 
     private func playlistHeaderBanner(playlist: PresetPlaylist, palette: AcidScopePalette) -> some View {
         let isActive = controller.activePlaylistId == playlist.id
-        let playable = playableCount(for: playlist)
+        let playable = controller.playlistPlayableCounts[playlist.id] ?? 0
 
         return HStack(spacing: 8) {
             Image(systemName: "music.note.list")
@@ -1038,7 +1079,7 @@ struct PresetBrowserView: View {
     }
 
     private func activeTagFilterBar(palette: AcidScopePalette) -> some View {
-        let sortedTags = selectedTags.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        let sortedTags = state.selectedTags.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
         return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
                 Image(systemName: "line.3.horizontal.decrease.circle")
@@ -1050,7 +1091,7 @@ struct PresetBrowserView: View {
                             .font(.system(size: 10, weight: .semibold, design: .monospaced))
                             .foregroundStyle(palette.accent)
                         Button {
-                            selectedTags.remove(tag)
+                            state.selectedTags.remove(tag)
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.system(size: 9))
@@ -1065,14 +1106,14 @@ struct PresetBrowserView: View {
                 }
 
                 Button("Clear Tags") {
-                    selectedTags.removeAll()
+                    state.selectedTags.removeAll()
                 }
                 .buttonStyle(.borderless)
                 .font(.caption2)
                 .foregroundStyle(palette.secondaryText)
 
                 Button {
-                    activeSheet = .createPlaylist(initialPresetIds: filteredPresets.map(\.id))
+                    activeSheet = .createPlaylist(initialPresetIds: displayedPresets.map(\.id))
                 } label: {
                     Label("Save as Playlist", systemImage: "text.badge.plus")
                         .font(.caption2)
@@ -1086,245 +1127,11 @@ struct PresetBrowserView: View {
         .background(palette.panelSurface.opacity(0.6))
     }
 
-    private func presetRow(
-        preset: PresetInfo,
-        index: Int,
-        items: [PresetInfo],
-        canReorder: Bool,
-        isDragging: Bool,
-        palette: AcidScopePalette
-    ) -> some View {
-        let isCurrent = controller.currentPreset?.id == preset.id
-        let browsedPlaylist = selectedPlaylist
-        let rowBackground: Color = isDragging
-            ? palette.accent.opacity(0.20)
-            : (isCurrent
-               ? palette.accent.opacity(0.14)
-               : (hoveredPresetId == preset.id && draggingPresetId == nil ? palette.controlFill.opacity(0.5) : Color.clear))
-
-        return HStack(spacing: 10) {
-            if canReorder {
-                Image(systemName: "line.3.horizontal")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(palette.secondaryText.opacity(isDragging ? 1.0 : 0.75))
-                    .frame(width: 24, height: 28)
-                    .contentShape(Rectangle())
-                    .onHover { hovering in
-                        guard draggingPresetId == nil else { return }
-                        if hovering {
-                            NSCursor.openHand.set()
-                        } else {
-                            NSCursor.arrow.set()
-                        }
-                    }
-                    .help("Drag to reorder")
-            }
-
-            Button {
-                controller.toggleFavorite(id: preset.id)
-            } label: {
-                Image(systemName: preset.isFavorite ? "star.fill" : "star")
-                    .foregroundStyle(preset.isFavorite ? palette.secondaryAccent : palette.secondaryText)
-            }
-            .buttonStyle(.plain)
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(preset.title)
-                        .font(.system(size: 12, weight: isCurrent ? .bold : .regular, design: .monospaced))
-                        .foregroundStyle(isCurrent ? palette.accent : palette.primaryText)
-                    if preset.isQuarantined {
-                        Text("QUARANTINED")
-                            .font(.system(size: 9, weight: .bold, design: .monospaced))
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(palette.danger.opacity(0.22))
-                            .foregroundStyle(palette.danger)
-                            .clipShape(RoundedRectangle(cornerRadius: 3))
-                            .help(preset.quarantineReason ?? "Preset failed to load or compile")
-                    }
-                }
-
-                HStack(spacing: 6) {
-                    Text("\(preset.author ?? "Unknown") · \(preset.folder)")
-                        .font(.caption2)
-                        .foregroundStyle(palette.secondaryText)
-                        .lineLimit(1)
-
-                    ForEach(preset.tags, id: \.self) { tag in
-                        let isFiltered = selectedTags.contains(tag)
-                        Button {
-                            toggleTagFilter(tag)
-                        } label: {
-                            Text("#\(tag)")
-                                .font(.system(size: 9, weight: isFiltered ? .bold : .medium, design: .monospaced))
-                                .foregroundStyle(isFiltered ? palette.accentForeground : palette.accent)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(isFiltered ? palette.accent : palette.accent.opacity(0.14))
-                                .clipShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .help("Filter by #\(tag)")
-                    }
-                }
-
-                if preset.isQuarantined, let reason = preset.quarantineReason, !reason.isEmpty {
-                    Text(reason)
-                        .font(.caption2)
-                        .foregroundStyle(palette.danger)
-                        .lineLimit(1)
-                        .help(reason)
-                }
-            }
-
-            Spacer()
-
-            Button {
-                activeSheet = .editTags(preset.id)
-            } label: {
-                Image(systemName: preset.tags.isEmpty ? "tag" : "tag.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(preset.tags.isEmpty ? palette.secondaryText.opacity(0.7) : palette.accent)
-            }
-            .buttonStyle(.plain)
-            .help("Edit Tags")
-
-            if let browsedPlaylist {
-                Button {
-                    controller.removePresets([preset.id], fromPlaylist: browsedPlaylist.id)
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(palette.secondaryText)
-                }
-                .buttonStyle(.plain)
-                .help("Remove from \(browsedPlaylist.name)")
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(rowBackground)
-        .overlay {
-            if isDragging {
-                RoundedRectangle(cornerRadius: 4)
-                    .stroke(palette.accent.opacity(0.8), lineWidth: 1)
-            }
-        }
-        .contentShape(Rectangle())
-        .gesture(
-            DragGesture(minimumDistance: 6, coordinateSpace: .named(Self.playlistCoordinateSpace))
-                .onChanged { value in
-                    handleDragChanged(preset: preset, value: value, items: items)
-                }
-                .onEnded { value in
-                    handleDragEnded(preset: preset, value: value, items: items)
-                },
-            isEnabled: canReorder
-        )
-        .onTapGesture(count: 2) {
-            guard draggingPresetId == nil else { return }
-            let hard = NSEvent.modifierFlags.contains(.option)
-            loadPresetInCurrentContext(id: preset.id, transition: hard ? .hard : .soft)
-        }
-        .onTapGesture(count: 1) {
-            guard draggingPresetId == nil else { return }
-            if NSEvent.modifierFlags.contains(.option) {
-                loadPresetInCurrentContext(id: preset.id, transition: .hard)
-            }
-        }
-        .onHover { hovering in
-            if hovering {
-                hoveredPresetId = preset.id
-            } else if hoveredPresetId == preset.id {
-                hoveredPresetId = nil
-            }
-        }
-        .contextMenu {
-            Button("Play (Queue)") {
-                loadPresetInCurrentContext(id: preset.id, transition: .soft)
-            }
-            Button("Play (Immediately)") {
-                loadPresetInCurrentContext(id: preset.id, transition: .hard)
-            }
-            Button(preset.isFavorite ? "Remove Favorite" : "Add Favorite") {
-                controller.toggleFavorite(id: preset.id)
-            }
-            Button("Edit Tags…") {
-                activeSheet = .editTags(preset.id)
-            }
-            Button("Copy API Name") {
-                copyToPasteboard(preset.slug)
-            }
-
-            Menu("Add to Playlist") {
-                ForEach(controller.playlists) { playlist in
-                    let isMember = playlist.presetIds.contains(preset.id)
-                    Button {
-                        if isMember {
-                            controller.removePresets([preset.id], fromPlaylist: playlist.id)
-                        } else {
-                            controller.addPresets([preset.id], toPlaylist: playlist.id)
-                        }
-                    } label: {
-                        HStack {
-                            Text(playlist.name)
-                            if isMember {
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-                }
-                if !controller.playlists.isEmpty {
-                    Divider()
-                }
-                Button("New Playlist with Preset…") {
-                    activeSheet = .createPlaylist(initialPresetIds: [preset.id])
-                }
-            }
-
-            if let browsedPlaylist {
-                Divider()
-                if canReorder {
-                    Button("Move Up") {
-                        controller.moveVisiblePresets(
-                            inPlaylist: browsedPlaylist.id,
-                            visiblePresetIds: items.map(\.id),
-                            fromOffsets: IndexSet(integer: index),
-                            toOffset: max(0, index - 1)
-                        )
-                    }
-                    .disabled(index == 0)
-
-                    Button("Move Down") {
-                        controller.moveVisiblePresets(
-                            inPlaylist: browsedPlaylist.id,
-                            visiblePresetIds: items.map(\.id),
-                            fromOffsets: IndexSet(integer: index),
-                            toOffset: min(items.count, index + 2)
-                        )
-                    }
-                    .disabled(index >= items.count - 1)
-                }
-                Button("Remove from \"\(browsedPlaylist.name)\"", role: .destructive) {
-                    controller.removePresets([preset.id], fromPlaylist: browsedPlaylist.id)
-                }
-            }
-
-            if preset.isQuarantined {
-                Divider()
-                Button("Clear Quarantine") {
-                    controller.unquarantinePreset(id: preset.id)
-                }
-            }
-        }
-    }
-
     // MARK: - Helpers
 
     private func loadPresetInCurrentContext(id: String, transition: TransitionType) {
         let playlistId: String?
-        if case .playlist(let plId) = selection {
+        if case .playlist(let plId) = state.selection {
             playlistId = plId
         } else {
             playlistId = nil
@@ -1337,99 +1144,11 @@ struct PresetBrowserView: View {
         )
     }
 
-    private func handleDragChanged(preset: PresetInfo, value: DragGesture.Value, items: [PresetInfo]) {
-        if draggingPresetId != preset.id {
-            draggingPresetId = preset.id
-            dragStartYInStack = value.startLocation.y
-            NSCursor.closedHand.set()
-        }
-        latestReorderItems = items
-        dragPointerYInStack = value.location.y
-        dragLastPointerYInViewport = value.location.y - scrollContentOffsetY
-        dragDropIndex = computeDropIndex(pointerY: dragPointerYInStack, items: items)
-        updateAutoScroll()
-    }
-
-    private func handleDragEnded(preset: PresetInfo, value: DragGesture.Value, items: [PresetInfo]) {
-        let dropIndex = computeDropIndex(pointerY: value.location.y, items: items)
-        if let playlist = selectedPlaylist,
-           let sourceIndex = items.firstIndex(where: { $0.id == preset.id }),
-           dropIndex != sourceIndex && dropIndex != sourceIndex + 1 {
-            controller.moveVisiblePresets(
-                inPlaylist: playlist.id,
-                visiblePresetIds: items.map(\.id),
-                fromOffsets: IndexSet(integer: sourceIndex),
-                toOffset: dropIndex
-            )
-        }
-        cancelDrag()
-    }
-
-    private func computeDropIndex(pointerY: CGFloat, items: [PresetInfo]) -> Int {
-        for (index, item) in items.enumerated() {
-            if let frame = rowFrames[item.id], pointerY < frame.midY {
-                return index
-            }
-        }
-        return items.count
-    }
-
-    private func autoScrollDelta() -> CGFloat {
-        let edgeThreshold: CGFloat = 36
-        let maxStep: CGFloat = 10
-        guard scrollViewportHeight > edgeThreshold * 2,
-              scrollContentHeight > scrollViewportHeight else {
-            return 0
-        }
-        if dragLastPointerYInViewport < edgeThreshold {
-            let ratio = max(0, min(1, (edgeThreshold - dragLastPointerYInViewport) / edgeThreshold))
-            return -max(1, maxStep * ratio)
-        } else if dragLastPointerYInViewport > scrollViewportHeight - edgeThreshold {
-            let distance = dragLastPointerYInViewport - (scrollViewportHeight - edgeThreshold)
-            let ratio = max(0, min(1, distance / edgeThreshold))
-            return max(1, maxStep * ratio)
-        }
-        return 0
-    }
-
-    private func updateAutoScroll() {
-        let delta = autoScrollDelta()
-        guard delta != 0 else {
-            autoScrollTask?.cancel()
-            autoScrollTask = nil
-            return
-        }
-        guard autoScrollTask == nil else { return }
-        autoScrollTask = Task { @MainActor in
-            while !Task.isCancelled && draggingPresetId != nil {
-                try? await Task.sleep(for: .milliseconds(16))
-                guard !Task.isCancelled, draggingPresetId != nil else { break }
-                let step = autoScrollDelta()
-                guard step != 0 else { break }
-                let maxOffset = max(0, scrollContentHeight - scrollViewportHeight)
-                let nextOffset = min(max(0, scrollContentOffsetY + step), maxOffset)
-                guard abs(nextOffset - scrollContentOffsetY) >= 0.5 else { break }
-                scrollPosition.scrollTo(y: nextOffset)
-                dragPointerYInStack = dragLastPointerYInViewport + nextOffset
-                dragDropIndex = computeDropIndex(pointerY: dragPointerYInStack, items: latestReorderItems)
-            }
-            autoScrollTask = nil
-        }
-    }
-
-    private func cancelDrag() {
-        autoScrollTask?.cancel()
-        autoScrollTask = nil
-        draggingPresetId = nil
-        dragDropIndex = nil
-        NSCursor.arrow.set()
-    }
-
     private func toggleTagFilter(_ tag: String) {
-        if selectedTags.contains(tag) {
-            selectedTags.remove(tag)
+        if state.selectedTags.contains(tag) {
+            state.selectedTags.remove(tag)
         } else {
-            selectedTags.insert(tag)
+            state.selectedTags.insert(tag)
         }
     }
 
@@ -1437,16 +1156,4 @@ struct PresetBrowserView: View {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(value, forType: .string)
     }
-
-    private func playableCount(for playlist: PresetPlaylist) -> Int {
-        let _ = controller.libraryRevision
-        let validIds = Set(controller.presets.lazy.filter { !$0.isQuarantined }.map(\.id))
-        return playlist.presetIds.filter { validIds.contains($0) }.count
-    }
-}
-
-private struct ScrollMetrics: Equatable, Sendable {
-    let offsetY: CGFloat
-    let viewportHeight: CGFloat
-    let contentHeight: CGFloat
 }

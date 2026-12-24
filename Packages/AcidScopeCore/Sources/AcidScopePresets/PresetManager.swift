@@ -54,14 +54,60 @@ public struct PresetUserFolderInfo: Identifiable, Hashable, Sendable {
     }
 }
 
+/// Point-in-time snapshot of preset library data for atomic main-actor UI updates.
+public struct PresetLibrarySnapshot: Sendable {
+    public let generation: Int
+    public let presets: [PresetInfo]
+    public let folders: [String]
+    public let folderSummaries: [PresetFolderInfo]
+    public let userFolders: [URL]
+    public let userFolderInfos: [PresetUserFolderInfo]
+    public let playlists: [PresetPlaylist]
+    public let activePlaylistId: String?
+    public let availableTags: [TagSummary]
+    public let currentPreset: PresetInfo?
+    public let favoritesCount: Int
+    public let playlistPlayableCounts: [String: Int]
+
+    public init(
+        generation: Int,
+        presets: [PresetInfo],
+        folders: [String],
+        folderSummaries: [PresetFolderInfo],
+        userFolders: [URL],
+        userFolderInfos: [PresetUserFolderInfo],
+        playlists: [PresetPlaylist],
+        activePlaylistId: String?,
+        availableTags: [TagSummary],
+        currentPreset: PresetInfo?,
+        favoritesCount: Int,
+        playlistPlayableCounts: [String: Int]
+    ) {
+        self.generation = generation
+        self.presets = presets
+        self.folders = folders
+        self.folderSummaries = folderSummaries
+        self.userFolders = userFolders
+        self.userFolderInfos = userFolderInfos
+        self.playlists = playlists
+        self.activePlaylistId = activePlaylistId
+        self.availableTags = availableTags
+        self.currentPreset = currentPreset
+        self.favoritesCount = favoritesCount
+        self.playlistPlayableCounts = playlistPlayableCounts
+    }
+}
+
 /// Manages recursive `.milk` preset indexing, stable SHA-256 IDs, favorites, quarantine,
 /// shuffle/history navigation, persistence, and live `FSEvents` folder watching.
 public final class PresetManager: @unchecked Sendable {
     public static let favoriteTag = "favorite"
     private static let logger = Logger(subsystem: "com.acidscope.mac", category: "presets")
+
     private struct Entry {
         var info: PresetInfo
         var fileURL: URL
+        var searchText: String
     }
 
     private struct UserFolderRecord {
@@ -76,6 +122,8 @@ public final class PresetManager: @unchecked Sendable {
         var pathToId: [String: String] = [:]
         var slugToId: [String: String] = [:]
         var userFolderRecords: [UserFolderRecord] = []
+        var favoritesCount: Int = 0
+        var snapshotGeneration: Int = 0
         var history: [String] = []
         var historyIndex: Int = -1
         var currentPresetId: String?
@@ -154,6 +202,10 @@ public final class PresetManager: @unchecked Sendable {
         stateBox.withLock { $0.entries.count }
     }
 
+    public var favoritesCount: Int {
+        stateBox.withLock { $0.favoritesCount }
+    }
+
     public var currentPreset: PresetInfo? {
         stateBox.withLock { state in
             guard let id = state.currentPresetId, let idx = state.byId[id] else { return nil }
@@ -230,7 +282,7 @@ public final class PresetManager: @unchecked Sendable {
                     quarantineReason: quarantineReason,
                     tags: tags
                 )
-                discovered.append(Entry(info: info, fileURL: targetURL))
+                discovered.append(Entry(info: info, fileURL: targetURL, searchText: ""))
             }
         }
 
@@ -269,6 +321,11 @@ public final class PresetManager: @unchecked Sendable {
         var pathToId: [String: String] = [:]
         var slugToId: [String: String] = [:]
         var usedSlugs = Set<String>()
+        var favoritesCount = 0
+        byId.reserveCapacity(discovered.count)
+        pathToId.reserveCapacity(discovered.count)
+        slugToId.reserveCapacity(discovered.count)
+        usedSlugs.reserveCapacity(discovered.count)
         for idx in discovered.indices {
             let entry = discovered[idx]
             let baseSlug = AcidScopeSlug.make(from: entry.info.title, fallback: "preset-\(entry.info.id.prefix(8))")
@@ -277,9 +334,14 @@ public final class PresetManager: @unchecked Sendable {
             if uniqueSlug != entry.info.slug {
                 discovered[idx].info = entry.info.updating(slug: uniqueSlug)
             }
-            byId[discovered[idx].info.id] = idx
-            pathToId[discovered[idx].fileURL.path] = discovered[idx].info.id
-            slugToId[uniqueSlug] = discovered[idx].info.id
+            let finalInfo = discovered[idx].info
+            discovered[idx].searchText = Self.makeSearchText(for: finalInfo)
+            if finalInfo.isFavorite {
+                favoritesCount += 1
+            }
+            byId[finalInfo.id] = idx
+            pathToId[discovered[idx].fileURL.path] = finalInfo.id
+            slugToId[uniqueSlug] = finalInfo.id
         }
 
         let addedCount = stateBox.withLock { state -> Int in
@@ -289,10 +351,16 @@ public final class PresetManager: @unchecked Sendable {
             state.pathToId = pathToId
             state.slugToId = slugToId
             state.userFolderRecords = userFolderRecords
+            state.favoritesCount = favoritesCount
+            state.snapshotGeneration &+= 1
             if let current = state.currentPresetId, byId[current] == nil {
                 state.currentPresetId = discovered.first { !$0.info.isQuarantined }?.info.id
             }
-            return discovered.filter { !previousIds.contains($0.info.id) }.count
+            var added = 0
+            for entry in discovered where !previousIds.contains(entry.info.id) {
+                added += 1
+            }
+            return added
         }
 
         updateWatchedDirectories(for: configuredUserFolders)
@@ -370,28 +438,7 @@ public final class PresetManager: @unchecked Sendable {
     public func folderSummaries() -> [PresetFolderInfo] {
         stateBox.withLock { state in
             let countsByPath = Self.recursiveFolderCounts(for: state.entries)
-            var allPaths = Set(countsByPath.keys)
-            for record in state.userFolderRecords {
-                allPaths.insert(record.label)
-            }
-            let userRootByLabel = Dictionary(
-                state.userFolderRecords.map { ($0.label, $0.url) },
-                uniquingKeysWith: { first, _ in first }
-            )
-            return allPaths.sorted(by: Self.compareFolderPaths).map { path in
-                let components = path.split(separator: "/").map(String.init)
-                let displayName = components.last ?? path
-                let depth = max(0, components.count - 1)
-                let rootURL = userRootByLabel[path]
-                return PresetFolderInfo(
-                    path: path,
-                    displayName: displayName,
-                    depth: depth,
-                    presetCount: countsByPath[path] ?? 0,
-                    isUserRoot: rootURL != nil,
-                    rootURL: rootURL
-                )
-            }
+            return Self.folderSummariesLocked(in: state, countsByPath: countsByPath)
         }
     }
 
@@ -402,29 +449,118 @@ public final class PresetManager: @unchecked Sendable {
     public func userFolderInfos() -> [PresetUserFolderInfo] {
         stateBox.withLock { state in
             let countsByPath = Self.recursiveFolderCounts(for: state.entries)
-            return state.userFolderRecords.map { record in
-                PresetUserFolderInfo(
-                    url: record.url,
-                    label: record.label,
-                    presetCount: countsByPath[record.label] ?? 0,
-                    exists: record.exists
-                )
-            }
+            return Self.userFolderInfosLocked(in: state, countsByPath: countsByPath)
+        }
+    }
+
+    private static func folderSummariesLocked(
+        in state: State,
+        countsByPath: [String: Int]
+    ) -> [PresetFolderInfo] {
+        var allPaths = Set(countsByPath.keys)
+        for record in state.userFolderRecords {
+            allPaths.insert(record.label)
+        }
+        let userRootByLabel = Dictionary(
+            state.userFolderRecords.map { ($0.label, $0.url) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return allPaths.sorted(by: Self.compareFolderPaths).map { path in
+            let components = path.split(separator: "/").map(String.init)
+            let displayName = components.last ?? path
+            let depth = max(0, components.count - 1)
+            let rootURL = userRootByLabel[path]
+            return PresetFolderInfo(
+                path: path,
+                displayName: displayName,
+                depth: depth,
+                presetCount: countsByPath[path] ?? 0,
+                isUserRoot: rootURL != nil,
+                rootURL: rootURL
+            )
+        }
+    }
+
+    private static func userFolderInfosLocked(
+        in state: State,
+        countsByPath: [String: Int]
+    ) -> [PresetUserFolderInfo] {
+        state.userFolderRecords.map { record in
+            PresetUserFolderInfo(
+                url: record.url,
+                label: record.label,
+                presetCount: countsByPath[record.label] ?? 0,
+                exists: record.exists
+            )
         }
     }
 
     public func allTags() -> [TagSummary] {
         stateBox.withLock { state in
-            var counts: [String: Int] = [:]
-            for entry in state.entries {
-                for tag in entry.info.tags {
-                    counts[tag, default: 0] += 1
-                }
-            }
-            return counts
-                .map { TagSummary(tag: $0.key, count: $0.value) }
-                .sorted { $0.tag.localizedCaseInsensitiveCompare($1.tag) == .orderedAscending }
+            Self.computeTagsLocked(in: state)
         }
+    }
+
+    public func playlistPlayableCounts() -> [String: Int] {
+        stateBox.withLock { state in
+            Self.computePlaylistPlayableCountsLocked(in: state)
+        }
+    }
+
+    public func librarySnapshot() -> PresetLibrarySnapshot {
+        let currentUserFolders = accessProvider.currentFolders()
+        return stateBox.withLock { state in
+            let presets = state.entries.map(\.info)
+            let countsByPath = Self.recursiveFolderCounts(for: state.entries)
+            let folderSummaries = Self.folderSummariesLocked(in: state, countsByPath: countsByPath)
+            let userFolderInfos = Self.userFolderInfosLocked(in: state, countsByPath: countsByPath)
+            let playlists = state.store.playlists
+            let activePlaylistId = state.store.activePlaylistId.flatMap { activeId in
+                playlists.contains(where: { $0.id == activeId }) ? activeId : nil
+            }
+            let currentPreset = state.currentPresetId.flatMap { id in
+                state.byId[id].map { state.entries[$0].info }
+            }
+            return PresetLibrarySnapshot(
+                generation: state.snapshotGeneration,
+                presets: presets,
+                folders: folderSummaries.map(\.path),
+                folderSummaries: folderSummaries,
+                userFolders: currentUserFolders,
+                userFolderInfos: userFolderInfos,
+                playlists: playlists,
+                activePlaylistId: activePlaylistId,
+                availableTags: Self.computeTagsLocked(in: state),
+                currentPreset: currentPreset,
+                favoritesCount: state.favoritesCount,
+                playlistPlayableCounts: Self.computePlaylistPlayableCountsLocked(in: state)
+            )
+        }
+    }
+
+    private static func computeTagsLocked(in state: State) -> [TagSummary] {
+        var counts: [String: Int] = [:]
+        for entry in state.entries {
+            for tag in entry.info.tags {
+                counts[tag, default: 0] += 1
+            }
+        }
+        return counts
+            .map { TagSummary(tag: $0.key, count: $0.value) }
+            .sorted { $0.tag.localizedCaseInsensitiveCompare($1.tag) == .orderedAscending }
+    }
+
+    private static func computePlaylistPlayableCountsLocked(in state: State) -> [String: Int] {
+        var result: [String: Int] = [:]
+        result.reserveCapacity(state.store.playlists.count)
+        for playlist in state.store.playlists {
+            var count = 0
+            for id in playlist.presetIds where isPlayableLocked(id, in: state) {
+                count += 1
+            }
+            result[playlist.id] = count
+        }
+        return result
     }
 
     public func list(
@@ -440,35 +576,50 @@ public final class PresetManager: @unchecked Sendable {
         if let singleTag = tag.flatMap(Self.normalizeTag) {
             requiredTags.insert(singleTag)
         }
+        let hasFolderFilter = !(folder?.isEmpty ?? true)
+        let hasPlaylistFilter = !(playlistId?.isEmpty ?? true)
+        let hasAnyFilter = !trimmedQuery.isEmpty || hasFolderFilter || favoritesOnly || !requiredTags.isEmpty || hasPlaylistFilter
 
         return stateBox.withLock { state in
-            let baseItems: [PresetInfo]
+            if !hasAnyFilter {
+                return state.entries.map(\.info)
+            }
+
+            func matches(_ entry: Entry) -> Bool {
+                let info = entry.info
+                if favoritesOnly && !info.isFavorite { return false }
+                if let folder, !folder.isEmpty, !Self.folder(info.folder, matches: folder) { return false }
+                if !requiredTags.isEmpty && !requiredTags.allSatisfy({ info.tags.contains($0) }) {
+                    return false
+                }
+                if !trimmedQuery.isEmpty && !entry.searchText.contains(trimmedQuery) {
+                    return false
+                }
+                return true
+            }
+
+            var results: [PresetInfo] = []
             if let playlistId, !playlistId.isEmpty {
                 guard let resolvedId = Self.resolvePlaylistIdLocked(playlistId, in: state),
                       let playlist = state.store.playlists.first(where: { $0.id == resolvedId }) else {
                     return []
                 }
-                baseItems = playlist.presetIds.compactMap { id -> PresetInfo? in
-                    guard let idx = state.byId[id] else { return nil }
-                    return state.entries[idx].info
+                results.reserveCapacity(playlist.presetIds.count)
+                for id in playlist.presetIds {
+                    guard let idx = state.byId[id] else { continue }
+                    let entry = state.entries[idx]
+                    if matches(entry) {
+                        results.append(entry.info)
+                    }
                 }
             } else {
-                baseItems = state.entries.map(\.info)
-            }
-
-            return baseItems.filter { info in
-                if favoritesOnly && !info.isFavorite { return false }
-                if let folder, !folder.isEmpty, !Self.folder(info.folder, matches: folder) { return false }
-                if !requiredTags.isEmpty {
-                    let infoTags = Set(info.tags)
-                    if !requiredTags.isSubset(of: infoTags) { return false }
+                for entry in state.entries {
+                    if matches(entry) {
+                        results.append(entry.info)
+                    }
                 }
-                if !trimmedQuery.isEmpty {
-                    let haystack = "\(info.title) \(info.slug) \(info.author ?? "") \(info.fileName) \(info.folder) \(info.tags.joined(separator: " "))".lowercased()
-                    if !haystack.contains(trimmedQuery) { return false }
-                }
-                return true
             }
+            return results
         }
     }
 
@@ -506,6 +657,19 @@ public final class PresetManager: @unchecked Sendable {
     public func resolvePresetId(_ idOrSlug: String) -> String? {
         stateBox.withLock { state in
             Self.resolvePresetIdLocked(idOrSlug, in: state)
+        }
+    }
+
+    public func preset(id: String) -> PresetInfo? {
+        stateBox.withLock { state in
+            guard let idx = state.byId[id] else { return nil }
+            return state.entries[idx].info
+        }
+    }
+
+    public func index(of presetId: String) -> Int? {
+        stateBox.withLock { state in
+            state.byId[presetId]
         }
     }
 
@@ -732,17 +896,49 @@ public final class PresetManager: @unchecked Sendable {
 
     // MARK: - Navigation & Selection
 
-    private static func playablePresetIds(in state: State, playlistId: String? = nil) -> [String] {
-        let validIds = Set(state.entries.lazy.filter { !$0.info.isQuarantined }.map(\.info.id))
-        let scopedId = playlistId ?? state.store.activePlaylistId
-        if let scopedId, state.store.playlists.contains(where: { $0.id == scopedId }) {
-            return PlaylistController.orderedPlayablePresetIds(
-                for: scopedId,
-                playlists: state.store.playlists,
-                validIds: validIds
-            )
+    private static func isPlayableLocked(_ id: String, in state: State) -> Bool {
+        guard let idx = state.byId[id] else { return false }
+        return !state.entries[idx].info.isQuarantined
+    }
+
+    private static func activePlaylistLocked(in state: State, overrideId: String? = nil) -> PresetPlaylist? {
+        let scopedId = overrideId ?? state.store.activePlaylistId
+        guard let scopedId else { return nil }
+        return state.store.playlists.first { $0.id == scopedId }
+    }
+
+    private static func playlistPlayableIdsLocked(_ playlist: PresetPlaylist, in state: State) -> [String] {
+        var ids: [String] = []
+        ids.reserveCapacity(playlist.presetIds.count)
+        for id in playlist.presetIds where isPlayableLocked(id, in: state) {
+            ids.append(id)
         }
-        return state.entries.filter { !$0.info.isQuarantined }.map(\.info.id)
+        return ids
+    }
+
+    private static func randomPlayableLibraryIdLocked(in state: State, excludingCurrent: Bool) -> String? {
+        let count = state.entries.count
+        guard count > 0 else { return nil }
+        let currentId = excludingCurrent ? state.currentPresetId : nil
+
+        for _ in 0..<32 {
+            let idx = Int.random(in: 0..<count)
+            let info = state.entries[idx].info
+            if !info.isQuarantined && (currentId == nil || info.id != currentId) {
+                return info.id
+            }
+        }
+
+        var fallback: [String] = []
+        var currentPlayable: String?
+        for entry in state.entries where !entry.info.isQuarantined {
+            if let currentId, entry.info.id == currentId {
+                currentPlayable = entry.info.id
+            } else {
+                fallback.append(entry.info.id)
+            }
+        }
+        return fallback.randomElement() ?? currentPlayable
     }
 
     @discardableResult
@@ -768,29 +964,67 @@ public final class PresetManager: @unchecked Sendable {
     @discardableResult
     public func next() -> (info: PresetInfo, url: URL)? {
         let target = stateBox.withLock { state -> (String, Bool)? in
-            let playableIds = Self.playablePresetIds(in: state)
-            guard !playableIds.isEmpty else { return nil }
-            let playableSet = Set(playableIds)
+            if let playlist = Self.activePlaylistLocked(in: state) {
+                let playableIds = Self.playlistPlayableIdsLocked(playlist, in: state)
+                guard !playableIds.isEmpty else { return nil }
+                let playableSet = Set(playableIds)
+
+                if state.historyIndex + 1 < state.history.count {
+                    var idx = state.historyIndex + 1
+                    while idx < state.history.count {
+                        let nextHistId = state.history[idx]
+                        if playableSet.contains(nextHistId) {
+                            state.historyIndex = idx
+                            return (nextHistId, false)
+                        }
+                        idx += 1
+                    }
+                }
+                guard let chosen = PlaylistController.nextPresetId(
+                    currentId: state.currentPresetId,
+                    isShuffled: state.isShuffled,
+                    playableIds: playableIds
+                ) else {
+                    return nil
+                }
+                return (chosen, true)
+            }
+
+            let count = state.entries.count
+            guard count > 0 else { return nil }
 
             if state.historyIndex + 1 < state.history.count {
                 var idx = state.historyIndex + 1
                 while idx < state.history.count {
                     let nextHistId = state.history[idx]
-                    if playableSet.contains(nextHistId) {
+                    if Self.isPlayableLocked(nextHistId, in: state) {
                         state.historyIndex = idx
                         return (nextHistId, false)
                     }
                     idx += 1
                 }
             }
-            guard let chosen = PlaylistController.nextPresetId(
-                currentId: state.currentPresetId,
-                isShuffled: state.isShuffled,
-                playableIds: playableIds
-            ) else {
-                return nil
+
+            if state.isShuffled && count > 1 {
+                guard let chosen = Self.randomPlayableLibraryIdLocked(in: state, excludingCurrent: true) else {
+                    return nil
+                }
+                return (chosen, true)
             }
-            return (chosen, true)
+
+            let startIndex: Int
+            if let currentId = state.currentPresetId, let currentIndex = state.byId[currentId] {
+                startIndex = (currentIndex + 1) % count
+            } else {
+                startIndex = 0
+            }
+            for step in 0..<count {
+                let candidate = state.entries[(startIndex + step) % count].info
+                if !candidate.isQuarantined {
+                    return (candidate.id, true)
+                }
+            }
+            return nil
         }
         guard let target else { return nil }
         return select(id: target.0, recordHistory: target.1)
@@ -799,26 +1033,55 @@ public final class PresetManager: @unchecked Sendable {
     @discardableResult
     public func previous() -> (info: PresetInfo, url: URL)? {
         let targetId = stateBox.withLock { state -> (String, Bool)? in
-            let playableIds = Self.playablePresetIds(in: state)
-            guard !playableIds.isEmpty else { return nil }
-            let playableSet = Set(playableIds)
+            if let playlist = Self.activePlaylistLocked(in: state) {
+                let playableIds = Self.playlistPlayableIdsLocked(playlist, in: state)
+                guard !playableIds.isEmpty else { return nil }
+                let playableSet = Set(playableIds)
+
+                var idx = state.historyIndex - 1
+                while idx >= 0 {
+                    let candidateId = state.history[idx]
+                    if playableSet.contains(candidateId) {
+                        state.historyIndex = idx
+                        return (candidateId, false)
+                    }
+                    idx -= 1
+                }
+                guard let chosen = PlaylistController.previousPresetId(
+                    currentId: state.currentPresetId,
+                    playableIds: playableIds
+                ) else {
+                    return nil
+                }
+                return (chosen, true)
+            }
+
+            let count = state.entries.count
+            guard count > 0 else { return nil }
 
             var idx = state.historyIndex - 1
             while idx >= 0 {
                 let candidateId = state.history[idx]
-                if playableSet.contains(candidateId) {
+                if Self.isPlayableLocked(candidateId, in: state) {
                     state.historyIndex = idx
                     return (candidateId, false)
                 }
                 idx -= 1
             }
-            guard let chosen = PlaylistController.previousPresetId(
-                currentId: state.currentPresetId,
-                playableIds: playableIds
-            ) else {
-                return nil
+
+            let startIndex: Int
+            if let currentId = state.currentPresetId, let currentIndex = state.byId[currentId] {
+                startIndex = (currentIndex - 1 + count) % count
+            } else {
+                startIndex = count - 1
             }
-            return (chosen, true)
+            for step in 0..<count {
+                let candidate = state.entries[(startIndex - step + count) % count].info
+                if !candidate.isQuarantined {
+                    return (candidate.id, true)
+                }
+            }
+            return nil
         }
         guard let targetId else { return nil }
         return select(id: targetId.0, recordHistory: targetId.1)
@@ -828,19 +1091,41 @@ public final class PresetManager: @unchecked Sendable {
     public func random(favoritesOnly: Bool = false, playlistId: String? = nil, tag: String? = nil) -> (info: PresetInfo, url: URL)? {
         let normalizedTag = tag.flatMap(Self.normalizeTag)
         let targetId = stateBox.withLock { state -> String? in
-            let playableIds = Self.playablePresetIds(in: state, playlistId: playlistId)
-            let candidates = playableIds.compactMap { id -> PresetInfo? in
-                guard let idx = state.byId[id] else { return nil }
-                let info = state.entries[idx].info
-                if favoritesOnly && !info.isFavorite { return nil }
-                if let normalizedTag, !info.tags.contains(normalizedTag) { return nil }
-                return info
+            if let playlist = Self.activePlaylistLocked(in: state, overrideId: playlistId) {
+                var candidates: [String] = []
+                candidates.reserveCapacity(playlist.presetIds.count)
+                for id in playlist.presetIds {
+                    guard let idx = state.byId[id] else { continue }
+                    let info = state.entries[idx].info
+                    if info.isQuarantined { continue }
+                    if favoritesOnly && !info.isFavorite { continue }
+                    if let normalizedTag, !info.tags.contains(normalizedTag) { continue }
+                    candidates.append(id)
+                }
+                guard !candidates.isEmpty else { return nil }
+                if candidates.count > 1, let cur = state.currentPresetId {
+                    return candidates.filter { $0 != cur }.randomElement()
+                }
+                return candidates.randomElement()
+            }
+
+            if !favoritesOnly && normalizedTag == nil {
+                return Self.randomPlayableLibraryIdLocked(in: state, excludingCurrent: true)
+            }
+
+            var candidates: [String] = []
+            for entry in state.entries {
+                let info = entry.info
+                if info.isQuarantined { continue }
+                if favoritesOnly && !info.isFavorite { continue }
+                if let normalizedTag, !info.tags.contains(normalizedTag) { continue }
+                candidates.append(info.id)
             }
             guard !candidates.isEmpty else { return nil }
             if candidates.count > 1, let cur = state.currentPresetId {
-                return candidates.filter { $0.id != cur }.randomElement()?.id
+                return candidates.filter { $0 != cur }.randomElement()
             }
-            return candidates.randomElement()?.id
+            return candidates.randomElement()
         }
         guard let targetId else { return nil }
         return select(id: targetId, recordHistory: true)
@@ -854,14 +1139,19 @@ public final class PresetManager: @unchecked Sendable {
         let isFavorite = normalized.contains(Self.favoriteTag)
         let result = stateBox.withLock { state -> (PresetInfo, PresetLibraryStoreData)? in
             guard let idx = state.byId[presetId] else { return nil }
+            let wasFavorite = state.entries[idx].info.isFavorite
             state.store.tagsByPresetId[presetId] = normalized
             if isFavorite {
                 state.store.favoriteIds.insert(presetId)
             } else {
                 state.store.favoriteIds.remove(presetId)
             }
+            if wasFavorite != isFavorite {
+                state.favoritesCount += isFavorite ? 1 : -1
+            }
             let updated = state.entries[idx].info.updating(isFavorite: isFavorite, tags: normalized)
             state.entries[idx].info = updated
+            state.entries[idx].searchText = Self.makeSearchText(for: updated)
             return (updated, state.store)
         }
         guard let result else { return nil }
@@ -911,7 +1201,12 @@ public final class PresetManager: @unchecked Sendable {
                     } else {
                         state.store.favoriteIds.remove(info.id)
                     }
-                    state.entries[idx].info = info.updating(isFavorite: isFavorite, tags: mapped)
+                    if info.isFavorite != isFavorite {
+                        state.favoritesCount += isFavorite ? 1 : -1
+                    }
+                    let updated = info.updating(isFavorite: isFavorite, tags: mapped)
+                    state.entries[idx].info = updated
+                    state.entries[idx].searchText = Self.makeSearchText(for: updated)
                     state.store.tagsByPresetId[info.id] = mapped
                     modifiedIds.insert(info.id)
                 }
@@ -963,7 +1258,12 @@ public final class PresetManager: @unchecked Sendable {
                     if !isFavorite {
                         state.store.favoriteIds.remove(info.id)
                     }
-                    state.entries[idx].info = info.updating(isFavorite: isFavorite, tags: filtered)
+                    if info.isFavorite != isFavorite {
+                        state.favoritesCount += isFavorite ? 1 : -1
+                    }
+                    let updated = info.updating(isFavorite: isFavorite, tags: filtered)
+                    state.entries[idx].info = updated
+                    state.entries[idx].searchText = Self.makeSearchText(for: updated)
                     state.store.tagsByPresetId[info.id] = filtered
                     modifiedIds.insert(info.id)
                 }
@@ -1012,9 +1312,13 @@ public final class PresetManager: @unchecked Sendable {
                 state.store.favoriteIds.remove(id)
                 updatedTags = current.tags.filter { $0 != Self.favoriteTag }
             }
+            if current.isFavorite != isFavorite {
+                state.favoritesCount += isFavorite ? 1 : -1
+            }
             state.store.tagsByPresetId[id] = updatedTags
             let updated = current.updating(isFavorite: isFavorite, tags: updatedTags)
             state.entries[idx].info = updated
+            state.entries[idx].searchText = Self.makeSearchText(for: updated)
             return (updated, state.store)
         }
         guard let result else { return nil }
@@ -1146,6 +1450,10 @@ public final class PresetManager: @unchecked Sendable {
             }
         }
         return counts
+    }
+
+    private static func makeSearchText(for info: PresetInfo) -> String {
+        "\(info.title) \(info.slug) \(info.author ?? "") \(info.fileName) \(info.folder) \(info.tags.joined(separator: " "))".lowercased()
     }
 
     public static func stablePresetId(relativePath: String, fileSize: Int) -> String {

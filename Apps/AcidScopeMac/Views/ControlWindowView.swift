@@ -6,6 +6,7 @@ struct ControlWindowView: View {
     @Bindable var controller: AcidScopeAppController
     @Environment(\.colorScheme) private var systemColorScheme
     @State private var selectedTab: ControlTab = .presets
+    @State private var presetBrowserState = PresetBrowserState()
     @State private var selectedAudioSourceTab: AudioSourceTab?
     @State private var selectedOutputTab: OutputTab?
     @State private var isEngineTuningExpanded = false
@@ -199,7 +200,7 @@ struct ControlWindowView: View {
                 Group {
                     switch selectedTab {
                     case .presets:
-                        PresetBrowserView(controller: controller)
+                        PresetBrowserView(controller: controller, state: $presetBrowserState)
                     case .audio:
                         AudioPanelView(controller: controller, selectedSourceTab: $selectedAudioSourceTab)
                     case .outputs:

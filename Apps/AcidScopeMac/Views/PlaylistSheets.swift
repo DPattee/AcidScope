@@ -94,6 +94,12 @@ struct TextPromptSheet: View {
 }
 
 struct AddPresetsToPlaylistSheet: View {
+    private struct SheetFilterRequest: Equatable {
+        let query: String
+        let tag: String
+        let libraryRevision: Int
+    }
+
     @Bindable var controller: AcidScopeAppController
     let playlistId: String
 
@@ -101,21 +107,30 @@ struct AddPresetsToPlaylistSheet: View {
     @Environment(\.colorScheme) private var systemColorScheme
     @State private var searchText = ""
     @State private var selectedTag = ""
+    @State private var displayedLibrary: [PresetInfo]
+    @State private var lastFilterRequest: SheetFilterRequest?
     @State private var orderedExistingIds: [String] = []
     @State private var checkedIds: Set<String> = []
     @State private var didInitialize = false
 
+    init(controller: AcidScopeAppController, playlistId: String) {
+        self.controller = controller
+        self.playlistId = playlistId
+        self._displayedLibrary = State(initialValue: controller.presets)
+        self._lastFilterRequest = State(initialValue: SheetFilterRequest(query: "", tag: "", libraryRevision: controller.libraryRevision))
+    }
+
+    private var currentFilterRequest: SheetFilterRequest {
+        SheetFilterRequest(
+            query: searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            tag: selectedTag,
+            libraryRevision: controller.libraryRevision
+        )
+    }
+
     private var playlist: PresetPlaylist? {
         let _ = controller.libraryRevision
         return controller.playlists.first { $0.id == playlistId }
-    }
-
-    private var filteredLibrary: [PresetInfo] {
-        let _ = controller.libraryRevision
-        return controller.presetManager.list(
-            query: searchText,
-            tag: selectedTag.isEmpty ? nil : selectedTag
-        )
     }
 
     var body: some View {
@@ -159,7 +174,7 @@ struct AddPresetsToPlaylistSheet: View {
             Divider()
                 .overlay(palette.bezel.opacity(0.6))
 
-            List(filteredLibrary) { preset in
+            List(displayedLibrary) { preset in
                 let isSelected = checkedIds.contains(preset.id)
                 Button {
                     if isSelected {
@@ -213,14 +228,14 @@ struct AddPresetsToPlaylistSheet: View {
 
             HStack {
                 Button("Select Shown") {
-                    for preset in filteredLibrary {
+                    for preset in displayedLibrary {
                         checkedIds.insert(preset.id)
                     }
                 }
                 .controlSize(.small)
 
                 Button("Clear Shown") {
-                    for preset in filteredLibrary {
+                    for preset in displayedLibrary {
                         checkedIds.remove(preset.id)
                     }
                 }
@@ -236,9 +251,9 @@ struct AddPresetsToPlaylistSheet: View {
                 Button("Save") {
                     let kept = orderedExistingIds.filter { checkedIds.contains($0) }
                     let keptSet = Set(kept)
-                    let newlyAdded = controller.presets
-                        .map(\.id)
-                        .filter { checkedIds.contains($0) && !keptSet.contains($0) }
+                    let newlyAdded = controller.presets.compactMap { preset in
+                        (checkedIds.contains(preset.id) && !keptSet.contains(preset.id)) ? preset.id : nil
+                    }
                     controller.setPlaylistPresets(playlistId: playlistId, presetIds: kept + newlyAdded)
                     dismiss()
                 }
@@ -260,6 +275,38 @@ struct AddPresetsToPlaylistSheet: View {
             let existing = controller.playlists.first { $0.id == playlistId }?.presetIds ?? []
             orderedExistingIds = existing
             checkedIds = Set(existing)
+        }
+        .task(id: currentFilterRequest) {
+            let request = currentFilterRequest
+            if lastFilterRequest == request {
+                return
+            }
+
+            if request.query.isEmpty && request.tag.isEmpty {
+                displayedLibrary = controller.presets
+                lastFilterRequest = request
+                return
+            }
+
+            let shouldDebounce = !request.query.isEmpty && lastFilterRequest.map {
+                $0.query != request.query
+                    && $0.tag == request.tag
+                    && $0.libraryRevision == request.libraryRevision
+            } ?? false
+            if shouldDebounce {
+                try? await Task.sleep(for: .milliseconds(100))
+                guard !Task.isCancelled else { return }
+            }
+
+            let manager = controller.presetManager
+            let query = request.query
+            let tag = request.tag.isEmpty ? nil : request.tag
+            let results = await Task.detached(priority: .userInitiated) {
+                manager.list(query: query, tag: tag)
+            }.value
+            guard !Task.isCancelled else { return }
+            displayedLibrary = results
+            lastFilterRequest = request
         }
     }
 }

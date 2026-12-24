@@ -243,14 +243,19 @@ public final class AcidScopeAppController {
     }
     public var playback = PlaybackState()
     public var presets: [PresetInfo] = []
+    public private(set) var presetCount: Int = 0
+    public private(set) var favoritesCount: Int = 0
     public var folders: [String] = []
     public var folderSummaries: [PresetFolderInfo] = []
     public var userPresetFolders: [URL] = []
     public var userPresetFolderInfos: [PresetUserFolderInfo] = []
     public var playlists: [PresetPlaylist] = []
+    public private(set) var playlistPlayableCounts: [String: Int] = [:]
     public var activePlaylistId: String?
     public var availableTags: [TagSummary] = []
     public private(set) var libraryRevision: Int = 0
+    public private(set) var isRescanningPresets: Bool = false
+    private var lastAppliedLibraryGeneration: Int = -1
     public var activePlaylist: PresetPlaylist? {
         activePlaylistId.flatMap { id in playlists.first { $0.id == id } }
     }
@@ -504,7 +509,7 @@ public final class AcidScopeAppController {
                     triggerHUDToast()
                 } else if presetManager.activePlaylistId != nil {
                     _ = presetManager.setActivePlaylist(id: nil)
-                    syncPresetLibraryState()
+                    syncPlaylistState()
                     if let fallback = presetManager.next() {
                         currentPreset = fallback.info
                         renderCoordinator.loadPreset(at: fallback.url.path, transition: .hard)
@@ -598,18 +603,23 @@ public final class AcidScopeAppController {
 
     // MARK: - Presets, Playlists & Tags
 
-    private func syncPresetLibraryState() {
-        presets = presetManager.list()
-        let updatedFolderSummaries = presetManager.folderSummaries()
-        folderSummaries = updatedFolderSummaries
-        folders = updatedFolderSummaries.map(\.path)
-        userPresetFolders = presetManager.userFolders
-        userPresetFolderInfos = presetManager.userFolderInfos()
+    private func syncCurrentPresetState() {
+        let newActivePlaylistId = presetManager.activePlaylistId
+        if activePlaylistId != newActivePlaylistId {
+            activePlaylistId = newActivePlaylistId
+        }
+        let newCurrentPreset = presetManager.currentPreset
+        if currentPreset != newCurrentPreset {
+            currentPreset = newCurrentPreset
+        }
+        syncNDIHUDBurnIn()
+    }
+
+    private func syncPlaylistState() {
         let updatedPlaylists = presetManager.playlists
         playlists = updatedPlaylists
         activePlaylistId = presetManager.activePlaylistId
-        availableTags = presetManager.allTags()
-        currentPreset = presetManager.currentPreset
+        playlistPlayableCounts = presetManager.playlistPlayableCounts()
         libraryRevision &+= 1
         syncNDIHUDBurnIn()
         if updatedPlaylists != lastBroadcastPlaylists {
@@ -618,9 +628,74 @@ public final class AcidScopeAppController {
         }
     }
 
+    private func syncSinglePresetMutation(
+        _ updated: PresetInfo,
+        tagsChanged: Bool,
+        quarantineChanged: Bool
+    ) {
+        if let idx = presetManager.index(of: updated.id), idx < presets.count, presets[idx].id == updated.id {
+            presets[idx] = updated
+        } else {
+            presets = presetManager.list()
+        }
+        presetCount = presets.count
+        favoritesCount = presetManager.favoritesCount
+        if tagsChanged {
+            availableTags = presetManager.allTags()
+        }
+        if quarantineChanged {
+            playlistPlayableCounts = presetManager.playlistPlayableCounts()
+        }
+        if currentPreset?.id == updated.id {
+            currentPreset = updated
+            syncNDIHUDBurnIn()
+        }
+        libraryRevision &+= 1
+    }
+
+    private func applyLibrarySnapshot(_ snapshot: PresetLibrarySnapshot, force: Bool = false) {
+        if !force && snapshot.generation < lastAppliedLibraryGeneration {
+            return
+        }
+        lastAppliedLibraryGeneration = max(lastAppliedLibraryGeneration, snapshot.generation)
+        presets = snapshot.presets
+        presetCount = snapshot.presets.count
+        favoritesCount = snapshot.favoritesCount
+        folders = snapshot.folders
+        folderSummaries = snapshot.folderSummaries
+        userPresetFolders = snapshot.userFolders
+        userPresetFolderInfos = snapshot.userFolderInfos
+        playlists = snapshot.playlists
+        playlistPlayableCounts = snapshot.playlistPlayableCounts
+        activePlaylistId = snapshot.activePlaylistId
+        availableTags = snapshot.availableTags
+        currentPreset = snapshot.currentPreset
+        libraryRevision &+= 1
+        syncNDIHUDBurnIn()
+        if snapshot.playlists != lastBroadcastPlaylists {
+            lastBroadcastPlaylists = snapshot.playlists
+            broadcastWebSocketEvent(.playlistsUpdated(snapshot.playlists))
+        }
+    }
+
     public func rescanPresets() {
         _ = presetManager.rescan()
-        syncPresetLibraryState()
+        applyLibrarySnapshot(presetManager.librarySnapshot(), force: true)
+    }
+
+    public func rescanPresetsAsync() {
+        guard !isRescanningPresets else { return }
+        isRescanningPresets = true
+        let manager = presetManager
+        Task.detached(priority: .userInitiated) { [weak self] in
+            _ = manager.rescan()
+            let snapshot = manager.librarySnapshot()
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.isRescanningPresets = false
+                self.applyLibrarySnapshot(snapshot)
+            }
+        }
     }
 
     public func addPresetFolder() {
@@ -630,23 +705,47 @@ public final class AcidScopeAppController {
         panel.allowsMultipleSelection = false
         panel.prompt = "Add Preset Folder"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        Task {
+        isRescanningPresets = true
+        let manager = presetManager
+        Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                _ = try await presetManager.addUserFolder(url)
-                syncPresetLibraryState()
+                _ = try await manager.addUserFolder(url)
+                let snapshot = manager.librarySnapshot()
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.isRescanningPresets = false
+                    self.applyLibrarySnapshot(snapshot)
+                }
             } catch {
-                lastError = "Failed to add folder: \(error)"
+                let message = "Failed to add folder: \(error)"
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.isRescanningPresets = false
+                    self.lastError = message
+                }
             }
         }
     }
 
     public func removePresetFolder(_ url: URL) {
-        Task {
+        isRescanningPresets = true
+        let manager = presetManager
+        Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                _ = try await presetManager.removeUserFolder(url)
-                syncPresetLibraryState()
+                _ = try await manager.removeUserFolder(url)
+                let snapshot = manager.librarySnapshot()
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.isRescanningPresets = false
+                    self.applyLibrarySnapshot(snapshot)
+                }
             } catch {
-                lastError = "Failed to remove folder: \(error)"
+                let message = "Failed to remove folder: \(error)"
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.isRescanningPresets = false
+                    self.lastError = message
+                }
             }
         }
     }
@@ -662,11 +761,14 @@ public final class AcidScopeAppController {
         }
         guard let selected = presetManager.select(id: id) else {
             if updateActivePlaylist {
-                syncPresetLibraryState()
+                syncPlaylistState()
             }
             return
         }
-        syncPresetLibraryState()
+        if updateActivePlaylist {
+            syncPlaylistState()
+        }
+        syncCurrentPresetState()
         renderCoordinator?.loadPreset(at: selected.url.path, transition: transition)
         triggerHUDToast()
         broadcastPresetChanged(transition: transition)
@@ -674,7 +776,7 @@ public final class AcidScopeAppController {
 
     public func nextPreset(transition: TransitionType = .soft) {
         guard let selected = presetManager.next() else { return }
-        syncPresetLibraryState()
+        syncCurrentPresetState()
         renderCoordinator?.loadPreset(at: selected.url.path, transition: transition)
         triggerHUDToast()
         broadcastPresetChanged(transition: transition)
@@ -682,7 +784,7 @@ public final class AcidScopeAppController {
 
     public func previousPreset(transition: TransitionType = .soft) {
         guard let selected = presetManager.previous() else { return }
-        syncPresetLibraryState()
+        syncCurrentPresetState()
         renderCoordinator?.loadPreset(at: selected.url.path, transition: transition)
         triggerHUDToast()
         broadcastPresetChanged(transition: transition)
@@ -690,7 +792,7 @@ public final class AcidScopeAppController {
 
     public func randomPreset(favoritesOnly: Bool = false, transition: TransitionType = .soft) {
         guard let selected = presetManager.random(favoritesOnly: favoritesOnly) else { return }
-        syncPresetLibraryState()
+        syncCurrentPresetState()
         renderCoordinator?.loadPreset(at: selected.url.path, transition: transition)
         triggerHUDToast()
         broadcastPresetChanged(transition: transition)
@@ -698,60 +800,60 @@ public final class AcidScopeAppController {
 
     public func toggleFavorite(id: String? = nil) {
         guard let targetId = id ?? currentPreset?.id,
-              presetManager.toggleFavorite(id: targetId) != nil else { return }
-        syncPresetLibraryState()
+              let updated = presetManager.toggleFavorite(id: targetId) else { return }
+        syncSinglePresetMutation(updated, tagsChanged: true, quarantineChanged: false)
         if targetId == currentPreset?.id {
             broadcastWebSocketEvent(.stateSnapshot(currentSnapshot()))
         }
     }
 
     public func unquarantinePreset(id: String) {
-        _ = presetManager.unquarantine(id: id)
-        syncPresetLibraryState()
+        guard let updated = presetManager.unquarantine(id: id) else { return }
+        syncSinglePresetMutation(updated, tagsChanged: false, quarantineChanged: true)
     }
 
     @discardableResult
     public func createPlaylist(name: String, presetIds: [String] = []) -> PresetPlaylist? {
         guard let created = presetManager.createPlaylist(name: name, presetIds: presetIds) else { return nil }
-        syncPresetLibraryState()
+        syncPlaylistState()
         return created
     }
 
     public func renamePlaylist(id: String, name: String) {
         guard presetManager.renamePlaylist(id: id, name: name) != nil else { return }
-        syncPresetLibraryState()
+        syncPlaylistState()
     }
 
     @discardableResult
     public func duplicatePlaylist(id: String) -> PresetPlaylist? {
         guard let copy = presetManager.duplicatePlaylist(id: id) else { return nil }
-        syncPresetLibraryState()
+        syncPlaylistState()
         return copy
     }
 
     public func deletePlaylist(id: String) {
         guard presetManager.deletePlaylist(id: id) else { return }
-        syncPresetLibraryState()
+        syncPlaylistState()
     }
 
     public func addPresets(_ presetIds: [String], toPlaylist playlistId: String) {
         guard presetManager.addPresets(presetIds, toPlaylist: playlistId) != nil else { return }
-        syncPresetLibraryState()
+        syncPlaylistState()
     }
 
     public func removePresets(_ presetIds: [String], fromPlaylist playlistId: String) {
         guard presetManager.removePresets(presetIds, fromPlaylist: playlistId) != nil else { return }
-        syncPresetLibraryState()
+        syncPlaylistState()
     }
 
     public func setPlaylistPresets(playlistId: String, presetIds: [String]) {
         guard presetManager.setPlaylistPresets(playlistId: playlistId, presetIds: presetIds) != nil else { return }
-        syncPresetLibraryState()
+        syncPlaylistState()
     }
 
     public func movePresets(inPlaylist playlistId: String, fromOffsets: IndexSet, toOffset: Int) {
         guard presetManager.movePresets(inPlaylist: playlistId, fromOffsets: fromOffsets, toOffset: toOffset) != nil else { return }
-        syncPresetLibraryState()
+        syncPlaylistState()
     }
 
     public func moveVisiblePresets(
@@ -766,17 +868,17 @@ public final class AcidScopeAppController {
             fromOffsets: fromOffsets,
             toOffset: toOffset
         ) != nil else { return }
-        syncPresetLibraryState()
+        syncPlaylistState()
     }
 
     public func movePlaylists(fromOffsets: IndexSet, toOffset: Int) {
         guard presetManager.movePlaylists(fromOffsets: fromOffsets, toOffset: toOffset) else { return }
-        syncPresetLibraryState()
+        syncPlaylistState()
     }
 
     public func activatePlaylist(id: String?, loadIfNeeded: Bool = true, transition: TransitionType = .soft) {
         guard presetManager.setActivePlaylist(id: id) else { return }
-        syncPresetLibraryState()
+        syncPlaylistState()
         triggerHUDToast()
         var loadedNext = false
         if loadIfNeeded,
@@ -794,28 +896,28 @@ public final class AcidScopeAppController {
     }
 
     public func setTags(_ tags: [String], for presetId: String) {
-        guard presetManager.setTags(tags, for: presetId) != nil else { return }
-        syncPresetLibraryState()
+        guard let updated = presetManager.setTags(tags, for: presetId) else { return }
+        syncSinglePresetMutation(updated, tagsChanged: true, quarantineChanged: false)
     }
 
     public func addTag(_ tag: String, to presetId: String) {
-        guard presetManager.addTag(tag, to: presetId) != nil else { return }
-        syncPresetLibraryState()
+        guard let updated = presetManager.addTag(tag, to: presetId) else { return }
+        syncSinglePresetMutation(updated, tagsChanged: true, quarantineChanged: false)
     }
 
     public func removeTag(_ tag: String, from presetId: String) {
-        guard presetManager.removeTag(tag, from: presetId) != nil else { return }
-        syncPresetLibraryState()
+        guard let updated = presetManager.removeTag(tag, from: presetId) else { return }
+        syncSinglePresetMutation(updated, tagsChanged: true, quarantineChanged: false)
     }
 
     public func renameTag(from oldTag: String, to newTag: String) {
         guard presetManager.renameTag(from: oldTag, to: newTag) > 0 else { return }
-        syncPresetLibraryState()
+        applyLibrarySnapshot(presetManager.librarySnapshot(), force: true)
     }
 
     public func deleteTag(_ tag: String) {
         guard presetManager.deleteTag(tag) > 0 else { return }
-        syncPresetLibraryState()
+        applyLibrarySnapshot(presetManager.librarySnapshot(), force: true)
     }
 
     // MARK: - Playback
@@ -1937,7 +2039,7 @@ public final class AcidScopeAppController {
                         throw ControlAPIError.notFound("No matching presets found.")
                     }
                     let transition = request.transition ?? .soft
-                    self.syncPresetLibraryState()
+                    self.syncCurrentPresetState()
                     self.renderCoordinator?.loadPreset(at: selected.url.path, transition: transition)
                     self.triggerHUDToast()
                     self.broadcastPresetChanged(transition: transition)
@@ -2101,10 +2203,12 @@ public final class AcidScopeAppController {
             }
         }
 
+        let manager = presetManager
         presetManager.onLibraryChanged = { [weak self] _ in
+            let snapshot = manager.librarySnapshot()
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.syncPresetLibraryState()
+                self.applyLibrarySnapshot(snapshot)
             }
         }
 
@@ -2130,8 +2234,9 @@ public final class AcidScopeAppController {
             Self.logger.error("Preset switch failed for '\(filename, privacy: .public)': \(message, privacy: .public)")
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.presetManager.quarantine(pathOrId: filename, reason: message)
-                self.syncPresetLibraryState()
+                if let updated = self.presetManager.quarantine(pathOrId: filename, reason: message) {
+                    self.syncSinglePresetMutation(updated, tagsChanged: false, quarantineChanged: true)
+                }
                 self.nextPreset(transition: .hard)
             }
         }

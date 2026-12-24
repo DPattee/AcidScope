@@ -597,4 +597,103 @@ struct AppControllerSettingsTests {
         #expect(controller.folderSummaries.isEmpty)
         #expect(controller.userPresetFolderInfos.isEmpty)
     }
+
+    @Test func presetSwitchingDoesNotBumpLibraryRevisionAndMutationsUpdateCounts() async throws {
+        let suiteName = "com.acidscope.tests.presetsync.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            Issue.record("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("acidscope-ctrl-sync-\(UUID().uuidString)", isDirectory: true)
+        let presetsDir = tempRoot.appendingPathComponent("Presets", isDirectory: true)
+        let storeURL = tempRoot.appendingPathComponent("preset-library.json")
+        try FileManager.default.createDirectory(at: presetsDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let repoPresets = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("ThirdParty/Presets", isDirectory: true)
+        let sample = try Data(contentsOf: repoPresets.appendingPathComponent("AcidScope - Neon Oscilloscope.milk"))
+        try sample.write(to: presetsDir.appendingPathComponent("Alpha - One.milk"))
+        try sample.write(to: presetsDir.appendingPathComponent("Beta - Two.milk"))
+        try sample.write(to: presetsDir.appendingPathComponent("Gamma - Three.milk"))
+
+        let controller = AcidScopeAppController(
+            userDefaults: defaults,
+            presetStoreURL: storeURL,
+            autoStartControlServer: false
+        )
+        defer { controller.shutdown() }
+
+        _ = try await controller.presetManager.addUserFolder(presetsDir)
+        controller.rescanPresets()
+
+        #expect(controller.presetCount == 3)
+        #expect(controller.presets.count == 3)
+        #expect(controller.favoritesCount == 0)
+
+        let p0 = controller.presets[0]
+        let p1 = controller.presets[1]
+        let revBeforeSwitch = controller.libraryRevision
+
+        controller.selectPreset(id: p0.id)
+        #expect(controller.currentPreset?.id == p0.id)
+        #expect(controller.libraryRevision == revBeforeSwitch)
+
+        controller.nextPreset()
+        #expect(controller.currentPreset?.id == p1.id)
+        #expect(controller.libraryRevision == revBeforeSwitch)
+
+        controller.previousPreset()
+        #expect(controller.currentPreset?.id == p0.id)
+        #expect(controller.libraryRevision == revBeforeSwitch)
+
+        controller.randomPreset()
+        #expect(controller.currentPreset != nil)
+        #expect(controller.libraryRevision == revBeforeSwitch)
+
+        // Single-preset mutations bump libraryRevision and update cached counts/tags in place
+        let revBeforeFav = controller.libraryRevision
+        controller.toggleFavorite(id: p0.id)
+        #expect(controller.libraryRevision == revBeforeFav + 1)
+        #expect(controller.favoritesCount == 1)
+        #expect(controller.presets[0].isFavorite == true)
+        #expect(controller.availableTags.contains { $0.tag == PresetManager.favoriteTag && $0.count == 1 })
+
+        let revBeforeTag = controller.libraryRevision
+        controller.addTag("ambient", to: p1.id)
+        #expect(controller.libraryRevision == revBeforeTag + 1)
+        #expect(controller.presets[1].tags.contains("ambient"))
+        #expect(controller.availableTags.contains { $0.tag == "ambient" && $0.count == 1 })
+
+        controller.removeTag("ambient", from: p1.id)
+        #expect(!controller.presets[1].tags.contains("ambient"))
+        #expect(!controller.availableTags.contains { $0.tag == "ambient" })
+
+        // Playlist counts update on quarantine/unquarantine
+        let pl = try #require(controller.createPlaylist(name: "Live", presetIds: [p0.id, p1.id]))
+        #expect(controller.playlistPlayableCounts[pl.id] == 2)
+        _ = controller.presetManager.quarantine(pathOrId: p1.id, reason: "compile error")
+        controller.unquarantinePreset(id: p1.id)
+        #expect(controller.playlistPlayableCounts[pl.id] == 2)
+        #expect(controller.presets[1].isQuarantined == false)
+
+        // Async rescan picks up newly added file
+        try sample.write(to: presetsDir.appendingPathComponent("Delta - Four.milk"))
+        controller.rescanPresetsAsync()
+        let deadline = Date().addingTimeInterval(3.0)
+        while controller.presetCount < 4 && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(controller.presetCount == 4)
+        #expect(controller.presets.count == 4)
+        #expect(controller.isRescanningPresets == false)
+    }
 }

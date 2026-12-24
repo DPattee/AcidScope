@@ -46,9 +46,35 @@ public final class PresetFileWatcher: @unchecked Sendable {
                 copyDescription: nil
             )
 
-            let callback: FSEventStreamCallback = { _, info, _, _, _, _ in
+            let callback: FSEventStreamCallback = { _, info, numEvents, eventPaths, eventFlags, _ in
                 guard let info else { return }
                 let watcher = Unmanaged<PresetFileWatcher>.fromOpaque(info).takeUnretainedValue()
+                let paths = Unmanaged<CFArray>.fromOpaque(eventPaths).takeUnretainedValue() as NSArray
+                let relevantFlags = FSEventStreamEventFlags(
+                    kFSEventStreamEventFlagMustScanSubDirs
+                    | kFSEventStreamEventFlagUserDropped
+                    | kFSEventStreamEventFlagKernelDropped
+                    | kFSEventStreamEventFlagRootChanged
+                    | kFSEventStreamEventFlagMount
+                    | kFSEventStreamEventFlagUnmount
+                    | kFSEventStreamEventFlagItemIsDir
+                    | kFSEventStreamEventFlagItemRenamed
+                )
+                let count = min(numEvents, paths.count)
+                var shouldRescan = false
+                for index in 0..<count {
+                    let flags = eventFlags[index]
+                    if (flags & relevantFlags) != 0 {
+                        shouldRescan = true
+                        break
+                    }
+                    if let path = paths[index] as? String,
+                       path.lowercased().hasSuffix(".milk") {
+                        shouldRescan = true
+                        break
+                    }
+                }
+                guard shouldRescan else { return }
                 watcher.scheduleDebouncedCallback()
             }
 
