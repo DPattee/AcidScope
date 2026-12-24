@@ -14,7 +14,28 @@
 
 ## Status
 
-Phases 0–4 implemented on `main`: core MilkDrop engine, native system/per-app audio capture, NDI audio/video I/O with headless menu-bar mode, and LAN REST/WebSocket Control Plane with Bonjour discovery and PIN/QR Bearer auth. Phases 5–10 (CLI, macOS Widgets, release packaging & Sparkle auto-updater, Stream Deck plugin, iOS Companion, and Homebrew distribution) are upcoming.
+Phases 0–5 implemented on `main`: core MilkDrop engine, native system/per-app audio capture, NDI audio/video I/O with headless menu-bar mode, LAN REST/WebSocket Control Plane with Bonjour discovery and PIN/QR Bearer auth, and the cross-platform `acidscope` CLI (macOS, Linux, and Windows) with bundled macOS completions, Homebrew formula, and release CI matrix. Phases 6–10 (macOS Widgets, release packaging & Sparkle auto-updater, Stream Deck plugin, iOS Companion, and Homebrew distribution) are upcoming.
+
+## CLI Quickstart (`acidscope`)
+
+Build from source inside `Apps/AcidScopeCLI`:
+
+```bash
+swift build -c release --package-path Apps/AcidScopeCLI
+```
+
+Common commands (defaults to `http://127.0.0.1:8765` with automatic local token loading on macOS):
+
+```bash
+acidscope discover
+acidscope pair --host 192.168.1.42:8765 --pin 482910
+acidscope status
+acidscope preset list --fav
+acidscope preset next --hard
+acidscope visualizer start --local --ndi
+acidscope watch --levels --json
+acidscope snapshot --width 480 -o preview.jpg
+```
 
 ## Licenses & Trademarks
 

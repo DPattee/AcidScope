@@ -105,6 +105,10 @@ targets:
           cp -f "$PM_LICENSE" "$LICENSES_DIR/libprojectM-LGPL-2.1.txt"
           cp -f "$NDI_NOTICE" "$LICENSES_DIR/NDI-NOTICE.txt"
         basedOnDependencyAnalysis: false
+      - name: Bundle CLI and Completions
+        script: |
+          "${SRCROOT}/Scripts/bundle-cli.sh"
+        basedOnDependencyAnalysis: false
       - name: Stamp Build Version
         script: |
           "${SRCROOT}/Scripts/stamp-build-version.sh"
