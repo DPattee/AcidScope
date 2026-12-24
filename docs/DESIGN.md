@@ -486,8 +486,8 @@ All JSON payloads use `camelCase`, ISO-8601 timestamps, and standard HTTP status
      - *Presets* (instant search, playlists, tags, favorites filter, folders, double-click to soft-cut, option-click to hard-cut)
      - *Inputs* (Audio Filters with Gain / AGC / Mute / Bass-Mid-Treble sensitivity sliders + unified tabbed picker for System Audio, Running Apps, Input Devices, and NDI Audio Sources)
      - *Outputs* (unified tabbed picker for Local Display + Fullscreen/Borderless controls and NDI Output with live receiver count & bandwidth estimate, plus collapsible Engine Tuning)
-     - *Network* (NDI Network status, live discovered LAN source count, NDI Discovery Settings for Groups & Extra IPs, and Remote Control API status / Phase 4 QR Code + 6-digit PIN pairing)
-     - *Settings* (Color Scheme theme cards and Dark / Light / System appearance picker)
+     - *Network* (NDI Network status, live discovered LAN source count, NDI Discovery Settings for Groups & Extra IPs, and Remote Control API settings, Bonjour status, QR Code + 6-digit PIN pairing, and Paired Clients management)
+     - *Settings* (Color Scheme theme cards, Dark / Light / System appearance picker, and Preset Folders management sheet)
   2. **Visualizer Window:** Independent borderless/fullscreen-capable window hosting `MTKView` + Retro HUD. Full keyboard controls: `Space` (lock preset), `Right/Left` (next/prev), `R` (random), `F` (fullscreen), `H` (cycle HUD), `L` (favorite), `M` (mute), `P` (pause/resume), `N` (toggle NDI send, Phase 3), `Esc` (exit fullscreen).
   3. **Menu Bar Extra (`MenuBarExtra`):** Persistent minimal static template waveform icon (`MenuBarStatusIcon`) whose dropdown displays live status (idle / control preview / local / NDI standby or active + receiver count), current preset & active playlist, quick transport controls, audio source switcher, color scheme menu, "Show Controls / Show Visualizer", and NDI Output toggle. Enables true **headless NDI-only operation** when all windows are closed.
 
@@ -733,7 +733,7 @@ AcidScope uses a **trunk-based workflow with short-lived branches off `main`** (
   - Switching between System Audio, a specific App Tap, and a Microphone input works seamlessly at runtime with zero HAL device leaks (verify via Audio MIDI Setup / Core Audio device list that private aggregate devices are destroyed on switch/quit).
   - Denying permission triggers the silence detector and clear remediation prompt.
 
-### Phase 3: NDI Audio Receive & NDI Video Send Pipeline
+### Phase 3: NDI Audio Receive & NDI Video Send Pipeline *(Merged into `main`)*
 - **Goal:** Full bidirectional NDI support plus headless menu-bar NDI-only operation and simultaneous local + NDI output.
 - **Vertical Slices (Recommended Branches):**
   - **Slice 3A — `feat/ndi-audio-receive`:**
@@ -753,7 +753,7 @@ AcidScope uses a **trunk-based workflow with short-lived branches off `main`** (
   - Receive audio from **NDI Test Patterns** or another NDI audio source (installed locally in `/Applications/NDI Test Patterns.app`) and confirm reactive visualization.
   - Stream AcidScope video to **NDI Video Monitor** (`/Applications/NDI Video Monitor.app`) at `1920x1080@60` in both simultaneous (local + NDI) and headless (window closed, NDI-only) modes with correct orientation (not upside-down), accurate Rec.709 colors, and steady 60 fps.
 
-### Phase 4: Control Plane API, WebSocket, Bonjour & Security
+### Phase 4: Control Plane API, WebSocket, Bonjour & Security *(Merged into `main`)*
 - **Goal:** Expose every AcidScope setting and action over an authenticated, auto-discoverable LAN REST + WebSocket API.
 - **Vertical Slices (Recommended Branches):** *(May also ship as a single `phase-4/control-api` branch, though 2 slices keep PRs smaller.)*
   - **Slice 4A — `feat/control-api-core`:**
@@ -823,7 +823,7 @@ AcidScope uses a **trunk-based workflow with short-lived branches off `main`** (
 | Metric | Target Budget | Measurement Method |
 | :--- | :--- | :--- |
 | **Render Frame Rate** | Sustained **60 fps** at `1920x1080` (simultaneous Local + NDI) | In-app metrics + Metal GPU frame counter |
-| **Total GPU Frame Time** | **< 10 ms** (projectM GL render + Metal display + UYVY compute) | `MTLCommandBuffer.gpuEndTime - gpuStartTime` + GL timer query *(Phase 1–2 `RenderCoordinator` reports wall-clock `renderNextSlot()` time including `glClientWaitSync`)* |
+| **Total GPU Frame Time** | **< 10 ms** (projectM GL render + Metal display + UYVY compute) | `MTLCommandBuffer.gpuEndTime - gpuStartTime` + GL timer query *(Current `RenderCoordinator` reports wall-clock `renderNextSlot()` time including `glFinish()`)* |
 | **CPU Utilization** | **< 25%** of 1 performance core at 1080p60 (no CPU pixel copies) | Instruments Time Profiler |
 | **Audio Callback Jitter** | **0 allocations, 0 locks** on IOProc / NDI audio thread | Instruments System Trace + code audit |
 | **NDI Video Glass-to-Glass** | **< 100 ms** on wired Gigabit LAN (`UYVY`) | Timestamp HUD captured in NDI Video Monitor |
