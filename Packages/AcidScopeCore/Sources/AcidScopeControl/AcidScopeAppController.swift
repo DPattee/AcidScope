@@ -212,6 +212,8 @@ public final class AcidScopeAppController {
 
     private let userDefaults: UserDefaults
     private let autoStartControlServer: Bool
+    private let launchAtLoginProvider: any LaunchAtLoginProvider
+    private var didBecomeActiveObserver: NSObjectProtocol?
     private var isRestoringSettings = false
     private var savedAudioSource: (type: AudioSourceType, identifier: String?, displayName: String?, channelOffset: Int)?
     private enum NDIActivityMode: Equatable {
@@ -341,6 +343,13 @@ public final class AcidScopeAppController {
         return "~/.config/acidscope/local.token"
     }
 
+    // Launch at Login (SMAppService.mainApp)
+    public private(set) var launchAtLoginStatus: LaunchAtLoginStatus = .notRegistered
+    public private(set) var launchAtLoginError: String?
+    public var isLaunchAtLoginEnabled: Bool {
+        launchAtLoginStatus.isEnabled
+    }
+
     public var apiDisplayHost: String {
         remoteControlSettings.localhostOnly ? "127.0.0.1" : LocalNetworkAddressResolver.primaryLANIPv4()
     }
@@ -367,11 +376,14 @@ public final class AcidScopeAppController {
         presetStoreURL: URL = PresetStore.defaultStoreURL(),
         autoStartControlServer: Bool = true,
         authStorageURL: URL? = nil,
-        tokenStore: (any LocalAuthTokenStore)? = nil
+        tokenStore: (any LocalAuthTokenStore)? = nil,
+        launchAtLoginProvider: any LaunchAtLoginProvider = SystemLaunchAtLoginProvider()
     ) {
         self.userDefaults = userDefaults
         self.autoStartControlServer = autoStartControlServer
         self.tokenStore = tokenStore ?? FileLocalAuthTokenStore()
+        self.launchAtLoginProvider = launchAtLoginProvider
+        self.launchAtLoginStatus = launchAtLoginProvider.status()
         self.isRestoringSettings = true
 
         let resolvedServerId: String
@@ -595,6 +607,8 @@ public final class AcidScopeAppController {
             }
         }
 
+        refreshLaunchAtLoginStatus()
+
         NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
             object: nil,
@@ -604,9 +618,23 @@ public final class AcidScopeAppController {
                 self?.refreshDisplays()
             }
         }
+
+        didBecomeActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshLaunchAtLoginStatus()
+            }
+        }
     }
 
     public func shutdown() {
+        if let observer = didBecomeActiveObserver {
+            NotificationCenter.default.removeObserver(observer)
+            didBecomeActiveObserver = nil
+        }
         hudHideTask?.cancel()
         ndiHUDHideTask?.cancel()
         resizeDebounceTask?.cancel()
@@ -1979,6 +2007,41 @@ public final class AcidScopeAppController {
             port: port,
             pin: active.pin
         )
+    }
+
+    // MARK: - Launch at Login
+
+    public func refreshLaunchAtLoginStatus() {
+        let updated = launchAtLoginProvider.status()
+        launchAtLoginStatus = updated
+        if updated == .enabled || updated == .notRegistered {
+            launchAtLoginError = nil
+        }
+    }
+
+    public func setLaunchAtLoginEnabled(_ enabled: Bool) {
+        launchAtLoginError = nil
+        do {
+            if enabled {
+                try launchAtLoginProvider.register()
+            } else {
+                try launchAtLoginProvider.unregister()
+            }
+            launchAtLoginStatus = launchAtLoginProvider.status()
+        } catch {
+            let updated = launchAtLoginProvider.status()
+            launchAtLoginStatus = updated
+            if enabled && updated == .requiresApproval {
+                launchAtLoginError = nil
+            } else {
+                launchAtLoginError = error.localizedDescription
+                Self.logger.error("Failed to update Launch at Login (enabled=\(enabled, privacy: .public)): \(error.localizedDescription, privacy: .public)")
+            }
+        }
+    }
+
+    public func openLoginItemsSettings() {
+        launchAtLoginProvider.openSystemSettings()
     }
 
     private func broadcastWebSocketEvent(_ event: WebSocketEvent) {
