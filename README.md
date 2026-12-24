@@ -14,7 +14,7 @@
 
 ## Status
 
-Phases 0–4 implemented on `main`: core MilkDrop engine, native system/per-app audio capture, NDI audio/video I/O with headless menu-bar mode, and LAN REST/WebSocket Control Plane with Bonjour discovery and PIN/QR Bearer auth. Phases 5–7 (CLI, macOS Widgets, iOS Companion, and release packaging) are upcoming.
+Phases 0–4 implemented on `main`: core MilkDrop engine, native system/per-app audio capture, NDI audio/video I/O with headless menu-bar mode, and LAN REST/WebSocket Control Plane with Bonjour discovery and PIN/QR Bearer auth. Phases 5–10 (CLI, macOS Widgets, release packaging & Sparkle auto-updater, Stream Deck plugin, iOS Companion, and Homebrew distribution) are upcoming.
 
 ## Licenses & Trademarks
 

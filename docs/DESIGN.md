@@ -23,11 +23,12 @@
    - **Simultaneous Local + NDI Output:** Renders once on the GPU and fans out zero-copy to both local Metal display and NDI video send.
 4. **Unified Remote Control Plane:**
    - Embedded **HTTP REST + WebSocket API** advertised over LAN via **Bonjour (`_acidscope._tcp`)** with **6-digit PIN / QR pairing** and revocable **Bearer tokens**.
-   - Drives four first-class clients sharing a single Swift protocol package:
+   - Drives five first-class clients over the shared API contract (four Apple/CLI clients sharing `AcidScopeProtocol`, plus the Stream Deck plugin targeting the same REST + WebSocket API):
      1. Native **macOS App** (Control Window + Visualizer Window + Menu Bar Extra)
      2. **Cross-Platform Command-Line Interface** (`acidscope` for macOS, Linux, and Windows)
      3. **macOS Desktop Widgets** (`WidgetKit` with interactive `AppIntent` controls)
-     4. **iOS Companion App** (SwiftUI remote control with Bonjour discovery & live preview)
+     4. **Elgato Stream Deck Plugin** (native Stream Deck SDK plugin for hardware keys & dials over local/LAN REST + WebSocket)
+     5. **iOS Companion App** (SwiftUI remote control with Bonjour discovery & live preview)
 
 ---
 
@@ -69,6 +70,7 @@ flowchart LR
         MACUI["macOS App UI & Menu Bar"]
         CLI["acidscope CLI"]
         WIDGET["macOS WidgetKit Extension"]
+        SD["Elgato Stream Deck Plugin"]
         IOSAPP["iOS Companion App"]
     end
 
@@ -94,6 +96,7 @@ flowchart LR
 
     MACUI <--> STATE
     CLI <-->|"REST / WS"| API
+    SD <-->|"REST / WS"| API
     IOSAPP <-->|"LAN REST / WS"| API
     WIDGET <-->|"Loopback REST + App Group"| API
     AG --> WIDGET
@@ -254,6 +257,9 @@ AcidScope/
 │       ├── AcidScopeiOSApp.swift
 │       ├── Discovery/                    # NWBrowser for _acidscope._tcp + QRCodeScanner + KeychainStore
 │       └── Views/                        # RemoteDeckView, PresetLibraryView, AudioVideoSheet, HostPickerView
+├── Plugins/
+│   └── StreamDeck/                       # Elgato Stream Deck SDK v2 plugin (TypeScript / Node.js, macOS + Windows)
+│       └── com.acidscope.streamdeck.sdPlugin/
 └── Tests/
     ├── AcidScopeProtocolTests/           # Codable round-trip, API client mock tests
     ├── AcidScopeCoreTests/               # SPSC ring buffer stress tests, Preset indexing, API endpoint/WS integration tests
@@ -562,6 +568,20 @@ acidscope snapshot [--width <px>] -o preview.jpg # Saves current visual frame th
 
 ---
 
+### 5.10 Elgato Stream Deck Plugin (`com.acidscope.streamdeck.sdPlugin`)
+
+- **SDK & Runtime:** Official Elgato Stream Deck SDK v2 (`@elgato/streamdeck`, TypeScript / Node.js, Stream Deck 6.5+, cross-platform macOS & Windows) communicating directly with AcidScope's `/api/v1/*` REST endpoints and `/api/v1/ws` WebSocket events.
+- **Connection & Auth:**
+  - Defaults to local `http://127.0.0.1:8765` (auto-reading `~/.config/acidscope/local.token` on macOS).
+  - Supports remote LAN hosts via Property Inspector configuration (`host:port` + 6-digit PIN pairing, storing the issued Bearer token in Stream Deck global settings with automatic WebSocket reconnect and backoff).
+- **Actions (Keys & Stream Deck+ Dials):**
+  - *Preset Control:* Next, Previous, Random (with optional Favorite / Tag / Playlist filter and soft/hard cut toggle), Select Specific Preset, Toggle Preset Lock (live state), and Live Now-Playing Preset key (preset title + optional throttled `/api/v1/snapshot.jpg` thumbnail).
+  - *Playback & Audio:* Play/Pause toggle, Mute/Unmute toggle (live state), and Beat Sensitivity / Preset Duration dials & steppers (Stream Deck+ rotary encoders with live touch-strip feedback).
+  - *Output Control:* Start/Stop Visualizer, Toggle Local Output, and Toggle NDI Output (with live active state + receiver-count badge).
+- **Property Inspector & Packaging:** HTML/JS Property Inspector for global host/PIN pairing, connection status, and per-action settings; packaged via `streamdeck pack` as a distributable `.streamDeckPlugin` archive.
+
+---
+
 ## 6. Dependencies, Licensing & Environment Setup
 
 ### 6.1 External Dependencies & Licensing Notes
@@ -576,6 +596,7 @@ acidscope snapshot [--width <px>] -o preview.jpg # Saves current visual frame th
 | **Swift Synchronization** | Built-in Swift 6 stdlib (`Synchronization`) | Apache-2.0 | Lock-free `Atomic` / `Mutex` primitives for the SPSC ring buffer and thread-safe state (replaces external `swift-atomics`). |
 | **XcodeGen** | Homebrew (`xcodegen`) | MIT | Generates `.xcodeproj` from `project.yml`. |
 | **Sparkle 2** | SwiftPM (`sparkle-project/Sparkle`, `2.x`) | MIT | In-app auto-updater for Profile A (non-sandboxed direct macOS builds) with EdDSA-signed appcast updates. Excluded from Profile B (Mac App Store). |
+| **Elgato Stream Deck SDK** | `@elgato/streamdeck` `2.x` | MIT | Powers the cross-platform TypeScript/Node.js Stream Deck plugin (`Plugins/StreamDeck/`). |
 
 ### 6.2 Developer Machine Prerequisites (macOS 15 Apple Silicon)
 
@@ -650,7 +671,7 @@ AcidScope uses a **trunk-based workflow with short-lived branches off `main`** (
 
 | Branch Type | Naming Pattern | When to Use |
 | :--- | :--- | :--- |
-| **Phase / Vertical Slice** | `phase-<N>/<topic>` or `feat/<topic>` | Implementing a phase or an independently verifiable vertical slice (see Phases 3–7 below). |
+| **Phase / Vertical Slice** | `phase-<N>/<topic>` or `feat/<topic>` | Implementing a phase or an independently verifiable vertical slice (see Phases 3–10 below). |
 | **Bug Fix** | `fix/<topic>` | Targeted fixes (e.g., `fix/preset-quarantine-crash`, `fix/ndi-yflip`). |
 | **Experiment / Spike** | `spike/<topic>` | High-risk or throwaway R&D: benchmarking `GLsync` vs. `glFinish()`, prototyping Profile B (Sandboxed MAS) + `ScreenCaptureKit` fallback (§3.2–3.3), or testing an ANGLE/GLES3 swap inside `CProjectMBridge` (§8.2). |
 | **Build / CI / Packaging** | `chore/<topic>` | Changes to `project.yml`, `Scripts/`, CI workflows (`.github/workflows/`), or Homebrew/Scoop manifests. |
@@ -794,25 +815,57 @@ AcidScope uses a **trunk-based workflow with short-lived branches off `main`** (
   - Clicking Next, Lock, and NDI Toggle on the desktop widget updates the running AcidScope app within <300 ms and refreshes the widget state.
   - Widget gracefully displays an "AcidScope Not Running" state (with launch action) when the host app is closed.
 
-### Phase 7: iOS Companion App (`AcidScopeiOS`), Release Packaging, Sparkle Auto-Updater & Homebrew Distribution
-- **Goal:** Native iOS remote control app + production macOS Developer ID signing/notarization packaging + Sparkle 2 auto-updating + Homebrew Cask & Formula distribution.
+### Phase 7: Release Packaging & Sparkle Auto-Updater
+- **Goal:** Production macOS Developer ID signing/notarization packaging, Sparkle 2 auto-updating, and GitHub Releases publishing (macOS DMG, Sparkle `appcast.xml`, and cross-platform CLI archives).
 - **Vertical Slices (Recommended Branches):**
-  - **Slice 7A — `feat/ios-companion`:**
-    - *Deliverables:* `Apps/AcidScopeiOS` SwiftUI app with `NWBrowser` Bonjour discovery, QR scanner & 6-digit PIN pairing, Keychain token storage, multi-Mac switching, live WebSocket VU meters, throttled live preview, full preset browser, and audio/video/NDI controls.
-    - *Slice Verification:* iOS Simulator / physical iPhone on the same LAN discovers Mac via Bonjour, pairs via PIN/QR, receives real-time preset/meter updates over WebSocket, and controls presets, audio sources, and NDI output with <150 ms perceived latency.
-  - **Slice 7B — `feat/sparkle-updater`:**
+  - **Slice 7A — `feat/sparkle-updater`:**
     - *Deliverables:* **Sparkle 2 auto-updater integration** in `AcidScopeMac` (Profile A direct-distribution builds only; excluded from Profile B / MAS): add `Sparkle` SwiftPM package dependency to `project.yml` (`AcidScopeMac` target); configure `Info.plist` keys (`SUFeedURL`, `SUPublicEDKey`, `SUEnableAutomaticChecks`) and wire `SPUStandardUpdaterController` with a *"Check for Updates…"* menu item in the app menu / `MenuBarExtra` and an automatic-updates toggle in Settings; store the EdDSA private signing key securely in the developer Keychain / CI secret (never committed to git) and commit only the public key in `Info.plist`.
     - *Slice Verification:* Sparkle 2 end-to-end update test succeeds: installing an older signed build pointed at a test `appcast.xml`, clicking *"Check for Updates…"*, verifying the EdDSA signature, downloading, installing, and relaunching the newer version (with bundled `libndi.dylib`, `libprojectM`, widget extension, and `acidscope` CLI all updated cleanly).
-  - **Slice 7C — `chore/release-packaging-homebrew`:**
-    - *Deliverables:* `Scripts/package-dmg.sh` automating universal/arm64 release build, bundling the signed `acidscope` CLI (`Contents/MacOS/acidscope`) + completions (`Contents/Resources/Completions/`) inside `AcidScope.app`, `libndi.dylib` & `libprojectM.dylib` `@rpath` + Developer ID signing (including Sparkle framework/XPC components), Hardened Runtime verification, notarization, generating/updating the EdDSA-signed Sparkle `appcast.xml` via `generate_appcast`, and emitting the standalone `acidscope-cli-<version>-macos.tar.gz` release archive alongside the notarized `.dmg`; `Packaging/Homebrew/Casks/acidscope.rb` (`app "AcidScope.app"`, `binary "#{appdir}/AcidScope.app/Contents/MacOS/acidscope"`, completions, `depends_on macos: ">= :sequoia"`, and `zap trash:`) and multi-OS `Packaging/Homebrew/Formula/acidscope-cli.rb` (`on_macos` + `on_linux` blocks); optional `Packaging/Scoop/acidscope-cli.json` manifest for Windows CLI installs (`acidscope.exe`); `Scripts/release-homebrew.sh` automating SHA-256 checksum updates, `brew style` / `brew audit` checks, and tap publication (`homebrew-acidscope`); automated GitHub Releases publishing (via `.github/workflows/release-cli.yml` + `Scripts/package-dmg.sh`) for macOS DMG, Sparkle `appcast.xml`, Linux CLI tarballs (`x86_64`/`arm64`), and Windows CLI zip (`acidscope.exe`); optional verification report for Profile B (Sandboxed build configuration) confirming protocol isolation points.
-    - *Slice Verification:* Release `.app` passes `codesign --verify --deep --strict` and `spctl --assess`; `brew audit --cask --strict` and `brew audit --strict` pass on the Cask and Formula with zero errors; installing from a local Homebrew tap via `brew install --cask` installs `/Applications/AcidScope.app`, places `acidscope` on `$PATH` with working `acidscope --version` / `acidscope status`, and cleanly removes the app & symlink on `brew uninstall --cask`; cross-platform CLI release binaries (Linux tarball & Windows `acidscope.exe`) build cleanly in CI, pass unit tests, and control a running macOS AcidScope host over LAN (`status`, `preset next`, `watch`, `snapshot`).
+  - **Slice 7B — `chore/release-packaging`:**
+    - *Deliverables:* `Scripts/package-dmg.sh` automating universal/arm64 release build, bundling the signed `acidscope` CLI (`Contents/MacOS/acidscope`) + completions (`Contents/Resources/Completions/`) inside `AcidScope.app`, `libndi.dylib` & `libprojectM.dylib` `@rpath` + Developer ID signing (including Sparkle framework/XPC components), Hardened Runtime verification, notarization, generating/updating the EdDSA-signed Sparkle `appcast.xml` via `generate_appcast`, and emitting the standalone `acidscope-cli-<version>-macos.tar.gz` release archive alongside the notarized `.dmg`; optional `Packaging/Scoop/acidscope-cli.json` manifest for Windows CLI installs (`acidscope.exe`); automated GitHub Releases publishing (via `.github/workflows/release-cli.yml` + `Scripts/package-dmg.sh`) for macOS DMG, Sparkle `appcast.xml`, Linux CLI tarballs (`x86_64`/`arm64`), and Windows CLI zip (`acidscope.exe`); optional verification report for Profile B (Sandboxed build configuration) confirming protocol isolation points.
+    - *Slice Verification:* Release `.app` passes `codesign --verify --deep --strict` and `spctl --assess`; cross-platform CLI release binaries (Linux tarball & Windows `acidscope.exe`) build cleanly in CI, pass unit tests, and control a running macOS AcidScope host over LAN (`status`, `preset next`, `watch`, `snapshot`).
 - **Phase Verification Criteria (End-to-End):**
-  - iOS Simulator / physical iPhone on the same LAN discovers Mac via Bonjour, pairs via PIN/QR, receives real-time preset/meter updates over WebSocket, and controls presets, audio sources, and NDI output with <150 ms perceived latency.
   - Release `.app` passes `codesign --verify --deep --strict` and `spctl --assess`.
   - Sparkle 2 end-to-end update test succeeds: installing an older signed build pointed at a test `appcast.xml`, clicking *"Check for Updates…"*, verifying the EdDSA signature, downloading, installing, and relaunching the newer version (with bundled `libndi.dylib`, `libprojectM`, widget extension, and `acidscope` CLI all updated cleanly).
-  - `brew audit --cask --strict` and `brew audit --strict` pass on the Cask and Formula with zero errors.
-  - Installing from a local Homebrew tap via `brew install --cask` installs `/Applications/AcidScope.app`, places `acidscope` on `$PATH` with working `acidscope --version` / `acidscope status`, and cleanly removes the app & symlink on `brew uninstall --cask`.
   - Cross-platform CLI release binaries (Linux tarball & Windows `acidscope.exe`) build cleanly in CI, pass unit tests, and control a running macOS AcidScope host over LAN (`status`, `preset next`, `watch`, `snapshot`).
+
+### Phase 8: Elgato Stream Deck Plugin (`com.acidscope.streamdeck.sdPlugin`)
+- **Recommended Branch:** `phase-8/streamdeck-plugin` *(cohesive enough to ship as a single branch, or split into `feat/streamdeck-core` and `feat/streamdeck-dials-packaging`)*
+- **Goal:** Create a native Elgato Stream Deck plugin (macOS & Windows, Stream Deck 6.5+) for tactile hardware key and Stream Deck+ dial control with real-time WebSocket feedback over the AcidScope Control Plane API.
+- **Deliverables:**
+  - `Plugins/StreamDeck/` TypeScript / Node.js project using `@elgato/streamdeck`.
+  - Persistent REST + WebSocket client with zero-config localhost token auto-read on macOS, remote LAN 6-digit PIN pairing, Bearer token storage in global settings, and auto-reconnect.
+  - Key actions: Next / Prev / Random / Select Preset, Lock, Play/Pause, Mute, Start/Stop Visualizer, Toggle Local / NDI Output (with live receiver-count indicator), and Live Now-Playing Preset title/thumbnail key.
+  - Stream Deck+ dial actions: Beat Sensitivity and Preset Duration with live touch-strip feedback.
+  - Property Inspector UI for global host/PIN pairing, connection status, and per-action settings.
+  - `streamdeck pack` packaging script producing `.streamDeckPlugin`, plus automated unit/integration tests.
+- **Verification Criteria:**
+  - Automated tests pass for REST/WS client, reconnect, PIN pairing, and action state transitions.
+  - `streamdeck validate` and `streamdeck pack` pass with zero errors.
+  - Installed in Elgato Stream Deck app on macOS, keys and dials control a running AcidScope instance with <150 ms perceived latency and reflect external UI/CLI state changes in real time over WebSocket.
+
+### Phase 9: iOS Companion App (`AcidScopeiOS`)
+- **Recommended Branch:** `phase-9/ios-companion` *(moved from Phase 7)*
+- **Goal:** Native iOS 17+ SwiftUI remote control app for LAN discovery, pairing, live preview, and full remote control of AcidScope Macs.
+- **Deliverables:**
+  - `Apps/AcidScopeiOS` SwiftUI app sharing `AcidScopeProtocol`.
+  - `NWBrowser` Bonjour discovery for `_acidscope._tcp`, manual `host:port` entry, QR scanner & 6-digit PIN pairing, Keychain Bearer token storage, and multi-Mac switching.
+  - Live WebSocket VU meters, throttled `/api/v1/snapshot.jpg` live preview, full preset browser (Favorites, Tags, Playlists, soft/hard cut), and Outputs/Audio/NDI controls.
+- **Verification Criteria:**
+  - iOS Simulator / physical iPhone on the same LAN discovers Mac via Bonjour, pairs via PIN/QR, receives real-time preset/meter updates over WebSocket, and controls presets, audio sources, and NDI output with <150 ms perceived latency.
+  - Manual `host:port` entry, multi-Mac switching, and Keychain token persistence work reliably across app relaunches.
+
+### Phase 10: Homebrew Distribution
+- **Recommended Branch:** `phase-10/homebrew-distribution` *(moved from Phase 7)*
+- **Goal:** First-class Homebrew Cask (macOS desktop app + bundled CLI) and multi-OS Homebrew/Linuxbrew Formula (standalone CLI) distribution with automated tap release tooling.
+- **Deliverables:**
+  - `Packaging/Homebrew/Casks/acidscope.rb` (`app "AcidScope.app"`, `binary "#{appdir}/AcidScope.app/Contents/MacOS/acidscope"`, `zsh`/`bash`/`fish` completions, `depends_on macos: ">= :sequoia"`, and `zap trash:`).
+  - Finalized multi-OS `Packaging/Homebrew/Formula/acidscope-cli.rb` (`on_macos` + `on_linux` / `on_arm` + `on_intel` blocks backed by GitHub Releases tarballs with source-build fallback and Cask conflict guidance).
+  - `Scripts/release-homebrew.sh` automating version bumps, SHA-256 checksum updates, `brew style` / `brew audit` checks, and `homebrew-acidscope` tap publication.
+- **Verification Criteria:**
+  - `brew audit --cask --strict` and `brew audit --strict` pass on the Cask and Formula with zero errors.
+  - Installing from a local Homebrew tap via `brew install --cask` installs `/Applications/AcidScope.app`, places `acidscope` on `$PATH` with working `acidscope --version` / `acidscope status` and completions, and cleanly removes the app & symlink on `brew uninstall --cask`.
+  - Standalone `acidscope-cli` formula installs and passes `brew test` on macOS and Linux.
 
 ---
 
