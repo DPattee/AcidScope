@@ -4,6 +4,56 @@ import Foundation
 import OSLog
 import Synchronization
 
+/// Hierarchical folder summary used by the folder filter menu and Library sidebar.
+public struct PresetFolderInfo: Identifiable, Hashable, Sendable {
+    public let path: String
+    public let displayName: String
+    public let depth: Int
+    public let presetCount: Int
+    public let isUserRoot: Bool
+    public let rootURL: URL?
+
+    public var id: String { path }
+
+    public var parentPath: String? {
+        guard let slash = path.lastIndex(of: "/") else { return nil }
+        return String(path[..<slash])
+    }
+
+    public init(
+        path: String,
+        displayName: String,
+        depth: Int,
+        presetCount: Int,
+        isUserRoot: Bool,
+        rootURL: URL? = nil
+    ) {
+        self.path = path
+        self.displayName = displayName
+        self.depth = depth
+        self.presetCount = presetCount
+        self.isUserRoot = isUserRoot
+        self.rootURL = rootURL
+    }
+}
+
+/// Summary of a user-configured preset root folder for the Manage Folders UI.
+public struct PresetUserFolderInfo: Identifiable, Hashable, Sendable {
+    public let url: URL
+    public let label: String
+    public let presetCount: Int
+    public let exists: Bool
+
+    public var id: String { url.standardizedFileURL.path }
+
+    public init(url: URL, label: String, presetCount: Int, exists: Bool) {
+        self.url = url
+        self.label = label
+        self.presetCount = presetCount
+        self.exists = exists
+    }
+}
+
 /// Manages recursive `.milk` preset indexing, stable SHA-256 IDs, favorites, quarantine,
 /// shuffle/history navigation, persistence, and live `FSEvents` folder watching.
 public final class PresetManager: @unchecked Sendable {
@@ -14,11 +64,18 @@ public final class PresetManager: @unchecked Sendable {
         var fileURL: URL
     }
 
+    private struct UserFolderRecord {
+        var url: URL
+        var label: String
+        var exists: Bool
+    }
+
     private struct State {
         var entries: [Entry] = []
         var byId: [String: Int] = [:]
         var pathToId: [String: String] = [:]
         var slugToId: [String: String] = [:]
+        var userFolderRecords: [UserFolderRecord] = []
         var history: [String] = []
         var historyIndex: Int = -1
         var currentPresetId: String?
@@ -45,10 +102,26 @@ public final class PresetManager: @unchecked Sendable {
         self.storeURL = storeURL
         var loaded = PresetStore.load(from: storeURL)
         PlaylistController.ensureUniqueSlugs(in: &loaded.playlists)
-        self.accessProvider = accessProvider ?? DirectPresetFolderAccessProvider(
-            initialFolders: loaded.userFolders.map { URL(fileURLWithPath: $0, isDirectory: true) }
+        let initialFolderURLs = Self.deduplicatedFolderURLs(
+            loaded.userFolders.map { URL(fileURLWithPath: $0, isDirectory: true) }
         )
-        self.stateBox = Mutex(State(store: loaded))
+        self.accessProvider = accessProvider ?? DirectPresetFolderAccessProvider(
+            initialFolders: initialFolderURLs
+        )
+        let fm = FileManager.default
+        var usedLabels = Set<String>()
+        if let bundledFolder = self.bundledFolder,
+           fm.fileExists(atPath: bundledFolder.resolvingSymlinksInPath().path) {
+            usedLabels.insert("starter")
+        }
+        let initialRecords = Self.deduplicatedFolderURLs(self.accessProvider.currentFolders()).map { url in
+            UserFolderRecord(
+                url: url,
+                label: Self.uniqueRootLabel(for: url, usedLowercased: &usedLabels),
+                exists: fm.fileExists(atPath: url.resolvingSymlinksInPath().path)
+            )
+        }
+        self.stateBox = Mutex(State(userFolderRecords: initialRecords, store: loaded))
 
         if enableFileWatcher {
             self.watcher = PresetFileWatcher { [weak self] in
@@ -100,37 +173,43 @@ public final class PresetManager: @unchecked Sendable {
     @discardableResult
     public func rescan() -> PresetRescanResponse {
         let storeSnapshot = stateBox.withLock { $0.store }
-        let configuredUserFolders = accessProvider.currentFolders()
+        let configuredUserFolders = Self.deduplicatedFolderURLs(accessProvider.currentFolders())
         var discovered: [Entry] = []
         var seenIds = Set<String>()
         let fm = FileManager.default
 
         func scanRoot(label rootLabel: String, url rootURL: URL) {
-            let standardizedRoot = rootURL.standardizedFileURL
+            let resolvedRoot = rootURL.standardizedFileURL.resolvingSymlinksInPath()
             guard let enumerator = fm.enumerator(
-                at: standardizedRoot,
+                at: resolvedRoot,
                 includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
                 options: [.skipsHiddenFiles]
             ) else { return }
 
+            let canonicalRootPrefix = resolvedRoot.path.hasSuffix("/")
+                ? resolvedRoot.path
+                : resolvedRoot.path + "/"
+
             for case let fileURL as URL in enumerator {
                 guard fileURL.pathExtension.lowercased() == "milk" else { continue }
-                guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                let standardizedFile = fileURL.standardizedFileURL
+                let targetURL = standardizedFile.resolvingSymlinksInPath()
+                guard let values = try? targetURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
                       values.isRegularFile == true else { continue }
 
-                let canonicalRoot = standardizedRoot.path
-                let canonicalFile = fileURL.standardizedFileURL.path
                 let relativePath: String
-                if canonicalFile.hasPrefix(canonicalRoot) {
-                    relativePath = String(canonicalFile.dropFirst(canonicalRoot.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                if standardizedFile.path.hasPrefix(canonicalRootPrefix) {
+                    relativePath = String(standardizedFile.path.dropFirst(canonicalRootPrefix.count))
+                } else if targetURL.path.hasPrefix(canonicalRootPrefix) {
+                    relativePath = String(targetURL.path.dropFirst(canonicalRootPrefix.count))
                 } else {
-                    relativePath = fileURL.lastPathComponent
+                    relativePath = standardizedFile.lastPathComponent
                 }
                 let fileSize = values.fileSize ?? 0
                 let id = Self.stablePresetId(relativePath: "\(rootLabel)/\(relativePath)", fileSize: fileSize)
                 guard seenIds.insert(id).inserted else { continue }
 
-                let parsed = Self.parseFileName(fileURL.deletingPathExtension().lastPathComponent)
+                let parsed = Self.parseFileName(standardizedFile.deletingPathExtension().lastPathComponent)
                 let relDir = (relativePath as NSString).deletingLastPathComponent
                 let folderName = relDir.isEmpty ? rootLabel : "\(rootLabel)/\(relDir)"
                 let quarantineReason = storeSnapshot.quarantined[id]
@@ -145,31 +224,39 @@ public final class PresetManager: @unchecked Sendable {
                     title: parsed.title,
                     author: parsed.author,
                     folder: folderName,
-                    fileName: fileURL.lastPathComponent,
+                    fileName: standardizedFile.lastPathComponent,
                     isFavorite: isFavorite,
                     isQuarantined: quarantineReason != nil,
                     quarantineReason: quarantineReason,
                     tags: tags
                 )
-                discovered.append(Entry(info: info, fileURL: fileURL.standardizedFileURL))
+                discovered.append(Entry(info: info, fileURL: targetURL))
             }
         }
 
-        if let bundledFolder, fm.fileExists(atPath: bundledFolder.path) {
+        var usedLabels = Set<String>()
+        if let bundledFolder, fm.fileExists(atPath: bundledFolder.resolvingSymlinksInPath().path) {
+            usedLabels.insert("starter")
             scanRoot(label: "Starter", url: bundledFolder)
         }
+        var userFolderRecords: [UserFolderRecord] = []
         for folderURL in configuredUserFolders {
+            let label = Self.uniqueRootLabel(for: folderURL, usedLowercased: &usedLabels)
+            var exists = false
             try? accessProvider.withAccessSync(to: folderURL) { accessibleURL in
                 let standardized = accessibleURL.standardizedFileURL
-                if fm.fileExists(atPath: standardized.path) {
-                    scanRoot(label: standardized.lastPathComponent, url: standardized)
+                let resolved = standardized.resolvingSymlinksInPath()
+                exists = fm.fileExists(atPath: standardized.path) || fm.fileExists(atPath: resolved.path)
+                if exists {
+                    scanRoot(label: label, url: resolved)
                 }
             }
+            userFolderRecords.append(UserFolderRecord(url: folderURL, label: label, exists: exists))
         }
 
         discovered.sort { lhs, rhs in
             if lhs.info.folder != rhs.info.folder {
-                return lhs.info.folder.localizedCaseInsensitiveCompare(rhs.info.folder) == .orderedAscending
+                return Self.compareFolderPaths(lhs.info.folder, rhs.info.folder)
             }
             let titleOrder = lhs.info.title.localizedCaseInsensitiveCompare(rhs.info.title)
             if titleOrder != .orderedSame {
@@ -201,6 +288,7 @@ public final class PresetManager: @unchecked Sendable {
             state.byId = byId
             state.pathToId = pathToId
             state.slugToId = slugToId
+            state.userFolderRecords = userFolderRecords
             if let current = state.currentPresetId, byId[current] == nil {
                 state.currentPresetId = discovered.first { !$0.info.isQuarantined }?.info.id
             }
@@ -214,7 +302,8 @@ public final class PresetManager: @unchecked Sendable {
     private func updateWatchedDirectories(for folders: [URL]) {
         guard let watcher else { return }
         let desired = Dictionary(
-            uniqueKeysWithValues: folders.map { ($0.standardizedFileURL.path, $0.standardizedFileURL) }
+            folders.map { ($0.standardizedFileURL.path, Self.normalizedFolderURL($0)) },
+            uniquingKeysWith: { first, _ in first }
         )
         let currentPaths = stateBox.withLock { Set($0.activePersistentFolders.keys) }
         let desiredPaths = Set(desired.keys)
@@ -249,11 +338,11 @@ public final class PresetManager: @unchecked Sendable {
     }
 
     public func addUserFolder(_ url: URL) async throws -> PresetRescanResponse {
-        let standardized = url.standardizedFileURL
-        try await accessProvider.addFolder(standardized)
+        let normalized = Self.normalizedFolderURL(url)
+        try await accessProvider.addFolder(normalized)
         let snapshot = stateBox.withLock { state -> PresetLibraryStoreData in
-            if !state.store.userFolders.contains(standardized.path) {
-                state.store.userFolders.append(standardized.path)
+            if !state.store.userFolders.contains(where: { Self.normalizedFolderPath($0) == normalized.path }) {
+                state.store.userFolders.append(normalized.path)
             }
             return state.store
         }
@@ -264,10 +353,10 @@ public final class PresetManager: @unchecked Sendable {
     }
 
     public func removeUserFolder(_ url: URL) async throws -> PresetRescanResponse {
-        let standardized = url.standardizedFileURL
-        try await accessProvider.removeFolder(standardized)
+        let normalized = Self.normalizedFolderURL(url)
+        try await accessProvider.removeFolder(normalized)
         let snapshot = stateBox.withLock { state -> PresetLibraryStoreData in
-            state.store.userFolders.removeAll { $0 == standardized.path }
+            state.store.userFolders.removeAll { Self.normalizedFolderPath($0) == normalized.path }
             return state.store
         }
         PresetStore.save(snapshot, to: storeURL)
@@ -278,10 +367,48 @@ public final class PresetManager: @unchecked Sendable {
 
     // MARK: - Queries
 
-    public func folders() -> [String] {
+    public func folderSummaries() -> [PresetFolderInfo] {
         stateBox.withLock { state in
-            Array(Set(state.entries.map(\.info.folder))).sorted {
-                $0.localizedCaseInsensitiveCompare($1) == .orderedAscending
+            let countsByPath = Self.recursiveFolderCounts(for: state.entries)
+            var allPaths = Set(countsByPath.keys)
+            for record in state.userFolderRecords {
+                allPaths.insert(record.label)
+            }
+            let userRootByLabel = Dictionary(
+                state.userFolderRecords.map { ($0.label, $0.url) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            return allPaths.sorted(by: Self.compareFolderPaths).map { path in
+                let components = path.split(separator: "/").map(String.init)
+                let displayName = components.last ?? path
+                let depth = max(0, components.count - 1)
+                let rootURL = userRootByLabel[path]
+                return PresetFolderInfo(
+                    path: path,
+                    displayName: displayName,
+                    depth: depth,
+                    presetCount: countsByPath[path] ?? 0,
+                    isUserRoot: rootURL != nil,
+                    rootURL: rootURL
+                )
+            }
+        }
+    }
+
+    public func folders() -> [String] {
+        folderSummaries().map(\.path)
+    }
+
+    public func userFolderInfos() -> [PresetUserFolderInfo] {
+        stateBox.withLock { state in
+            let countsByPath = Self.recursiveFolderCounts(for: state.entries)
+            return state.userFolderRecords.map { record in
+                PresetUserFolderInfo(
+                    url: record.url,
+                    label: record.label,
+                    presetCount: countsByPath[record.label] ?? 0,
+                    exists: record.exists
+                )
             }
         }
     }
@@ -331,7 +458,7 @@ public final class PresetManager: @unchecked Sendable {
 
             return baseItems.filter { info in
                 if favoritesOnly && !info.isFavorite { return false }
-                if let folder, !folder.isEmpty, info.folder != folder { return false }
+                if let folder, !folder.isEmpty, !Self.folder(info.folder, matches: folder) { return false }
                 if !requiredTags.isEmpty {
                     let infoTags = Set(info.tags)
                     if !requiredTags.isSubset(of: infoTags) { return false }
@@ -908,9 +1035,11 @@ public final class PresetManager: @unchecked Sendable {
     @discardableResult
     public func quarantine(pathOrId: String, reason: String) -> PresetInfo? {
         let result = stateBox.withLock { state -> (PresetInfo, PresetLibraryStoreData)? in
+            let candidateURL = URL(fileURLWithPath: pathOrId).standardizedFileURL
             let resolvedId = state.byId[pathOrId] != nil
                 ? pathOrId
-                : (state.pathToId[URL(fileURLWithPath: pathOrId).standardizedFileURL.path]
+                : (state.pathToId[candidateURL.path]
+                   ?? state.pathToId[candidateURL.resolvingSymlinksInPath().path]
                    ?? state.entries.first { $0.fileURL.lastPathComponent == (pathOrId as NSString).lastPathComponent }?.info.id)
             guard let id = resolvedId, let idx = state.byId[id] else { return nil }
             state.store.quarantined[id] = reason
@@ -943,6 +1072,82 @@ public final class PresetManager: @unchecked Sendable {
 
     // MARK: - Helpers
 
+    public static func folder(_ presetFolder: String, matches filterFolder: String) -> Bool {
+        presetFolder == filterFolder || presetFolder.hasPrefix(filterFolder + "/")
+    }
+
+    private static func normalizedFolderURL(_ url: URL) -> URL {
+        URL(fileURLWithPath: url.standardizedFileURL.path, isDirectory: true)
+    }
+
+    private static func normalizedFolderPath(_ rawPath: String) -> String {
+        URL(fileURLWithPath: rawPath, isDirectory: true).standardizedFileURL.path
+    }
+
+    private static func deduplicatedFolderURLs(_ urls: [URL]) -> [URL] {
+        var seen = Set<String>()
+        var result: [URL] = []
+        for url in urls {
+            let normalized = normalizedFolderURL(url)
+            if seen.insert(normalized.path).inserted {
+                result.append(normalized)
+            }
+        }
+        return result
+    }
+
+    private static func uniqueRootLabel(for folderURL: URL, usedLowercased: inout Set<String>) -> String {
+        let standardized = folderURL.standardizedFileURL
+        let rawBase = standardized.lastPathComponent
+        let baseName = (rawBase.isEmpty || rawBase == "/") ? "Folder" : rawBase
+        if usedLowercased.insert(baseName.lowercased()).inserted {
+            return baseName
+        }
+
+        let parentName = standardized.deletingLastPathComponent().lastPathComponent
+        if !parentName.isEmpty && parentName != "/" {
+            let parentQualified = "\(baseName) (\(parentName))"
+            if usedLowercased.insert(parentQualified.lowercased()).inserted {
+                return parentQualified
+            }
+        }
+
+        var suffix = 2
+        while true {
+            let candidate = "\(baseName) (\(suffix))"
+            if usedLowercased.insert(candidate.lowercased()).inserted {
+                return candidate
+            }
+            suffix += 1
+        }
+    }
+
+    private static func compareFolderPaths(_ lhs: String, _ rhs: String) -> Bool {
+        let leftParts = lhs.split(separator: "/")
+        let rightParts = rhs.split(separator: "/")
+        let commonCount = min(leftParts.count, rightParts.count)
+        for index in 0..<commonCount {
+            let order = leftParts[index].localizedCaseInsensitiveCompare(rightParts[index])
+            if order != .orderedSame {
+                return order == .orderedAscending
+            }
+        }
+        return leftParts.count < rightParts.count
+    }
+
+    private static func recursiveFolderCounts(for entries: [Entry]) -> [String: Int] {
+        var counts: [String: Int] = [:]
+        for entry in entries {
+            let parts = entry.info.folder.split(separator: "/")
+            var prefix = ""
+            for part in parts {
+                prefix = prefix.isEmpty ? String(part) : "\(prefix)/\(part)"
+                counts[prefix, default: 0] += 1
+            }
+        }
+        return counts
+    }
+
     public static func stablePresetId(relativePath: String, fileSize: Int) -> String {
         let input = "\(relativePath)|\(fileSize)"
         let digest = SHA256.hash(data: Data(input.utf8))
@@ -974,55 +1179,22 @@ public final class PresetManager: @unchecked Sendable {
 
     public static func parseFileName(_ stem: String) -> (author: String?, title: String, tags: [String]) {
         let author: String?
-        let rawTitle: String
+        let title: String
         if let range = stem.range(of: " - ") {
             let parsedAuthor = String(stem[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
             let parsedTitle = String(stem[range.upperBound...]).trimmingCharacters(in: .whitespaces)
             if !parsedAuthor.isEmpty && !parsedTitle.isEmpty {
                 author = parsedAuthor
-                rawTitle = parsedTitle
+                title = parsedTitle
             } else {
                 author = nil
-                rawTitle = stem.trimmingCharacters(in: .whitespaces)
+                title = stem.trimmingCharacters(in: .whitespaces)
             }
         } else {
             author = nil
-            rawTitle = stem.trimmingCharacters(in: .whitespaces)
+            title = stem.trimmingCharacters(in: .whitespaces)
         }
-
-        var extractedTags: [String] = []
-        var stripped = rawTitle
-
-        if let bracketRegex = try? NSRegularExpression(pattern: #"\[([^\[\]]+)\]"#) {
-            let fullRange = NSRange(stripped.startIndex..<stripped.endIndex, in: stripped)
-            let matches = bracketRegex.matches(in: stripped, range: fullRange)
-            for match in matches {
-                if let groupRange = Range(match.range(at: 1), in: stripped) {
-                    let parts = stripped[groupRange].split(separator: ",").map(String.init)
-                    extractedTags.append(contentsOf: parts)
-                }
-            }
-            if !matches.isEmpty {
-                stripped = bracketRegex.stringByReplacingMatches(in: stripped, range: fullRange, withTemplate: " ")
-            }
-        }
-
-        if let hashRegex = try? NSRegularExpression(pattern: #"(?:^|\s)#([A-Za-z0-9_-]+)"#) {
-            let fullRange = NSRange(stripped.startIndex..<stripped.endIndex, in: stripped)
-            let matches = hashRegex.matches(in: stripped, range: fullRange)
-            for match in matches {
-                if let groupRange = Range(match.range(at: 1), in: stripped) {
-                    extractedTags.append(String(stripped[groupRange]))
-                }
-            }
-            if !matches.isEmpty {
-                stripped = hashRegex.stringByReplacingMatches(in: stripped, range: fullRange, withTemplate: " ")
-            }
-        }
-
-        let cleanedTitle = stripped.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-        let finalTitle = cleanedTitle.isEmpty ? rawTitle : cleanedTitle
-        return (author, finalTitle, normalizeTags(extractedTags))
+        return (author, title, [])
     }
 }
 

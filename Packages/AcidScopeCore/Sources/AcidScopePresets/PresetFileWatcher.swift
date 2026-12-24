@@ -21,7 +21,16 @@ public final class PresetFileWatcher: @unchecked Sendable {
 
     public func watch(directories: [URL]) {
         performOnQueueSync {
-            let paths = directories.map(\.path).filter { FileManager.default.fileExists(atPath: $0) }
+            var seen = Set<String>()
+            var paths: [String] = []
+            for directory in directories {
+                let resolvedPath = directory.standardizedFileURL.resolvingSymlinksInPath().path
+                guard FileManager.default.fileExists(atPath: resolvedPath),
+                      seen.insert(resolvedPath).inserted else {
+                    continue
+                }
+                paths.append(resolvedPath)
+            }
             if paths == self.watchedPaths && (paths.isEmpty || self.stream != nil) {
                 return
             }

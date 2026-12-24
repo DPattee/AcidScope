@@ -547,4 +547,54 @@ struct AppControllerSettingsTests {
         #expect(controller.shouldUseDisplaySync == true)
         #expect(controller.effectiveTargetFPS() == 120.0)
     }
+
+    @Test func controllerSyncsFolderSummariesAndUserFolderInfosOnAddAndRemove() async throws {
+        let suiteName = "com.acidscope.tests.folders.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            Issue.record("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("acidscope-ctrl-folders-\(UUID().uuidString)", isDirectory: true)
+        let packDir = tempRoot.appendingPathComponent("CustomPack", isDirectory: true)
+        let nestedDir = packDir.appendingPathComponent("Bass", isDirectory: true)
+        let storeURL = tempRoot.appendingPathComponent("preset-library.json")
+        try FileManager.default.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let repoPresets = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("ThirdParty/Presets", isDirectory: true)
+        let sample = try Data(contentsOf: repoPresets.appendingPathComponent("AcidScope - Neon Oscilloscope.milk"))
+        try sample.write(to: nestedDir.appendingPathComponent("Artist - Wobble.milk"))
+
+        let controller = AcidScopeAppController(userDefaults: defaults, presetStoreURL: storeURL, autoStartControlServer: false)
+        defer { controller.shutdown() }
+
+        _ = try await controller.presetManager.addUserFolder(packDir)
+        controller.rescanPresets()
+
+        #expect(controller.folders == ["CustomPack", "CustomPack/Bass"])
+        #expect(controller.folderSummaries.count == 2)
+        #expect(controller.folderSummaries.first?.path == "CustomPack")
+        #expect(controller.folderSummaries.first?.presetCount == 1)
+        #expect(controller.folderSummaries.first?.isUserRoot == true)
+        #expect(controller.userPresetFolderInfos.count == 1)
+        #expect(controller.userPresetFolderInfos.first?.label == "CustomPack")
+        #expect(controller.userPresetFolderInfos.first?.presetCount == 1)
+        #expect(controller.userPresetFolderInfos.first?.exists == true)
+
+        _ = try await controller.presetManager.removeUserFolder(packDir)
+        controller.rescanPresets()
+
+        #expect(controller.folders.isEmpty)
+        #expect(controller.folderSummaries.isEmpty)
+        #expect(controller.userPresetFolderInfos.isEmpty)
+    }
 }

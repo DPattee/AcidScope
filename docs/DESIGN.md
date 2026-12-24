@@ -391,10 +391,10 @@ AcidScope decouples **rendering** from **window visibility**:
 - **Preset Identification & Metadata:**
   - Stable ID: SHA-256 prefix (16 hex chars) of canonical relative path + file size so favorites, tags, and playlists remain stable across restarts.
   - REST/CLI Slug (`AcidScopeSlug`): Every `PresetInfo` and `PresetPlaylist` also carries a deterministic, unique lowercase ASCII `slug` (`^[a-z0-9]+(?:-[a-z0-9]+)*$`) derived from its display name (transliterating diacritics, dropping apostrophes, and collapsing spaces, emojis, and punctuation into `-` with numeric disambiguation `-2`, `-3`, … on collisions and fallback IDs for symbol-only names). `PresetManager` resolves presets and playlists by either canonical ID or slug.
-  - Parses standard MilkDrop filename convention (`Author - Preset Name.milk`) into `author`, `title`, `folder`, and initial `tags` extracted from bracketed `[tag]` / `[tag1, tag2]` and `#tag` tokens (only stripping tokens from `title` when non-empty text remains).
+  - Parses standard MilkDrop filename convention (`Author - Preset Name.milk`) into `author`, `title`, and `folder` only (filename `[...]` and `#...` tokens are preserved verbatim in `title` and never auto-converted into tags).
 - **Tags:**
   - User-editable normalized tags (trimmed, leading `#` stripped, internal whitespace collapsed, lowercased, deduplicated, sorted alphabetically).
-  - Supports setting, adding, removing (explicitly persisted even when empty so removing filename-parsed tags sticks across rescans), renaming, and deleting tags across the library, plus multi-tag filtering and search matching.
+  - Supports setting, adding, removing, renaming, and deleting tags across the library (persisted in `tagsByPresetId`), plus multi-tag filtering and search matching.
 - **Custom Playlists & Active Playback Scoping:**
   - Ordered, deduplicated collections (`PresetPlaylist`) with create, rename, duplicate, delete, add/remove, set, and reorder (`IndexSet` move) operations via `PlaylistController`.
   - Setting an active playlist scopes `next()`, `previous()`, shuffled `next()`, and `random()` strictly to the playable (indexed, non-quarantined) presets in that playlist, preserving custom order and wrapping cleanly. Deleting the active playlist clears `activePlaylistId` back to All Presets.

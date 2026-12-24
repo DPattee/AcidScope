@@ -1,4 +1,5 @@
 import AcidScopeControl
+import AcidScopePresets
 import AcidScopeProtocol
 import AppKit
 import SwiftUI
@@ -16,6 +17,7 @@ struct PresetBrowserView: View {
         case addPresetsToPlaylist(String)
         case editTags(String)
         case renameTag(String)
+        case manageFolders
 
         var id: String {
             switch self {
@@ -24,19 +26,20 @@ struct PresetBrowserView: View {
             case .addPresetsToPlaylist(let id): return "addPresets:\(id)"
             case .editTags(let id): return "editTags:\(id)"
             case .renameTag(let tag): return "renameTag:\(tag)"
+            case .manageFolders: return "manageFolders"
             }
         }
     }
 
     private nonisolated static let playlistCoordinateSpace = "presetPlaylistStack"
     private nonisolated static let sidebarPlaylistsCoordinateSpace = "sidebarPlaylistsStack"
-    private nonisolated static let addFolderPickerTag = "\u{0}add_folder"
 
     @Bindable var controller: AcidScopeAppController
     @Environment(\.colorScheme) private var systemColorScheme
     @State private var selection: LibrarySelection = .allPresets
     @State private var searchText = ""
     @State private var selectedFolder = ""
+    @State private var expandedLibraryFolders: Set<String> = []
     @State private var selectedTags: Set<String> = []
     @State private var activeSheet: ActiveSheet?
     @State private var hoveredPresetId: String?
@@ -139,6 +142,21 @@ struct PresetBrowserView: View {
             let valid = Set(newTags.map(\.tag))
             selectedTags = selectedTags.intersection(valid)
         }
+        .onChange(of: controller.folders) { _, newFolders in
+            let valid = Set(newFolders)
+            if !selectedFolder.isEmpty && !valid.contains(selectedFolder) {
+                selectedFolder = ""
+            }
+            expandedLibraryFolders = expandedLibraryFolders.intersection(valid)
+        }
+        .onChange(of: selectedFolder) { _, newFolder in
+            guard !newFolder.isEmpty else { return }
+            var ancestor = parentFolderPath(of: newFolder)
+            while let current = ancestor {
+                expandedLibraryFolders.insert(current)
+                ancestor = parentFolderPath(of: current)
+            }
+        }
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
             case .createPlaylist(let presetIds):
@@ -153,6 +171,7 @@ struct PresetBrowserView: View {
                 ) { name in
                     if let created = controller.createPlaylist(name: name, presetIds: presetIds) {
                         selection = .playlist(created.id)
+                        selectedFolder = ""
                     }
                 }
 
@@ -183,6 +202,9 @@ struct PresetBrowserView: View {
                 ) { newTag in
                     controller.renameTag(from: oldTag, to: newTag)
                 }
+
+            case .manageFolders:
+                ManagePresetFoldersSheet(controller: controller)
             }
         }
     }
@@ -203,10 +225,11 @@ struct PresetBrowserView: View {
                         title: "All Presets",
                         icon: "sparkles",
                         count: controller.presets.count,
-                        isSelected: selection == .allPresets,
+                        isSelected: selection == .allPresets && selectedFolder.isEmpty,
                         palette: palette
                     ) {
                         selection = .allPresets
+                        selectedFolder = ""
                     }
 
                     sidebarRow(
@@ -217,6 +240,16 @@ struct PresetBrowserView: View {
                         palette: palette
                     ) {
                         selection = .favorites
+                        selectedFolder = ""
+                    }
+
+                    let visibleFolders = visibleLibraryFolders(from: controller.folderSummaries)
+                    ForEach(visibleFolders, id: \.folder.id) { item in
+                        libraryFolderRow(
+                            folder: item.folder,
+                            hasChildren: item.hasChildren,
+                            palette: palette
+                        )
                     }
                 }
 
@@ -332,6 +365,7 @@ struct PresetBrowserView: View {
                                     Button("Duplicate") {
                                         if let copy = controller.duplicatePlaylist(id: playlist.id) {
                                             selection = .playlist(copy.id)
+                                            selectedFolder = ""
                                         }
                                     }
                                     Divider()
@@ -388,6 +422,7 @@ struct PresetBrowserView: View {
                                     let ids = controller.presetManager.list(tag: summary.tag).map(\.id)
                                     if let created = controller.createPlaylist(name: "#\(summary.tag)", presetIds: ids) {
                                         selection = .playlist(created.id)
+                                        selectedFolder = ""
                                     }
                                 }
                                 Divider()
@@ -510,6 +545,90 @@ struct PresetBrowserView: View {
         .onTapGesture {
             guard draggingSidebarPlaylistId == nil else { return }
             selection = .playlist(playlist.id)
+            selectedFolder = ""
+        }
+    }
+
+    private func libraryFolderRow(
+        folder: PresetFolderInfo,
+        hasChildren: Bool,
+        palette: AcidScopePalette
+    ) -> some View {
+        let isSelected = selection == .allPresets && selectedFolder == folder.path
+        let isExpanded = expandedLibraryFolders.contains(folder.path)
+        let leadingIndent = CGFloat(folder.depth) * 12
+
+        return HStack(spacing: 4) {
+            if hasChildren {
+                Button {
+                    if isExpanded {
+                        expandedLibraryFolders.remove(folder.path)
+                    } else {
+                        expandedLibraryFolders.insert(folder.path)
+                    }
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(palette.secondaryText)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                        .frame(width: 12, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(isExpanded ? "Collapse \(folder.displayName)" : "Expand \(folder.displayName)")
+            } else {
+                Spacer()
+                    .frame(width: 12, height: 18)
+            }
+
+            Button {
+                selection = .allPresets
+                selectedFolder = folder.path
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: isSelected ? "folder.fill" : "folder")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(isSelected ? palette.accent : palette.secondaryText)
+                        .frame(width: 13)
+                    Text(folder.displayName)
+                        .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
+                        .foregroundStyle(isSelected ? palette.accent : palette.primaryText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 4)
+                    Text("\(folder.presetCount)")
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(palette.secondaryText)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.leading, 4 + leadingIndent)
+        .padding(.trailing, 8)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 5)
+                .fill(isSelected ? palette.accent.opacity(0.16) : Color.clear)
+        )
+        .help(folder.path)
+        .contextMenu {
+            if folder.isUserRoot, let url = folder.rootURL {
+                Button("Reveal in Finder") {
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                }
+                Divider()
+                Button("Remove Folder", role: .destructive) {
+                    controller.removePresetFolder(url)
+                }
+                Button("Manage Folders…") {
+                    activeSheet = .manageFolders
+                }
+            } else {
+                Button("Manage Folders…") {
+                    activeSheet = .manageFolders
+                }
+            }
         }
     }
 
@@ -569,10 +688,6 @@ struct PresetBrowserView: View {
         return VStack(spacing: 0) {
             presetToolbar(palette: palette)
 
-            if !controller.userPresetFolders.isEmpty {
-                userFolderChips(palette: palette)
-            }
-
             if let playlist = selectedPlaylist {
                 playlistHeaderBanner(playlist: playlist, palette: palette)
             } else if let active = controller.activePlaylist {
@@ -600,27 +715,54 @@ struct PresetBrowserView: View {
             TextField("Search presets, authors, or tags...", text: $searchText)
                 .textFieldStyle(.roundedBorder)
 
-            Picker("Folder", selection: Binding(
-                get: { selectedFolder },
-                set: { newValue in
-                    if newValue == Self.addFolderPickerTag {
-                        Task { @MainActor in
-                            controller.addPresetFolder()
-                        }
-                    } else {
-                        selectedFolder = newValue
+            Menu {
+                Toggle(
+                    "All Folders",
+                    isOn: Binding(
+                        get: { selectedFolder.isEmpty },
+                        set: { _ in selectedFolder = "" }
+                    )
+                )
+
+                if !controller.folderSummaries.isEmpty {
+                    Divider()
+                    ForEach(controller.folderSummaries) { folder in
+                        Toggle(
+                            folderMenuTitle(for: folder),
+                            isOn: Binding(
+                                get: { selectedFolder == folder.path },
+                                set: { _ in selectedFolder = folder.path }
+                            )
+                        )
                     }
                 }
-            )) {
-                Text("All Folders").tag("")
-                ForEach(controller.folders, id: \.self) { folder in
-                    Text(folder).tag(folder)
-                }
+
                 Divider()
-                Label("Add Folder…", systemImage: "folder.badge.plus")
-                    .tag(Self.addFolderPickerTag)
+                Button {
+                    Task { @MainActor in
+                        controller.addPresetFolder()
+                    }
+                } label: {
+                    Label("Add Folder…", systemImage: "folder.badge.plus")
+                }
+
+                Button {
+                    activeSheet = .manageFolders
+                } label: {
+                    Label("Manage Folders…", systemImage: "folder.badge.gearshape")
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "folder")
+                        .font(.system(size: 11))
+                    Text(selectedFolder.isEmpty ? "All Folders" : selectedFolder)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(width: 150)
+            .frame(width: 185)
+            .help(selectedFolder.isEmpty ? "All Folders" : selectedFolder)
 
             Button {
                 controller.rescanPresets()
@@ -633,42 +775,30 @@ struct PresetBrowserView: View {
         .padding(10)
     }
 
-    private func userFolderChips(palette: AcidScopePalette) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(controller.userPresetFolders, id: \.path) { url in
-                    HStack(spacing: 4) {
-                        Image(systemName: "folder.fill")
-                            .font(.system(size: 10))
-                            .foregroundStyle(palette.accent)
-                        Text(url.lastPathComponent)
-                            .font(.caption2)
-                            .foregroundStyle(palette.primaryText)
-                            .lineLimit(1)
-                        Button {
-                            controller.removePresetFolder(url)
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 10))
-                                .foregroundStyle(palette.secondaryText)
-                        }
-                        .buttonStyle(.plain)
-                        .help("Remove \(url.path)")
+    private func folderMenuTitle(for folder: PresetFolderInfo) -> String {
+        guard folder.depth > 0 else { return folder.displayName }
+        return String(repeating: "\u{00A0}\u{00A0}\u{00A0}\u{00A0}", count: folder.depth) + folder.displayName
+    }
+
+    private func visibleLibraryFolders(from summaries: [PresetFolderInfo]) -> [(folder: PresetFolderInfo, hasChildren: Bool)] {
+        let parentPaths = Set(summaries.compactMap(\.parentPath))
+        return summaries.compactMap { folder in
+            if folder.depth > 0 {
+                var ancestor = folder.parentPath
+                while let current = ancestor {
+                    if !expandedLibraryFolders.contains(current) {
+                        return nil
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(palette.controlFill)
-                    .clipShape(Capsule())
-                    .overlay(
-                        Capsule()
-                            .stroke(palette.bezel.opacity(0.8), lineWidth: 0.75)
-                    )
-                    .help(url.path)
+                    ancestor = parentFolderPath(of: current)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.bottom, 8)
+            return (folder: folder, hasChildren: parentPaths.contains(folder.path))
         }
+    }
+
+    private func parentFolderPath(of path: String) -> String? {
+        guard let slash = path.lastIndex(of: "/") else { return nil }
+        return String(path[..<slash])
     }
 
     private func activePlaybackBanner(active: PresetPlaylist, palette: AcidScopePalette) -> some View {
@@ -683,6 +813,7 @@ struct PresetBrowserView: View {
             Spacer()
             Button("Show") {
                 selection = .playlist(active.id)
+                selectedFolder = ""
             }
             .buttonStyle(.borderless)
             .font(.caption2)

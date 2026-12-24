@@ -22,23 +22,23 @@ struct PlaylistControllerTests {
     @Test func parsesFilenameTagsAndPreservesAuthorAndTitle() {
         let bracketed = PresetManager.parseFileName("Geiss - Plasma Vortex [Retro, Neon]")
         #expect(bracketed.author == "Geiss")
-        #expect(bracketed.title == "Plasma Vortex")
-        #expect(bracketed.tags == ["neon", "retro"])
+        #expect(bracketed.title == "Plasma Vortex [Retro, Neon]")
+        #expect(bracketed.tags.isEmpty)
 
         let hashed = PresetManager.parseFileName("Milk - Star Field #Chill #Ambient")
         #expect(hashed.author == "Milk")
-        #expect(hashed.title == "Star Field")
-        #expect(hashed.tags == ["ambient", "chill"])
+        #expect(hashed.title == "Star Field #Chill #Ambient")
+        #expect(hashed.tags.isEmpty)
 
         let mixed = PresetManager.parseFileName("Tunnel [Warp] #psychedelic")
         #expect(mixed.author == nil)
-        #expect(mixed.title == "Tunnel")
-        #expect(mixed.tags == ["psychedelic", "warp"])
+        #expect(mixed.title == "Tunnel [Warp] #psychedelic")
+        #expect(mixed.tags.isEmpty)
 
         let onlyTags = PresetManager.parseFileName("[retro]")
         #expect(onlyTags.author == nil)
         #expect(onlyTags.title == "[retro]")
-        #expect(onlyTags.tags == ["retro"])
+        #expect(onlyTags.tags.isEmpty)
 
         let plain = PresetManager.parseFileName("SimplePreset")
         #expect(plain.author == nil)
@@ -61,7 +61,7 @@ struct PlaylistControllerTests {
         defer { try? FileManager.default.removeItem(at: root) }
 
         let sample = try Data(contentsOf: Self.repoPresetsDir().appendingPathComponent("AcidScope - Neon Oscilloscope.milk"))
-        try sample.write(to: folder.appendingPathComponent("Artist - Tagged [Retro, Glow] #synth.milk"))
+        try sample.write(to: folder.appendingPathComponent("Artist - Tagged [Retro, Glow] #2.milk"))
         try sample.write(to: folder.appendingPathComponent("Artist - Plain.milk"))
 
         let manager = PresetManager(bundledFolder: nil, storeURL: storeURL, accessProvider: DirectPresetFolderAccessProvider(initialFolders: [folder]), enableFileWatcher: false)
@@ -69,10 +69,14 @@ struct PlaylistControllerTests {
 
         let all = manager.list()
         #expect(all.count == 2)
-        let tagged = try #require(all.first { $0.title == "Tagged" })
+        let tagged = try #require(all.first { $0.title == "Tagged [Retro, Glow] #2" })
         let plain = try #require(all.first { $0.title == "Plain" })
-        #expect(tagged.tags == ["glow", "retro", "synth"])
+        #expect(tagged.tags.isEmpty)
         #expect(plain.tags.isEmpty)
+
+        // Manually assign tags to exercise tag filtering, querying, and persistence
+        _ = manager.setTags(["retro", "glow", "synth"], for: tagged.id)
+        #expect(manager.list().first { $0.id == tagged.id }?.tags == ["glow", "retro", "synth"])
 
         // Filter & query by tag
         #expect(manager.list(tag: "#RETRO").map(\.id) == [tagged.id])

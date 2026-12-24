@@ -244,7 +244,9 @@ public final class AcidScopeAppController {
     public var playback = PlaybackState()
     public var presets: [PresetInfo] = []
     public var folders: [String] = []
+    public var folderSummaries: [PresetFolderInfo] = []
     public var userPresetFolders: [URL] = []
+    public var userPresetFolderInfos: [PresetUserFolderInfo] = []
     public var playlists: [PresetPlaylist] = []
     public var activePlaylistId: String?
     public var availableTags: [TagSummary] = []
@@ -373,7 +375,11 @@ public final class AcidScopeAppController {
         self.audioEngine = AudioEngineManager()
         let bundledURL = Self.findBundledPresetsDirectory()
         self.presetManager = PresetManager(bundledFolder: bundledURL, storeURL: presetStoreURL)
+        let initialFolderSummaries = self.presetManager.folderSummaries()
+        self.folderSummaries = initialFolderSummaries
+        self.folders = initialFolderSummaries.map(\.path)
         self.userPresetFolders = self.presetManager.userFolders
+        self.userPresetFolderInfos = self.presetManager.userFolderInfos()
         self.playlists = self.presetManager.playlists
         self.lastBroadcastPlaylists = self.presetManager.playlists
         self.activePlaylistId = self.presetManager.activePlaylistId
@@ -594,8 +600,11 @@ public final class AcidScopeAppController {
 
     private func syncPresetLibraryState() {
         presets = presetManager.list()
-        folders = presetManager.folders()
+        let updatedFolderSummaries = presetManager.folderSummaries()
+        folderSummaries = updatedFolderSummaries
+        folders = updatedFolderSummaries.map(\.path)
         userPresetFolders = presetManager.userFolders
+        userPresetFolderInfos = presetManager.userFolderInfos()
         let updatedPlaylists = presetManager.playlists
         playlists = updatedPlaylists
         activePlaylistId = presetManager.activePlaylistId
