@@ -89,7 +89,8 @@ let package = Package(
             path: "Sources/AcidScopeControl",
             linkerSettings: [
                 .linkedFramework("AppKit"),
-                .linkedFramework("CoreGraphics")
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("ServiceManagement")
             ]
         ),
         .testTarget(
