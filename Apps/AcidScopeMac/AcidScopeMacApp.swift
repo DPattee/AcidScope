@@ -44,7 +44,16 @@ struct AcidScopeMacApp: App {
     var body: some Scene {
         Window("AcidScope Settings", id: "controls") {
             ControlWindowView(controller: appDelegate.controller)
+                .onOpenURL { url in
+                    guard url.scheme?.lowercased() == "acidscope" else { return }
+                    let host = url.host?.lowercased() ?? ""
+                    NSApplication.shared.activate(ignoringOtherApps: true)
+                    if host == "visualizer" {
+                        appDelegate.controller.setVisualizerOpen(true)
+                    }
+                }
         }
+        .handlesExternalEvents(matching: Set(["open", "visualizer"]))
         .defaultSize(width: 900, height: 620)
         .commands {
             CommandGroup(replacing: .appInfo) {
