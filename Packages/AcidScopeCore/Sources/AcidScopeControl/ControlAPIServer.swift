@@ -76,14 +76,18 @@ public struct ControlAPIHandlers: Sendable {
 }
 
 /// Embedded Hummingbird 2 HTTP/1.1 + WebSocket server exposing the `/api/v1/*` contract.
+/// Uses Hummingbird `RouterMiddleware` for Bearer authentication, serialized start/stop
+/// transitions, cached JSON codecs, and race-free WebSocket snapshot registration.
 public actor ControlAPIServer {
     public let authProvider: any ControlAuthProvider
     public let webSocketHub: WebSocketHub
     private let handlers: ControlAPIHandlers
+    private let codec = ControlJSONCodec()
 
     private var serverTask: Task<Void, Never>?
     private var runningPort: UInt16?
     private var runningHost: String?
+    private var lifecycleGeneration: UInt64 = 0
 
     public var isRunning: Bool {
         serverTask != nil && runningPort != nil
@@ -109,7 +113,14 @@ public actor ControlAPIServer {
 
     @discardableResult
     public func start(host: String, port: UInt16) async throws -> UInt16 {
-        await stop()
+        lifecycleGeneration &+= 1
+        let myGeneration = lifecycleGeneration
+
+        await stopInternal()
+
+        guard lifecycleGeneration == myGeneration else {
+            throw CancellationError()
+        }
 
         let router = buildRouter()
         let wsServer = buildWebSocketServer()
@@ -176,6 +187,11 @@ public actor ControlAPIServer {
             let actualPort = try await withCheckedThrowingContinuation { continuation in
                 gate.set(continuation)
             }
+            guard lifecycleGeneration == myGeneration else {
+                task.cancel()
+                await task.value
+                throw CancellationError()
+            }
             self.serverTask = task
             self.runningPort = actualPort
             self.runningHost = host
@@ -188,6 +204,11 @@ public actor ControlAPIServer {
     }
 
     public func stop() async {
+        lifecycleGeneration &+= 1
+        await stopInternal()
+    }
+
+    private func stopInternal() async {
         let task = serverTask
         serverTask = nil
         runningPort = nil
@@ -237,11 +258,10 @@ public actor ControlAPIServer {
             }
 
             return .upgrade([:]) { inbound, outbound, _ in
+                // Register subscriber BEFORE capturing initial snapshot so no intermediate events are missed.
+                let handle = await webSocketHub.registerPending(clientId: authenticatedClientId)
                 let snapshot = await handlers.getState()
-                let handle = await webSocketHub.register(
-                    clientId: authenticatedClientId,
-                    initialSnapshot: snapshot
-                )
+                await webSocketHub.deliverInitialSnapshot(snapshot, to: handle.id)
 
                 await withTaskGroup(of: Void.self) { group in
                     group.addTask {
@@ -286,200 +306,190 @@ public actor ControlAPIServer {
         let router = Router(context: ControlRequestContext.self)
         let handlers = self.handlers
         let authProvider = self.authProvider
+        let codec = self.codec
 
-        // Health & Auth (only /health and /auth/pair are unauthenticated)
+        // Unauthenticated routes: only /api/v1/health and /api/v1/auth/pair
         router.get("/api/v1/health") { _, _ in
             let payload = await handlers.getHealth()
-            return Self.jsonResponse(payload, status: .ok)
+            return codec.jsonResponse(payload, status: .ok)
         }
 
         router.post("/api/v1/auth/pair") { request, _ in
             let body: PairingRequest
             do {
-                body = try await Self.decodeRequiredBody(PairingRequest.self, from: request)
+                body = try await codec.decodeRequiredBody(PairingRequest.self, from: request)
             } catch {
-                return Self.errorResponse(status: .badRequest, code: "bad_request", message: "Invalid pairing request body.")
+                return codec.errorResponse(status: .badRequest, code: "bad_request", message: "Invalid pairing request body.")
             }
 
             do {
                 let response = try await authProvider.pair(request: body)
-                return Self.jsonResponse(response, status: .created)
+                return codec.jsonResponse(response, status: .created)
             } catch let authError as AuthError {
-                return Self.mapAuthError(authError)
+                return Self.mapAuthError(authError, codec: codec)
             } catch {
-                return Self.errorResponse(status: .internalServerError, code: "internal_error", message: String(describing: error))
+                return codec.errorResponse(status: .internalServerError, code: "internal_error", message: String(describing: error))
             }
         }
 
+        // Bearer-authenticated route group
+        let authed = router.group("/api/v1")
+        authed.add(middleware: BearerAuthMiddleware(authProvider: authProvider, codec: codec))
+
         // State
-        router.get("/api/v1/state") { request, context in
-            if let denied = await Self.requireAuth(request, context: context, authProvider: authProvider) { return denied }
+        authed.get("/state") { _, _ in
             let state = await handlers.getState()
-            return Self.jsonResponse(state, status: .ok)
+            return codec.jsonResponse(state, status: .ok)
         }
 
         // Visualizer Lifecycle
-        router.post("/api/v1/visualizer/start") { request, context in
-            if let denied = await Self.requireAuth(request, context: context, authProvider: authProvider) { return denied }
+        authed.post("/visualizer/start") { request, _ in
             let body: VisualizerLifecycleRequest?
             do {
-                body = try await Self.decodeOptionalBody(VisualizerLifecycleRequest.self, from: request)
+                body = try await codec.decodeOptionalBody(VisualizerLifecycleRequest.self, from: request)
             } catch {
-                return Self.errorResponse(status: .badRequest, code: "bad_request", message: "Invalid visualizer start payload.")
+                return codec.errorResponse(status: .badRequest, code: "bad_request", message: "Invalid visualizer start payload.")
             }
             let state = await handlers.startVisualizer(body ?? VisualizerLifecycleRequest())
-            return Self.jsonResponse(state, status: .ok)
+            return codec.jsonResponse(state, status: .ok)
         }
 
-        router.post("/api/v1/visualizer/stop") { request, context in
-            if let denied = await Self.requireAuth(request, context: context, authProvider: authProvider) { return denied }
+        authed.post("/visualizer/stop") { request, _ in
             let body: VisualizerLifecycleRequest?
             do {
-                body = try await Self.decodeOptionalBody(VisualizerLifecycleRequest.self, from: request)
+                body = try await codec.decodeOptionalBody(VisualizerLifecycleRequest.self, from: request)
             } catch {
-                return Self.errorResponse(status: .badRequest, code: "bad_request", message: "Invalid visualizer stop payload.")
+                return codec.errorResponse(status: .badRequest, code: "bad_request", message: "Invalid visualizer stop payload.")
             }
             let state = await handlers.stopVisualizer(body ?? VisualizerLifecycleRequest())
-            return Self.jsonResponse(state, status: .ok)
+            return codec.jsonResponse(state, status: .ok)
         }
 
         // Presets
-        router.get("/api/v1/presets") { request, context in
-            if let denied = await Self.requireAuth(request, context: context, authProvider: authProvider) { return denied }
-            let queryItems = Self.parseQueryItems(from: request.uri.string)
-            let q = queryItems["q"]
-            let favoritesOnly = Self.parseBool(queryItems["favoritesOnly"])
-            let tag = queryItems["tag"]
-            let playlistId = queryItems["playlistId"]
-            let limit = max(1, min(Int(queryItems["limit"] ?? "") ?? 50, 500))
-            let offset = max(0, Int(queryItems["offset"] ?? "") ?? 0)
+        authed.get("/presets") { request, _ in
+            let params = request.uri.queryParameters
+            let q = params.get("q")
+            let favoritesOnly = Self.parseBool(params.get("favoritesOnly"))
+            let tag = params.get("tag")
+            let playlistId = params.get("playlistId")
+            let limit = max(1, min(Int(params.get("limit") ?? "") ?? 50, 500))
+            let offset = max(0, Int(params.get("offset") ?? "") ?? 0)
             let result = await handlers.listPresets(q, favoritesOnly, tag, playlistId, limit, offset)
-            return Self.jsonResponse(result, status: .ok)
+            return codec.jsonResponse(result, status: .ok)
         }
 
-        router.post("/api/v1/presets/select") { request, context in
-            if let denied = await Self.requireAuth(request, context: context, authProvider: authProvider) { return denied }
+        authed.post("/presets/select") { request, _ in
             let body: PresetSelectRequest
             do {
-                body = try await Self.decodeRequiredBody(PresetSelectRequest.self, from: request)
+                body = try await codec.decodeRequiredBody(PresetSelectRequest.self, from: request)
             } catch {
-                return Self.errorResponse(status: .badRequest, code: "bad_request", message: "Invalid preset select payload.")
+                return codec.errorResponse(status: .badRequest, code: "bad_request", message: "Invalid preset select payload.")
             }
             do {
                 let state = try await handlers.selectPreset(body)
-                return Self.jsonResponse(state, status: .ok)
+                return codec.jsonResponse(state, status: .ok)
             } catch {
-                return Self.mapControlError(error)
+                return Self.mapControlError(error, codec: codec)
             }
         }
 
-        router.post("/api/v1/presets/next") { request, context in
-            if let denied = await Self.requireAuth(request, context: context, authProvider: authProvider) { return denied }
+        authed.post("/presets/next") { request, _ in
             let body: PresetStepRequest?
             do {
-                body = try await Self.decodeOptionalBody(PresetStepRequest.self, from: request)
+                body = try await codec.decodeOptionalBody(PresetStepRequest.self, from: request)
             } catch {
-                return Self.errorResponse(status: .badRequest, code: "bad_request", message: "Invalid preset step payload.")
+                return codec.errorResponse(status: .badRequest, code: "bad_request", message: "Invalid preset step payload.")
             }
             let state = await handlers.nextPreset(body?.transition ?? .soft)
-            return Self.jsonResponse(state, status: .ok)
+            return codec.jsonResponse(state, status: .ok)
         }
 
-        router.post("/api/v1/presets/previous") { request, context in
-            if let denied = await Self.requireAuth(request, context: context, authProvider: authProvider) { return denied }
+        authed.post("/presets/previous") { request, _ in
             let body: PresetStepRequest?
             do {
-                body = try await Self.decodeOptionalBody(PresetStepRequest.self, from: request)
+                body = try await codec.decodeOptionalBody(PresetStepRequest.self, from: request)
             } catch {
-                return Self.errorResponse(status: .badRequest, code: "bad_request", message: "Invalid preset step payload.")
+                return codec.errorResponse(status: .badRequest, code: "bad_request", message: "Invalid preset step payload.")
             }
             let state = await handlers.previousPreset(body?.transition ?? .soft)
-            return Self.jsonResponse(state, status: .ok)
+            return codec.jsonResponse(state, status: .ok)
         }
 
-        router.post("/api/v1/presets/random") { request, context in
-            if let denied = await Self.requireAuth(request, context: context, authProvider: authProvider) { return denied }
+        authed.post("/presets/random") { request, _ in
             let body: PresetRandomRequest?
             do {
-                body = try await Self.decodeOptionalBody(PresetRandomRequest.self, from: request)
+                body = try await codec.decodeOptionalBody(PresetRandomRequest.self, from: request)
             } catch {
-                return Self.errorResponse(status: .badRequest, code: "bad_request", message: "Invalid random preset payload.")
+                return codec.errorResponse(status: .badRequest, code: "bad_request", message: "Invalid random preset payload.")
             }
             do {
                 let state = try await handlers.randomPreset(body ?? PresetRandomRequest())
-                return Self.jsonResponse(state, status: .ok)
+                return codec.jsonResponse(state, status: .ok)
             } catch {
-                return Self.mapControlError(error)
+                return Self.mapControlError(error, codec: codec)
             }
         }
 
         // Playlists & Tags
-        router.get("/api/v1/playlists") { request, context in
-            if let denied = await Self.requireAuth(request, context: context, authProvider: authProvider) { return denied }
+        authed.get("/playlists") { _, _ in
             let playlists = await handlers.listPlaylists()
-            return Self.jsonResponse(playlists, status: .ok)
+            return codec.jsonResponse(playlists, status: .ok)
         }
 
-        router.put("/api/v1/playlists/active") { request, context in
-            if let denied = await Self.requireAuth(request, context: context, authProvider: authProvider) { return denied }
+        authed.put("/playlists/active") { request, _ in
             let body: ActivePlaylistSelectRequest
             do {
-                body = try await Self.decodeRequiredBody(ActivePlaylistSelectRequest.self, from: request)
+                body = try await codec.decodeRequiredBody(ActivePlaylistSelectRequest.self, from: request)
             } catch {
-                return Self.errorResponse(status: .badRequest, code: "bad_request", message: "Invalid active playlist payload.")
+                return codec.errorResponse(status: .badRequest, code: "bad_request", message: "Invalid active playlist payload.")
             }
             do {
                 let state = try await handlers.setActivePlaylist(body)
-                return Self.jsonResponse(state, status: .ok)
+                return codec.jsonResponse(state, status: .ok)
             } catch {
-                return Self.mapControlError(error)
+                return Self.mapControlError(error, codec: codec)
             }
         }
 
-        router.get("/api/v1/tags") { request, context in
-            if let denied = await Self.requireAuth(request, context: context, authProvider: authProvider) { return denied }
+        authed.get("/tags") { _, _ in
             let tags = await handlers.listTags()
-            return Self.jsonResponse(tags, status: .ok)
+            return codec.jsonResponse(tags, status: .ok)
         }
 
         // Playback
-        router.patch("/api/v1/playback") { request, context in
-            if let denied = await Self.requireAuth(request, context: context, authProvider: authProvider) { return denied }
+        authed.patch("/playback") { request, _ in
             let body: PlaybackPatchRequest
             do {
-                body = try await Self.decodeRequiredBody(PlaybackPatchRequest.self, from: request)
+                body = try await codec.decodeRequiredBody(PlaybackPatchRequest.self, from: request)
             } catch {
-                return Self.errorResponse(status: .badRequest, code: "bad_request", message: "Invalid playback patch payload.")
+                return codec.errorResponse(status: .badRequest, code: "bad_request", message: "Invalid playback patch payload.")
             }
             do {
                 let updated = try await handlers.patchPlayback(body)
-                return Self.jsonResponse(updated, status: .ok)
+                return codec.jsonResponse(updated, status: .ok)
             } catch {
-                return Self.mapControlError(error)
+                return Self.mapControlError(error, codec: codec)
             }
         }
 
         // Audio
-        router.put("/api/v1/audio/mute") { request, context in
-            if let denied = await Self.requireAuth(request, context: context, authProvider: authProvider) { return denied }
+        authed.put("/audio/mute") { request, _ in
             let body: AudioMuteRequest
             do {
-                body = try await Self.decodeRequiredBody(AudioMuteRequest.self, from: request)
+                body = try await codec.decodeRequiredBody(AudioMuteRequest.self, from: request)
             } catch {
-                return Self.errorResponse(status: .badRequest, code: "bad_request", message: "Invalid audio mute payload.")
+                return codec.errorResponse(status: .badRequest, code: "bad_request", message: "Invalid audio mute payload.")
             }
             let state = await handlers.setAudioMuted(body)
-            return Self.jsonResponse(state, status: .ok)
+            return codec.jsonResponse(state, status: .ok)
         }
 
         // Snapshot JPEG
-        router.get("/api/v1/snapshot.jpg") { request, context in
-            if let denied = await Self.requireAuth(request, context: context, authProvider: authProvider) { return denied }
-            let queryItems = Self.parseQueryItems(from: request.uri.string)
-            let width = max(64, min(Int(queryItems["width"] ?? "") ?? 480, 1920))
+        authed.get("/snapshot.jpg") { request, _ in
+            let width = max(64, min(Int(request.uri.queryParameters.get("width") ?? "") ?? 480, 1920))
 
             guard let jpeg = await handlers.fetchSnapshotJPEG(width) else {
-                return Self.errorResponse(
+                return codec.errorResponse(
                     status: .serviceUnavailable,
                     code: "no_frame",
                     message: "No rendered frame is available yet."
@@ -496,12 +506,9 @@ public actor ControlAPIServer {
             )
         }
 
-        // WebSocket fallback when upgrade was declined (returns 401 when unauthorized)
-        router.get("/api/v1/ws") { request, context in
-            if let denied = await Self.requireAuth(request, context: context, authProvider: authProvider) {
-                return denied
-            }
-            return Self.errorResponse(
+        // WebSocket fallback when upgrade was declined (auth middleware returns 401 when unauthorized)
+        authed.get("/ws") { _, _ in
+            codec.errorResponse(
                 status: .upgradeRequired,
                 code: "upgrade_required",
                 message: "WebSocket upgrade required."
@@ -511,25 +518,7 @@ public actor ControlAPIServer {
         return router
     }
 
-    // MARK: - Auth & Encoding Helpers
-
-    private static func requireAuth(
-        _ request: Request,
-        context: ControlRequestContext,
-        authProvider: any ControlAuthProvider
-    ) async -> Response? {
-        guard authProvider.authRequired else { return nil }
-        let token = Self.extractBearerToken(from: request.headers)
-        let isLoopback = Self.isLoopbackAddress(context.remoteAddress)
-        guard let token, await authProvider.authenticate(bearerToken: token, isLoopback: isLoopback) != nil else {
-            return errorResponse(
-                status: .unauthorized,
-                code: "unauthorized",
-                message: "Missing or invalid Bearer token."
-            )
-        }
-        return nil
-    }
+    // MARK: - Auth & Error Helpers
 
     static func isLoopbackAddress(_ address: SocketAddress?) -> Bool {
         guard let address else { return false }
@@ -553,84 +542,37 @@ public actor ControlAPIServer {
         return false
     }
 
-    private static func decodeRequiredBody<T: Decodable>(_ type: T.Type, from request: Request) async throws -> T {
-        let buffer = try await request.body.collect(upTo: 1_048_576)
-        guard buffer.readableBytes > 0 else {
-            throw ControlAPIError.badRequest("Request body is empty.")
-        }
-        let data = Data(buffer.readableBytesView)
-        return try AcidScopeJSONCodec.makeDecoder().decode(T.self, from: data)
-    }
-
-    private static func decodeOptionalBody<T: Decodable>(_ type: T.Type, from request: Request) async throws -> T? {
-        let buffer = try await request.body.collect(upTo: 1_048_576)
-        guard buffer.readableBytes > 0 else {
-            return nil
-        }
-        let data = Data(buffer.readableBytesView)
-        return try AcidScopeJSONCodec.makeDecoder().decode(T.self, from: data)
-    }
-
-    private static func jsonResponse<T: Encodable>(_ value: T, status: HTTPResponse.Status) -> Response {
-        guard let data = try? AcidScopeJSONCodec.makeEncoder().encode(value) else {
-            return errorResponse(status: .internalServerError, code: "encode_error", message: "Failed to encode response.")
-        }
-        var headers = HTTPFields()
-        headers[.contentType] = "application/json; charset=utf-8"
-        headers[.cacheControl] = "no-store"
-        return Response(
-            status: status,
-            headers: headers,
-            body: .init(byteBuffer: ByteBuffer(bytes: data))
-        )
-    }
-
-    private static func errorResponse(status: HTTPResponse.Status, code: String, message: String) -> Response {
-        let payload = APIErrorResponse(error: message, code: code, message: message)
-        guard let data = try? AcidScopeJSONCodec.makeEncoder().encode(payload) else {
-            return Response(status: status)
-        }
-        var headers = HTTPFields()
-        headers[.contentType] = "application/json; charset=utf-8"
-        headers[.cacheControl] = "no-store"
-        return Response(
-            status: status,
-            headers: headers,
-            body: .init(byteBuffer: ByteBuffer(bytes: data))
-        )
-    }
-
-    private static func mapAuthError(_ error: AuthError) -> Response {
+    private static func mapAuthError(_ error: AuthError, codec: ControlJSONCodec) -> Response {
         switch error {
         case .invalidClientName:
-            return errorResponse(status: .badRequest, code: "invalid_client_name", message: "Client name must be 1–128 characters.")
+            return codec.errorResponse(status: .badRequest, code: "invalid_client_name", message: "Client name must be 1–128 characters.")
         case .pairingInactive:
-            return errorResponse(status: .unauthorized, code: "pairing_inactive", message: "No active pairing session. Start pairing in AcidScope.")
+            return codec.errorResponse(status: .unauthorized, code: "pairing_inactive", message: "No active pairing session. Start pairing in AcidScope.")
         case .pinExpired:
-            return errorResponse(status: .unauthorized, code: "pin_expired", message: "Pairing PIN has expired.")
+            return codec.errorResponse(status: .unauthorized, code: "pin_expired", message: "Pairing PIN has expired.")
         case .invalidPin(let remaining):
-            return errorResponse(status: .unauthorized, code: "invalid_pin", message: "Invalid PIN. \(remaining) attempt(s) remaining.")
+            return codec.errorResponse(status: .unauthorized, code: "invalid_pin", message: "Invalid PIN. \(remaining) attempt(s) remaining.")
         case .tooManyAttempts:
-            return errorResponse(status: .tooManyRequests, code: "too_many_attempts", message: "Too many failed pairing attempts. Generate a new PIN.")
+            return codec.errorResponse(status: .tooManyRequests, code: "too_many_attempts", message: "Too many failed pairing attempts. Generate a new PIN.")
         case .unavailable(let message):
-            return errorResponse(status: .notImplemented, code: "auth_unavailable", message: message)
+            return codec.errorResponse(status: .notImplemented, code: "auth_unavailable", message: message)
         }
     }
 
-    private static func mapControlError(_ error: Error) -> Response {
+    private static func mapControlError(_ error: Error, codec: ControlJSONCodec) -> Response {
         if let apiError = error as? ControlAPIError {
             switch apiError {
             case .notFound(let msg):
-                return errorResponse(status: .notFound, code: "not_found", message: msg)
+                return codec.errorResponse(status: .notFound, code: "not_found", message: msg)
             case .conflict(let msg):
-                return errorResponse(status: .conflict, code: "conflict", message: msg)
+                return codec.errorResponse(status: .conflict, code: "conflict", message: msg)
             case .badRequest(let msg):
-                return errorResponse(status: .badRequest, code: "bad_request", message: msg)
+                return codec.errorResponse(status: .badRequest, code: "bad_request", message: msg)
             case .serviceUnavailable(let msg):
-                return errorResponse(status: .serviceUnavailable, code: "service_unavailable", message: msg)
+                return codec.errorResponse(status: .serviceUnavailable, code: "service_unavailable", message: msg)
             }
         }
-        return errorResponse(status: .internalServerError, code: "internal_error", message: String(describing: error))
+        return codec.errorResponse(status: .internalServerError, code: "internal_error", message: String(describing: error))
     }
 
     static func extractBearerToken(from headers: HTTPFields) -> String? {
@@ -646,26 +588,89 @@ public actor ControlAPIServer {
         return String(uri[..<qIndex])
     }
 
-    static func parseQueryItems(from uri: String) -> [String: String] {
-        guard let components = URLComponents(string: uri) ?? URLComponents(string: "http://localhost" + uri),
-              let items = components.queryItems else {
-            return [:]
-        }
-        var map: [String: String] = [:]
-        for item in items {
-            if let value = item.value {
-                map[item.name] = value
-            }
-        }
-        return map
-    }
-
     static func parseBool(_ value: String?) -> Bool {
         guard let value else { return false }
         switch value.lowercased() {
         case "1", "true", "yes": return true
         default: return false
         }
+    }
+}
+
+private final class ControlJSONCodec: @unchecked Sendable {
+    private let encoderBox = Mutex<JSONEncoder>(AcidScopeJSONCodec.makeEncoder())
+    private let decoderBox = Mutex<JSONDecoder>(AcidScopeJSONCodec.makeDecoder())
+
+    func decodeRequiredBody<T: Decodable & Sendable>(_ type: T.Type, from request: Request) async throws -> T {
+        let buffer = try await request.body.collect(upTo: 1_048_576)
+        guard buffer.readableBytes > 0 else {
+            throw ControlAPIError.badRequest("Request body is empty.")
+        }
+        let data = Data(buffer.readableBytesView)
+        return try decoderBox.withLock { try $0.decode(T.self, from: data) }
+    }
+
+    func decodeOptionalBody<T: Decodable & Sendable>(_ type: T.Type, from request: Request) async throws -> T? {
+        let buffer = try await request.body.collect(upTo: 1_048_576)
+        guard buffer.readableBytes > 0 else {
+            return nil
+        }
+        let data = Data(buffer.readableBytesView)
+        return try decoderBox.withLock { try $0.decode(T.self, from: data) }
+    }
+
+    func jsonResponse<T: Encodable>(_ value: T, status: HTTPResponse.Status) -> Response {
+        guard let data = encoderBox.withLock({ try? $0.encode(value) }) else {
+            return errorResponse(status: .internalServerError, code: "encode_error", message: "Failed to encode response.")
+        }
+        var headers = HTTPFields()
+        headers[.contentType] = "application/json; charset=utf-8"
+        headers[.cacheControl] = "no-store"
+        return Response(
+            status: status,
+            headers: headers,
+            body: .init(byteBuffer: ByteBuffer(bytes: data))
+        )
+    }
+
+    func errorResponse(status: HTTPResponse.Status, code: String, message: String) -> Response {
+        let payload = APIErrorResponse(error: message, code: code, message: message)
+        guard let data = encoderBox.withLock({ try? $0.encode(payload) }) else {
+            return Response(status: status)
+        }
+        var headers = HTTPFields()
+        headers[.contentType] = "application/json; charset=utf-8"
+        headers[.cacheControl] = "no-store"
+        return Response(
+            status: status,
+            headers: headers,
+            body: .init(byteBuffer: ByteBuffer(bytes: data))
+        )
+    }
+}
+
+private struct BearerAuthMiddleware: RouterMiddleware {
+    let authProvider: any ControlAuthProvider
+    let codec: ControlJSONCodec
+
+    func handle(
+        _ request: Request,
+        context: ControlRequestContext,
+        next: (Request, ControlRequestContext) async throws -> Response
+    ) async throws -> Response {
+        if authProvider.authRequired {
+            let token = ControlAPIServer.extractBearerToken(from: request.headers)
+            let isLoopback = ControlAPIServer.isLoopbackAddress(context.remoteAddress)
+            guard let token,
+                  await authProvider.authenticate(bearerToken: token, isLoopback: isLoopback) != nil else {
+                return codec.errorResponse(
+                    status: .unauthorized,
+                    code: "unauthorized",
+                    message: "Missing or invalid Bearer token."
+                )
+            }
+        }
+        return try await next(request, context)
     }
 }
 

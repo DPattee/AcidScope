@@ -50,26 +50,41 @@ public final class PresetFileWatcher: @unchecked Sendable {
                 guard let info else { return }
                 let watcher = Unmanaged<PresetFileWatcher>.fromOpaque(info).takeUnretainedValue()
                 let paths = Unmanaged<CFArray>.fromOpaque(eventPaths).takeUnretainedValue() as NSArray
-                let relevantFlags = FSEventStreamEventFlags(
+                let structuralFlags = FSEventStreamEventFlags(
                     kFSEventStreamEventFlagMustScanSubDirs
                     | kFSEventStreamEventFlagUserDropped
                     | kFSEventStreamEventFlagKernelDropped
                     | kFSEventStreamEventFlagRootChanged
                     | kFSEventStreamEventFlagMount
                     | kFSEventStreamEventFlagUnmount
-                    | kFSEventStreamEventFlagItemIsDir
+                )
+                let isDirFlag = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsDir)
+                let rootDirDestructiveFlags = FSEventStreamEventFlags(
+                    kFSEventStreamEventFlagItemRemoved
                     | kFSEventStreamEventFlagItemRenamed
                 )
                 let count = min(numEvents, paths.count)
                 var shouldRescan = false
                 for index in 0..<count {
                     let flags = eventFlags[index]
-                    if (flags & relevantFlags) != 0 {
+                    if (flags & structuralFlags) != 0 {
                         shouldRescan = true
                         break
                     }
-                    if let path = paths[index] as? String,
-                       path.lowercased().hasSuffix(".milk") {
+                    guard let path = paths[index] as? String else { continue }
+                    if (flags & isDirFlag) != 0 {
+                        // Ignore benign metadata/creation events on the watched root itself
+                        // (e.g., mkdir right before watch() or mtime updates from non-.milk files).
+                        if watcher.watchedPaths.contains(path) {
+                            if (flags & rootDirDestructiveFlags) != 0 {
+                                shouldRescan = true
+                                break
+                            }
+                        } else {
+                            shouldRescan = true
+                            break
+                        }
+                    } else if path.lowercased().hasSuffix(".milk") {
                         shouldRescan = true
                         break
                     }

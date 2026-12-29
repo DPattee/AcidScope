@@ -120,6 +120,12 @@ public actor FileLocalAuthTokenStore: LocalAuthTokenStore {
         let fm = FileManager.default
         let dir = url.deletingLastPathComponent()
         let tempURL = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        var movedToTarget = false
+        defer {
+            if !movedToTarget {
+                try? fm.removeItem(at: tempURL)
+            }
+        }
         try data.write(to: tempURL, options: [])
         try fm.setAttributes([.posixPermissions: permissions], ofItemAtPath: tempURL.path)
         if fm.fileExists(atPath: url.path) {
@@ -127,6 +133,7 @@ public actor FileLocalAuthTokenStore: LocalAuthTokenStore {
         } else {
             try fm.moveItem(at: tempURL, to: url)
         }
+        movedToTarget = true
         try fm.setAttributes([.posixPermissions: permissions], ofItemAtPath: url.path)
     }
 

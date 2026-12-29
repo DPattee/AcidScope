@@ -1,5 +1,4 @@
 import AcidScopeProtocol
-import CryptoKit
 import Foundation
 import OSLog
 import Synchronization
@@ -99,7 +98,14 @@ public struct PresetLibrarySnapshot: Sendable {
 }
 
 /// Manages recursive `.milk` preset indexing, stable SHA-256 IDs, favorites, quarantine,
-/// shuffle/history navigation, persistence, and live `FSEvents` folder watching.
+/// shuffle/history/playlist navigation, serialized persistence, and live `FSEvents` watching.
+///
+/// Key architectural guarantees:
+/// - Disk scanning (`PresetScanner`) runs completely outside `stateBox`, then merges against the
+///   *live* `state.store` inside a single lock acquisition so concurrent mutations are never clobbered.
+/// - Navigation (`select`/`next`/`previous`/`random`) and tag/favorite edits execute inside a single
+///   lock acquisition (zero TOCTOU / double-locking).
+/// - Supports streaming pagination (`listPage(...)`) without copying skipped rows.
 public final class PresetManager: @unchecked Sendable {
     public static let favoriteTag = "favorite"
     private static let logger = Logger(subsystem: "com.acidscope.mac", category: "presets")
@@ -110,18 +116,12 @@ public final class PresetManager: @unchecked Sendable {
         var searchText: String
     }
 
-    private struct UserFolderRecord {
-        var url: URL
-        var label: String
-        var exists: Bool
-    }
-
     private struct State {
         var entries: [Entry] = []
         var byId: [String: Int] = [:]
         var pathToId: [String: String] = [:]
         var slugToId: [String: String] = [:]
-        var userFolderRecords: [UserFolderRecord] = []
+        var userFolderRecords: [PresetScanner.UserFolderRecord] = []
         var favoritesCount: Int = 0
         var snapshotGeneration: Int = 0
         var history: [String] = []
@@ -132,56 +132,64 @@ public final class PresetManager: @unchecked Sendable {
         var store: PresetLibraryStoreData
     }
 
+    private struct Callbacks: Sendable {
+        var onLibraryChanged: (@Sendable ([PresetInfo]) -> Void)?
+        var onLibrarySnapshotChanged: (@Sendable (PresetLibrarySnapshot) -> Void)?
+    }
+
     private let bundledFolder: URL?
-    private let storeURL: URL
+    private let storeWriter: PresetStoreWriter
     private let accessProvider: any PresetFolderAccessProvider
     private let stateBox: Mutex<State>
+    private let callbacksBox = Mutex<Callbacks>(Callbacks())
     private var watcher: PresetFileWatcher?
 
-    public var onLibraryChanged: (@Sendable ([PresetInfo]) -> Void)?
+    public var onLibraryChanged: (@Sendable ([PresetInfo]) -> Void)? {
+        get { callbacksBox.withLock { $0.onLibraryChanged } }
+        set { callbacksBox.withLock { $0.onLibraryChanged = newValue } }
+    }
+
+    public var onLibrarySnapshotChanged: (@Sendable (PresetLibrarySnapshot) -> Void)? {
+        get { callbacksBox.withLock { $0.onLibrarySnapshotChanged } }
+        set { callbacksBox.withLock { $0.onLibrarySnapshotChanged = newValue } }
+    }
 
     public init(
         bundledFolder: URL?,
         storeURL: URL = PresetStore.defaultStoreURL(),
         accessProvider: (any PresetFolderAccessProvider)? = nil,
-        enableFileWatcher: Bool = true
+        enableFileWatcher: Bool = true,
+        asyncPersistence: Bool = false
     ) {
         self.bundledFolder = bundledFolder?.standardizedFileURL
-        self.storeURL = storeURL
+        self.storeWriter = PresetStoreWriter(storeURL: storeURL, asyncMode: asyncPersistence)
+
         var loaded = PresetStore.load(from: storeURL)
         PlaylistController.ensureUniqueSlugs(in: &loaded.playlists)
-        let initialFolderURLs = Self.deduplicatedFolderURLs(
+        let initialFolderURLs = PresetScanner.deduplicatedFolderURLs(
             loaded.userFolders.map { URL(fileURLWithPath: $0, isDirectory: true) }
         )
         self.accessProvider = accessProvider ?? DirectPresetFolderAccessProvider(
             initialFolders: initialFolderURLs
         )
-        let fm = FileManager.default
-        var usedLabels = Set<String>()
-        if let bundledFolder = self.bundledFolder,
-           fm.fileExists(atPath: bundledFolder.resolvingSymlinksInPath().path) {
-            usedLabels.insert("starter")
-        }
-        let initialRecords = Self.deduplicatedFolderURLs(self.accessProvider.currentFolders()).map { url in
-            UserFolderRecord(
-                url: url,
-                label: Self.uniqueRootLabel(for: url, usedLowercased: &usedLabels),
-                exists: fm.fileExists(atPath: url.resolvingSymlinksInPath().path)
-            )
-        }
+        let initialRecords = PresetScanner.initialUserFolderRecords(
+            bundledFolder: self.bundledFolder,
+            folders: self.accessProvider.currentFolders()
+        )
         self.stateBox = Mutex(State(userFolderRecords: initialRecords, store: loaded))
 
         if enableFileWatcher {
             self.watcher = PresetFileWatcher { [weak self] in
                 guard let self else { return }
                 _ = self.rescan()
-                self.onLibraryChanged?(self.list())
+                self.notifyLibraryChanged()
             }
         }
     }
 
     deinit {
         watcher?.stop()
+        storeWriter.flush()
         let active = stateBox.withLock { state -> [URL] in
             let urls = Array(state.activePersistentFolders.values)
             state.activePersistentFolders.removeAll()
@@ -189,6 +197,22 @@ public final class PresetManager: @unchecked Sendable {
         }
         for url in active {
             accessProvider.endPersistentAccess(for: url)
+        }
+    }
+
+    /// Blocks until any queued background persistence writes have completed atomically on disk.
+    public func flushPersistence() {
+        storeWriter.flush()
+    }
+
+    private func notifyLibraryChanged() {
+        let callbacks = callbacksBox.withLock { ($0.onLibrarySnapshotChanged, $0.onLibraryChanged) }
+        if let onSnap = callbacks.0 {
+            let snap = librarySnapshot()
+            onSnap(snap)
+            callbacks.1?(snap.presets)
+        } else if let onList = callbacks.1 {
+            onList(list())
         }
     }
 
@@ -224,153 +248,94 @@ public final class PresetManager: @unchecked Sendable {
 
     @discardableResult
     public func rescan() -> PresetRescanResponse {
-        let storeSnapshot = stateBox.withLock { $0.store }
-        let configuredUserFolders = Self.deduplicatedFolderURLs(accessProvider.currentFolders())
-        var discovered: [Entry] = []
-        var seenIds = Set<String>()
-        let fm = FileManager.default
+        // Perform pure filesystem enumeration outside the lock so UI/API readers stay unblocked.
+        let scanOutput = PresetScanner.scan(
+            bundledFolder: bundledFolder,
+            accessProvider: accessProvider
+        )
 
-        func scanRoot(label rootLabel: String, url rootURL: URL) {
-            let resolvedRoot = rootURL.standardizedFileURL.resolvingSymlinksInPath()
-            guard let enumerator = fm.enumerator(
-                at: resolvedRoot,
-                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
-                options: [.skipsHiddenFiles]
-            ) else { return }
+        // Merge scanned files against the CURRENT `state.store` inside the lock so concurrent
+        // favorite/tag/quarantine edits that landed during disk scanning are never clobbered.
+        let (totalCount, addedCount) = stateBox.withLock { state -> (Int, Int) in
+            let previousIds = Set(state.byId.keys)
+            var entries: [Entry] = []
+            var byId: [String: Int] = [:]
+            var pathToId: [String: String] = [:]
+            var slugToId: [String: String] = [:]
+            var usedSlugs = Set<String>()
+            var favoritesCount = 0
 
-            let canonicalRootPrefix = resolvedRoot.path.hasSuffix("/")
-                ? resolvedRoot.path
-                : resolvedRoot.path + "/"
+            entries.reserveCapacity(scanOutput.files.count)
+            byId.reserveCapacity(scanOutput.files.count)
+            pathToId.reserveCapacity(scanOutput.files.count)
+            slugToId.reserveCapacity(scanOutput.files.count)
+            usedSlugs.reserveCapacity(scanOutput.files.count)
 
-            for case let fileURL as URL in enumerator {
-                guard fileURL.pathExtension.lowercased() == "milk" else { continue }
-                let standardizedFile = fileURL.standardizedFileURL
-                let targetURL = standardizedFile.resolvingSymlinksInPath()
-                guard let values = try? targetURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-                      values.isRegularFile == true else { continue }
-
-                let relativePath: String
-                if standardizedFile.path.hasPrefix(canonicalRootPrefix) {
-                    relativePath = String(standardizedFile.path.dropFirst(canonicalRootPrefix.count))
-                } else if targetURL.path.hasPrefix(canonicalRootPrefix) {
-                    relativePath = String(targetURL.path.dropFirst(canonicalRootPrefix.count))
-                } else {
-                    relativePath = standardizedFile.lastPathComponent
-                }
-                let fileSize = values.fileSize ?? 0
-                let id = Self.stablePresetId(relativePath: "\(rootLabel)/\(relativePath)", fileSize: fileSize)
-                guard seenIds.insert(id).inserted else { continue }
-
-                let parsed = Self.parseFileName(standardizedFile.deletingPathExtension().lastPathComponent)
-                let relDir = (relativePath as NSString).deletingLastPathComponent
-                let folderName = relDir.isEmpty ? rootLabel : "\(rootLabel)/\(relDir)"
-                let quarantineReason = storeSnapshot.quarantined[id]
-                var tags = storeSnapshot.tagsByPresetId[id].map(Self.normalizeTags) ?? parsed.tags
-                let isFavorite = storeSnapshot.favoriteIds.contains(id) || tags.contains(Self.favoriteTag)
+            var added = 0
+            for (idx, file) in scanOutput.files.enumerated() {
+                let quarantineReason = state.store.quarantined[file.id]
+                var tags = state.store.tagsByPresetId[file.id].map(PresetScanner.normalizeTags) ?? []
+                let isFavorite = state.store.favoriteIds.contains(file.id) || tags.contains(Self.favoriteTag)
                 if isFavorite && !tags.contains(Self.favoriteTag) {
-                    tags = Self.normalizeTags(tags + [Self.favoriteTag])
+                    tags = PresetScanner.normalizeTags(tags + [Self.favoriteTag])
                 }
+
+                let baseSlug = AcidScopeSlug.make(from: file.title, fallback: "preset-\(file.id.prefix(8))")
+                let uniqueSlug = AcidScopeSlug.unique(base: baseSlug, existing: usedSlugs)
+                usedSlugs.insert(uniqueSlug)
 
                 let info = PresetInfo(
-                    id: id,
-                    title: parsed.title,
-                    author: parsed.author,
-                    folder: folderName,
-                    fileName: standardizedFile.lastPathComponent,
+                    id: file.id,
+                    slug: uniqueSlug,
+                    title: file.title,
+                    author: file.author,
+                    folder: file.folder,
+                    fileName: file.fileName,
                     isFavorite: isFavorite,
                     isQuarantined: quarantineReason != nil,
                     quarantineReason: quarantineReason,
                     tags: tags
                 )
-                discovered.append(Entry(info: info, fileURL: targetURL, searchText: ""))
-            }
-        }
 
-        var usedLabels = Set<String>()
-        if let bundledFolder, fm.fileExists(atPath: bundledFolder.resolvingSymlinksInPath().path) {
-            usedLabels.insert("starter")
-            scanRoot(label: "Starter", url: bundledFolder)
-        }
-        var userFolderRecords: [UserFolderRecord] = []
-        for folderURL in configuredUserFolders {
-            let label = Self.uniqueRootLabel(for: folderURL, usedLowercased: &usedLabels)
-            var exists = false
-            try? accessProvider.withAccessSync(to: folderURL) { accessibleURL in
-                let standardized = accessibleURL.standardizedFileURL
-                let resolved = standardized.resolvingSymlinksInPath()
-                exists = fm.fileExists(atPath: standardized.path) || fm.fileExists(atPath: resolved.path)
-                if exists {
-                    scanRoot(label: label, url: resolved)
+                entries.append(
+                    Entry(
+                        info: info,
+                        fileURL: file.fileURL,
+                        searchText: PresetScanner.makeSearchText(for: info)
+                    )
+                )
+                if isFavorite { favoritesCount += 1 }
+                byId[file.id] = idx
+                pathToId[file.fileURL.path] = file.id
+                slugToId[uniqueSlug] = file.id
+                if !previousIds.contains(file.id) {
+                    added += 1
                 }
             }
-            userFolderRecords.append(UserFolderRecord(url: folderURL, label: label, exists: exists))
-        }
 
-        discovered.sort { lhs, rhs in
-            if lhs.info.folder != rhs.info.folder {
-                return Self.compareFolderPaths(lhs.info.folder, rhs.info.folder)
-            }
-            let titleOrder = lhs.info.title.localizedCaseInsensitiveCompare(rhs.info.title)
-            if titleOrder != .orderedSame {
-                return titleOrder == .orderedAscending
-            }
-            return lhs.info.id < rhs.info.id
-        }
-
-        var byId: [String: Int] = [:]
-        var pathToId: [String: String] = [:]
-        var slugToId: [String: String] = [:]
-        var usedSlugs = Set<String>()
-        var favoritesCount = 0
-        byId.reserveCapacity(discovered.count)
-        pathToId.reserveCapacity(discovered.count)
-        slugToId.reserveCapacity(discovered.count)
-        usedSlugs.reserveCapacity(discovered.count)
-        for idx in discovered.indices {
-            let entry = discovered[idx]
-            let baseSlug = AcidScopeSlug.make(from: entry.info.title, fallback: "preset-\(entry.info.id.prefix(8))")
-            let uniqueSlug = AcidScopeSlug.unique(base: baseSlug, existing: usedSlugs)
-            usedSlugs.insert(uniqueSlug)
-            if uniqueSlug != entry.info.slug {
-                discovered[idx].info = entry.info.updating(slug: uniqueSlug)
-            }
-            let finalInfo = discovered[idx].info
-            discovered[idx].searchText = Self.makeSearchText(for: finalInfo)
-            if finalInfo.isFavorite {
-                favoritesCount += 1
-            }
-            byId[finalInfo.id] = idx
-            pathToId[discovered[idx].fileURL.path] = finalInfo.id
-            slugToId[uniqueSlug] = finalInfo.id
-        }
-
-        let addedCount = stateBox.withLock { state -> Int in
-            let previousIds = Set(state.byId.keys)
-            state.entries = discovered
+            state.entries = entries
             state.byId = byId
             state.pathToId = pathToId
             state.slugToId = slugToId
-            state.userFolderRecords = userFolderRecords
+            state.userFolderRecords = scanOutput.userFolderRecords
             state.favoritesCount = favoritesCount
             state.snapshotGeneration &+= 1
+
             if let current = state.currentPresetId, byId[current] == nil {
-                state.currentPresetId = discovered.first { !$0.info.isQuarantined }?.info.id
+                state.currentPresetId = entries.first { !$0.info.isQuarantined }?.info.id
             }
-            var added = 0
-            for entry in discovered where !previousIds.contains(entry.info.id) {
-                added += 1
-            }
-            return added
+
+            return (entries.count, added)
         }
 
-        updateWatchedDirectories(for: configuredUserFolders)
-        return PresetRescanResponse(totalCount: discovered.count, addedCount: addedCount)
+        updateWatchedDirectories(for: scanOutput.configuredUserFolders)
+        return PresetRescanResponse(totalCount: totalCount, addedCount: addedCount)
     }
 
     private func updateWatchedDirectories(for folders: [URL]) {
         guard let watcher else { return }
         let desired = Dictionary(
-            folders.map { ($0.standardizedFileURL.path, Self.normalizedFolderURL($0)) },
+            folders.map { ($0.standardizedFileURL.path, PresetScanner.normalizedFolderURL($0)) },
             uniquingKeysWith: { first, _ in first }
         )
         let currentPaths = stateBox.withLock { Set($0.activePersistentFolders.keys) }
@@ -406,34 +371,34 @@ public final class PresetManager: @unchecked Sendable {
     }
 
     public func addUserFolder(_ url: URL) async throws -> PresetRescanResponse {
-        let normalized = Self.normalizedFolderURL(url)
+        let normalized = PresetScanner.normalizedFolderURL(url)
         try await accessProvider.addFolder(normalized)
         let snapshot = stateBox.withLock { state -> PresetLibraryStoreData in
-            if !state.store.userFolders.contains(where: { Self.normalizedFolderPath($0) == normalized.path }) {
+            if !state.store.userFolders.contains(where: { PresetScanner.normalizedFolderPath($0) == normalized.path }) {
                 state.store.userFolders.append(normalized.path)
             }
             return state.store
         }
-        PresetStore.save(snapshot, to: storeURL)
+        storeWriter.save(snapshot)
         let result = rescan()
-        onLibraryChanged?(list())
+        notifyLibraryChanged()
         return result
     }
 
     public func removeUserFolder(_ url: URL) async throws -> PresetRescanResponse {
-        let normalized = Self.normalizedFolderURL(url)
+        let normalized = PresetScanner.normalizedFolderURL(url)
         try await accessProvider.removeFolder(normalized)
         let snapshot = stateBox.withLock { state -> PresetLibraryStoreData in
-            state.store.userFolders.removeAll { Self.normalizedFolderPath($0) == normalized.path }
+            state.store.userFolders.removeAll { PresetScanner.normalizedFolderPath($0) == normalized.path }
             return state.store
         }
-        PresetStore.save(snapshot, to: storeURL)
+        storeWriter.save(snapshot)
         let result = rescan()
-        onLibraryChanged?(list())
+        notifyLibraryChanged()
         return result
     }
 
-    // MARK: - Queries
+    // MARK: - Queries & Streaming Pagination
 
     public func folderSummaries() -> [PresetFolderInfo] {
         stateBox.withLock { state in
@@ -453,58 +418,12 @@ public final class PresetManager: @unchecked Sendable {
         }
     }
 
-    private static func folderSummariesLocked(
-        in state: State,
-        countsByPath: [String: Int]
-    ) -> [PresetFolderInfo] {
-        var allPaths = Set(countsByPath.keys)
-        for record in state.userFolderRecords {
-            allPaths.insert(record.label)
-        }
-        let userRootByLabel = Dictionary(
-            state.userFolderRecords.map { ($0.label, $0.url) },
-            uniquingKeysWith: { first, _ in first }
-        )
-        return allPaths.sorted(by: Self.compareFolderPaths).map { path in
-            let components = path.split(separator: "/").map(String.init)
-            let displayName = components.last ?? path
-            let depth = max(0, components.count - 1)
-            let rootURL = userRootByLabel[path]
-            return PresetFolderInfo(
-                path: path,
-                displayName: displayName,
-                depth: depth,
-                presetCount: countsByPath[path] ?? 0,
-                isUserRoot: rootURL != nil,
-                rootURL: rootURL
-            )
-        }
-    }
-
-    private static func userFolderInfosLocked(
-        in state: State,
-        countsByPath: [String: Int]
-    ) -> [PresetUserFolderInfo] {
-        state.userFolderRecords.map { record in
-            PresetUserFolderInfo(
-                url: record.url,
-                label: record.label,
-                presetCount: countsByPath[record.label] ?? 0,
-                exists: record.exists
-            )
-        }
-    }
-
     public func allTags() -> [TagSummary] {
-        stateBox.withLock { state in
-            Self.computeTagsLocked(in: state)
-        }
+        stateBox.withLock { Self.computeTagsLocked(in: $0) }
     }
 
     public func playlistPlayableCounts() -> [String: Int] {
-        stateBox.withLock { state in
-            Self.computePlaylistPlayableCountsLocked(in: state)
-        }
+        stateBox.withLock { Self.computePlaylistPlayableCountsLocked(in: $0) }
     }
 
     public func librarySnapshot() -> PresetLibrarySnapshot {
@@ -538,31 +457,6 @@ public final class PresetManager: @unchecked Sendable {
         }
     }
 
-    private static func computeTagsLocked(in state: State) -> [TagSummary] {
-        var counts: [String: Int] = [:]
-        for entry in state.entries {
-            for tag in entry.info.tags {
-                counts[tag, default: 0] += 1
-            }
-        }
-        return counts
-            .map { TagSummary(tag: $0.key, count: $0.value) }
-            .sorted { $0.tag.localizedCaseInsensitiveCompare($1.tag) == .orderedAscending }
-    }
-
-    private static func computePlaylistPlayableCountsLocked(in state: State) -> [String: Int] {
-        var result: [String: Int] = [:]
-        result.reserveCapacity(state.store.playlists.count)
-        for playlist in state.store.playlists {
-            var count = 0
-            for id in playlist.presetIds where isPlayableLocked(id, in: state) {
-                count += 1
-            }
-            result[playlist.id] = count
-        }
-        return result
-    }
-
     public func list(
         query: String? = nil,
         folder: String? = nil,
@@ -571,9 +465,35 @@ public final class PresetManager: @unchecked Sendable {
         tags: Set<String> = [],
         playlistId: String? = nil
     ) -> [PresetInfo] {
+        listPage(
+            query: query,
+            folder: folder,
+            favoritesOnly: favoritesOnly,
+            tag: tag,
+            tags: tags,
+            playlistId: playlistId,
+            limit: Int.max,
+            offset: 0
+        ).items
+    }
+
+    /// Streaming filtered & paginated query that only materializes `[PresetInfo]` items
+    /// falling within `[offset ..< offset + limit]`, avoiding full-library array copies for REST pagination.
+    public func listPage(
+        query: String? = nil,
+        folder: String? = nil,
+        favoritesOnly: Bool = false,
+        tag: String? = nil,
+        tags: Set<String> = [],
+        playlistId: String? = nil,
+        limit: Int = 50,
+        offset: Int = 0
+    ) -> PresetListResponse {
+        let clampedOffset = max(0, offset)
+        let clampedLimit = max(0, limit)
         let trimmedQuery = query?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        var requiredTags = Set(tags.compactMap(Self.normalizeTag))
-        if let singleTag = tag.flatMap(Self.normalizeTag) {
+        var requiredTags = Set(tags.compactMap(PresetScanner.normalizeTag))
+        if let singleTag = tag.flatMap(PresetScanner.normalizeTag) {
             requiredTags.insert(singleTag)
         }
         let hasFolderFilter = !(folder?.isEmpty ?? true)
@@ -582,13 +502,23 @@ public final class PresetManager: @unchecked Sendable {
 
         return stateBox.withLock { state in
             if !hasAnyFilter {
-                return state.entries.map(\.info)
+                let total = state.entries.count
+                guard clampedLimit > 0, clampedOffset < total else {
+                    return PresetListResponse(items: [], totalCount: total, limit: clampedLimit, offset: clampedOffset)
+                }
+                let end = min(total, clampedOffset + clampedLimit)
+                var page: [PresetInfo] = []
+                page.reserveCapacity(end - clampedOffset)
+                for idx in clampedOffset..<end {
+                    page.append(state.entries[idx].info)
+                }
+                return PresetListResponse(items: page, totalCount: total, limit: clampedLimit, offset: clampedOffset)
             }
 
             func matches(_ entry: Entry) -> Bool {
                 let info = entry.info
                 if favoritesOnly && !info.isFavorite { return false }
-                if let folder, !folder.isEmpty, !Self.folder(info.folder, matches: folder) { return false }
+                if let folder, !folder.isEmpty, !PresetScanner.folder(info.folder, matches: folder) { return false }
                 if !requiredTags.isEmpty && !requiredTags.allSatisfy({ info.tags.contains($0) }) {
                     return false
                 }
@@ -598,66 +528,44 @@ public final class PresetManager: @unchecked Sendable {
                 return true
             }
 
-            var results: [PresetInfo] = []
+            var matchedCount = 0
+            var page: [PresetInfo] = []
+            if clampedLimit < Int.max {
+                page.reserveCapacity(min(clampedLimit, 256))
+            }
+
             if let playlistId, !playlistId.isEmpty {
                 guard let resolvedId = Self.resolvePlaylistIdLocked(playlistId, in: state),
                       let playlist = state.store.playlists.first(where: { $0.id == resolvedId }) else {
-                    return []
+                    return PresetListResponse(items: [], totalCount: 0, limit: clampedLimit, offset: clampedOffset)
                 }
-                results.reserveCapacity(playlist.presetIds.count)
                 for id in playlist.presetIds {
                     guard let idx = state.byId[id] else { continue }
                     let entry = state.entries[idx]
                     if matches(entry) {
-                        results.append(entry.info)
+                        if matchedCount >= clampedOffset && page.count < clampedLimit {
+                            page.append(entry.info)
+                        }
+                        matchedCount += 1
                     }
                 }
             } else {
                 for entry in state.entries {
                     if matches(entry) {
-                        results.append(entry.info)
+                        if matchedCount >= clampedOffset && page.count < clampedLimit {
+                            page.append(entry.info)
+                        }
+                        matchedCount += 1
                     }
                 }
             }
-            return results
-        }
-    }
 
-    private static func resolvePresetIdLocked(_ idOrSlug: String, in state: State) -> String? {
-        if state.byId[idOrSlug] != nil {
-            return idOrSlug
+            return PresetListResponse(items: page, totalCount: matchedCount, limit: clampedLimit, offset: clampedOffset)
         }
-        let trimmed = idOrSlug.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        if let matched = state.slugToId[trimmed.lowercased()] {
-            return matched
-        }
-        if let normalized = AcidScopeSlug.normalize(trimmed) {
-            return state.slugToId[normalized]
-        }
-        return nil
-    }
-
-    private static func resolvePlaylistIdLocked(_ idOrSlug: String, in state: State) -> String? {
-        if state.store.playlists.contains(where: { $0.id == idOrSlug }) {
-            return idOrSlug
-        }
-        let trimmed = idOrSlug.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let lowered = trimmed.lowercased()
-        if let matched = state.store.playlists.first(where: { $0.slug == lowered })?.id {
-            return matched
-        }
-        if let normalized = AcidScopeSlug.normalize(trimmed) {
-            return state.store.playlists.first(where: { $0.slug == normalized })?.id
-        }
-        return nil
     }
 
     public func resolvePresetId(_ idOrSlug: String) -> String? {
-        stateBox.withLock { state in
-            Self.resolvePresetIdLocked(idOrSlug, in: state)
-        }
+        stateBox.withLock { Self.resolvePresetIdLocked(idOrSlug, in: $0) }
     }
 
     public func preset(id: String) -> PresetInfo? {
@@ -668,9 +576,7 @@ public final class PresetManager: @unchecked Sendable {
     }
 
     public func index(of presetId: String) -> Int? {
-        stateBox.withLock { state in
-            state.byId[presetId]
-        }
+        stateBox.withLock { $0.byId[presetId] }
     }
 
     public func preset(matching idOrSlug: String) -> PresetInfo? {
@@ -684,9 +590,7 @@ public final class PresetManager: @unchecked Sendable {
     }
 
     public func resolvePlaylistId(_ idOrSlug: String) -> String? {
-        stateBox.withLock { state in
-            Self.resolvePlaylistIdLocked(idOrSlug, in: state)
-        }
+        stateBox.withLock { Self.resolvePlaylistIdLocked(idOrSlug, in: $0) }
     }
 
     public func playlist(matching idOrSlug: String) -> PresetPlaylist? {
@@ -733,106 +637,59 @@ public final class PresetManager: @unchecked Sendable {
 
     @discardableResult
     public func createPlaylist(name: String, presetIds: [String] = []) -> PresetPlaylist? {
-        let result = stateBox.withLock { state -> (PresetPlaylist, PresetLibraryStoreData)? in
-            guard let created = PlaylistController.create(name: name, presetIds: presetIds, in: &state.store.playlists) else {
-                return nil
-            }
-            return (created, state.store)
+        mutateStore { state in
+            PlaylistController.create(name: name, presetIds: presetIds, in: &state.store.playlists)
         }
-        guard let result else { return nil }
-        PresetStore.save(result.1, to: storeURL)
-        return result.0
     }
 
     @discardableResult
     public func renamePlaylist(id: String, name: String) -> PresetPlaylist? {
-        let result = stateBox.withLock { state -> (PresetPlaylist, PresetLibraryStoreData)? in
-            guard let updated = PlaylistController.rename(id: id, name: name, in: &state.store.playlists) else {
-                return nil
-            }
-            return (updated, state.store)
+        mutateStore { state in
+            PlaylistController.rename(id: id, name: name, in: &state.store.playlists)
         }
-        guard let result else { return nil }
-        PresetStore.save(result.1, to: storeURL)
-        return result.0
     }
 
     @discardableResult
     public func duplicatePlaylist(id: String, newName: String? = nil) -> PresetPlaylist? {
-        let result = stateBox.withLock { state -> (PresetPlaylist, PresetLibraryStoreData)? in
-            guard let copy = PlaylistController.duplicate(id: id, newName: newName, in: &state.store.playlists) else {
-                return nil
-            }
-            return (copy, state.store)
+        mutateStore { state in
+            PlaylistController.duplicate(id: id, newName: newName, in: &state.store.playlists)
         }
-        guard let result else { return nil }
-        PresetStore.save(result.1, to: storeURL)
-        return result.0
     }
 
     @discardableResult
     public func deletePlaylist(id: String) -> Bool {
-        let snapshot = stateBox.withLock { state -> PresetLibraryStoreData? in
-            guard PlaylistController.delete(id: id, in: &state.store.playlists, activePlaylistId: &state.store.activePlaylistId) else {
-                return nil
-            }
-            return state.store
+        let didDelete: Bool? = mutateStore { state in
+            PlaylistController.delete(id: id, in: &state.store.playlists, activePlaylistId: &state.store.activePlaylistId) ? true : nil
         }
-        guard let snapshot else { return false }
-        PresetStore.save(snapshot, to: storeURL)
-        return true
+        return didDelete ?? false
     }
 
     @discardableResult
     public func setPlaylistPresets(playlistId: String, presetIds: [String]) -> PresetPlaylist? {
-        let result = stateBox.withLock { state -> (PresetPlaylist, PresetLibraryStoreData)? in
-            guard let updated = PlaylistController.setPresets(playlistId: playlistId, presetIds: presetIds, in: &state.store.playlists) else {
-                return nil
-            }
-            return (updated, state.store)
+        mutateStore { state in
+            PlaylistController.setPresets(playlistId: playlistId, presetIds: presetIds, in: &state.store.playlists)
         }
-        guard let result else { return nil }
-        PresetStore.save(result.1, to: storeURL)
-        return result.0
     }
 
     @discardableResult
     public func addPresets(_ presetIds: [String], toPlaylist playlistId: String) -> PresetPlaylist? {
-        let result = stateBox.withLock { state -> (PresetPlaylist, PresetLibraryStoreData)? in
-            guard let updated = PlaylistController.addPresets(presetIds, to: playlistId, in: &state.store.playlists) else {
-                return nil
-            }
-            return (updated, state.store)
+        mutateStore { state in
+            PlaylistController.addPresets(presetIds, to: playlistId, in: &state.store.playlists)
         }
-        guard let result else { return nil }
-        PresetStore.save(result.1, to: storeURL)
-        return result.0
     }
 
     @discardableResult
     public func removePresets(_ presetIds: [String], fromPlaylist playlistId: String) -> PresetPlaylist? {
-        let result = stateBox.withLock { state -> (PresetPlaylist, PresetLibraryStoreData)? in
-            guard let updated = PlaylistController.removePresets(Set(presetIds), from: playlistId, in: &state.store.playlists) else {
-                return nil
-            }
-            return (updated, state.store)
+        mutateStore { state in
+            PlaylistController.removePresets(Set(presetIds), from: playlistId, in: &state.store.playlists)
         }
-        guard let result else { return nil }
-        PresetStore.save(result.1, to: storeURL)
-        return result.0
     }
 
     @discardableResult
     public func movePresets(inPlaylist playlistId: String, fromOffsets: IndexSet, toOffset: Int) -> PresetPlaylist? {
-        let result = stateBox.withLock { state -> (PresetPlaylist, PresetLibraryStoreData)? in
-            guard let updated = PlaylistController.movePresets(in: playlistId, fromOffsets: fromOffsets, toOffset: toOffset, in: &state.store.playlists) else {
-                return nil
-            }
-            return (updated, state.store)
+        mutateStore { state in
+            PlaylistController.movePresets(in: playlistId, fromOffsets: fromOffsets, toOffset: toOffset, in: &state.store.playlists)
         }
-        guard let result else { return nil }
-        PresetStore.save(result.1, to: storeURL)
-        return result.0
     }
 
     @discardableResult
@@ -842,59 +699,506 @@ public final class PresetManager: @unchecked Sendable {
         fromOffsets: IndexSet,
         toOffset: Int
     ) -> PresetPlaylist? {
-        let result = stateBox.withLock { state -> (PresetPlaylist, PresetLibraryStoreData)? in
-            guard let updated = PlaylistController.moveVisiblePresets(
+        mutateStore { state in
+            PlaylistController.moveVisiblePresets(
                 in: playlistId,
                 visiblePresetIds: visiblePresetIds,
                 fromOffsets: fromOffsets,
                 toOffset: toOffset,
                 in: &state.store.playlists
-            ) else {
-                return nil
-            }
-            return (updated, state.store)
+            )
         }
-        guard let result else { return nil }
-        PresetStore.save(result.1, to: storeURL)
-        return result.0
     }
 
     @discardableResult
     public func movePlaylists(fromOffsets: IndexSet, toOffset: Int) -> Bool {
-        let snapshot = stateBox.withLock { state -> PresetLibraryStoreData? in
-            guard PlaylistController.movePlaylists(
-                fromOffsets: fromOffsets,
-                toOffset: toOffset,
-                in: &state.store.playlists
-            ) else {
-                return nil
-            }
-            return state.store
+        let moved: Bool? = mutateStore { state in
+            PlaylistController.movePlaylists(fromOffsets: fromOffsets, toOffset: toOffset, in: &state.store.playlists) ? true : nil
         }
-        guard let snapshot else { return false }
-        PresetStore.save(snapshot, to: storeURL)
-        return true
+        return moved ?? false
     }
 
     @discardableResult
     public func setActivePlaylist(id: String?) -> Bool {
-        let snapshot = stateBox.withLock { state -> PresetLibraryStoreData? in
+        let updated: Bool? = mutateStore { state in
             if let id {
-                guard let resolvedId = Self.resolvePlaylistIdLocked(id, in: state) else {
-                    return nil
-                }
+                guard let resolvedId = Self.resolvePlaylistIdLocked(id, in: state) else { return nil }
                 state.store.activePlaylistId = resolvedId
             } else {
                 state.store.activePlaylistId = nil
             }
-            return state.store
+            return true
         }
-        guard let snapshot else { return false }
-        PresetStore.save(snapshot, to: storeURL)
-        return true
+        return updated ?? false
     }
 
-    // MARK: - Navigation & Selection
+    private func mutateStore<Result>(_ body: (inout State) -> Result?) -> Result? {
+        let outcome = stateBox.withLock { state -> (Result, PresetLibraryStoreData)? in
+            guard let result = body(&state) else { return nil }
+            state.snapshotGeneration &+= 1
+            return (result, state.store)
+        }
+        guard let (result, storeSnapshot) = outcome else { return nil }
+        storeWriter.save(storeSnapshot)
+        return result
+    }
+
+    // MARK: - Single-Lock Navigation & Selection (Zero TOCTOU)
+
+    @discardableResult
+    public func select(id: String, recordHistory: Bool = true) -> (info: PresetInfo, url: URL)? {
+        stateBox.withLock { state in
+            Self.selectLocked(idOrSlug: id, recordHistory: recordHistory, in: &state)
+        }
+    }
+
+    @discardableResult
+    public func next() -> (info: PresetInfo, url: URL)? {
+        stateBox.withLock { state -> (info: PresetInfo, url: URL)? in
+            if let playlist = Self.activePlaylistLocked(in: state) {
+                let playableIds = Self.playlistPlayableIdsLocked(playlist, in: state)
+                guard !playableIds.isEmpty else { return nil }
+                let playableSet = Set(playableIds)
+
+                if state.historyIndex + 1 < state.history.count {
+                    var idx = state.historyIndex + 1
+                    while idx < state.history.count {
+                        let nextHistId = state.history[idx]
+                        if playableSet.contains(nextHistId) {
+                            state.historyIndex = idx
+                            return Self.selectResolvedLocked(id: nextHistId, recordHistory: false, in: &state)
+                        }
+                        idx += 1
+                    }
+                }
+                guard let chosen = PlaylistController.nextPresetId(
+                    currentId: state.currentPresetId,
+                    isShuffled: state.isShuffled,
+                    playableIds: playableIds
+                ) else {
+                    return nil
+                }
+                return Self.selectResolvedLocked(id: chosen, recordHistory: true, in: &state)
+            }
+
+            let count = state.entries.count
+            guard count > 0 else { return nil }
+
+            if state.historyIndex + 1 < state.history.count {
+                var idx = state.historyIndex + 1
+                while idx < state.history.count {
+                    let nextHistId = state.history[idx]
+                    if Self.isPlayableLocked(nextHistId, in: state) {
+                        state.historyIndex = idx
+                        return Self.selectResolvedLocked(id: nextHistId, recordHistory: false, in: &state)
+                    }
+                    idx += 1
+                }
+            }
+
+            if state.isShuffled && count > 1 {
+                guard let chosen = Self.randomPlayableLibraryIdLocked(in: state, excludingCurrent: true) else {
+                    return nil
+                }
+                return Self.selectResolvedLocked(id: chosen, recordHistory: true, in: &state)
+            }
+
+            let startIndex: Int
+            if let currentId = state.currentPresetId, let currentIndex = state.byId[currentId] {
+                startIndex = (currentIndex + 1) % count
+            } else {
+                startIndex = 0
+            }
+            for step in 0..<count {
+                let candidate = state.entries[(startIndex + step) % count].info
+                if !candidate.isQuarantined {
+                    return Self.selectResolvedLocked(id: candidate.id, recordHistory: true, in: &state)
+                }
+            }
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func previous() -> (info: PresetInfo, url: URL)? {
+        stateBox.withLock { state -> (info: PresetInfo, url: URL)? in
+            if let playlist = Self.activePlaylistLocked(in: state) {
+                let playableIds = Self.playlistPlayableIdsLocked(playlist, in: state)
+                guard !playableIds.isEmpty else { return nil }
+                let playableSet = Set(playableIds)
+
+                var idx = state.historyIndex - 1
+                while idx >= 0 {
+                    let candidateId = state.history[idx]
+                    if playableSet.contains(candidateId) {
+                        state.historyIndex = idx
+                        return Self.selectResolvedLocked(id: candidateId, recordHistory: false, in: &state)
+                    }
+                    idx -= 1
+                }
+                guard let chosen = PlaylistController.previousPresetId(
+                    currentId: state.currentPresetId,
+                    playableIds: playableIds
+                ) else {
+                    return nil
+                }
+                return Self.selectResolvedLocked(id: chosen, recordHistory: true, in: &state)
+            }
+
+            let count = state.entries.count
+            guard count > 0 else { return nil }
+
+            var idx = state.historyIndex - 1
+            while idx >= 0 {
+                let candidateId = state.history[idx]
+                if Self.isPlayableLocked(candidateId, in: state) {
+                    state.historyIndex = idx
+                    return Self.selectResolvedLocked(id: candidateId, recordHistory: false, in: &state)
+                }
+                idx -= 1
+            }
+
+            let startIndex: Int
+            if let currentId = state.currentPresetId, let currentIndex = state.byId[currentId] {
+                startIndex = (currentIndex - 1 + count) % count
+            } else {
+                startIndex = count - 1
+            }
+            for step in 0..<count {
+                let candidate = state.entries[(startIndex - step + count) % count].info
+                if !candidate.isQuarantined {
+                    return Self.selectResolvedLocked(id: candidate.id, recordHistory: true, in: &state)
+                }
+            }
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func random(favoritesOnly: Bool = false, playlistId: String? = nil, tag: String? = nil) -> (info: PresetInfo, url: URL)? {
+        let normalizedTag = tag.flatMap(PresetScanner.normalizeTag)
+        return stateBox.withLock { state -> (info: PresetInfo, url: URL)? in
+            let chosenId: String?
+            if let playlist = Self.activePlaylistLocked(in: state, overrideId: playlistId) {
+                var candidates: [String] = []
+                candidates.reserveCapacity(playlist.presetIds.count)
+                for id in playlist.presetIds {
+                    guard let idx = state.byId[id] else { continue }
+                    let info = state.entries[idx].info
+                    if info.isQuarantined { continue }
+                    if favoritesOnly && !info.isFavorite { continue }
+                    if let normalizedTag, !info.tags.contains(normalizedTag) { continue }
+                    candidates.append(id)
+                }
+                if candidates.count > 1, let cur = state.currentPresetId {
+                    chosenId = candidates.filter { $0 != cur }.randomElement()
+                } else {
+                    chosenId = candidates.randomElement()
+                }
+            } else if !favoritesOnly && normalizedTag == nil {
+                chosenId = Self.randomPlayableLibraryIdLocked(in: state, excludingCurrent: true)
+            } else {
+                var candidates: [String] = []
+                for entry in state.entries {
+                    let info = entry.info
+                    if info.isQuarantined { continue }
+                    if favoritesOnly && !info.isFavorite { continue }
+                    if let normalizedTag, !info.tags.contains(normalizedTag) { continue }
+                    candidates.append(info.id)
+                }
+                if candidates.count > 1, let cur = state.currentPresetId {
+                    chosenId = candidates.filter { $0 != cur }.randomElement()
+                } else {
+                    chosenId = candidates.randomElement()
+                }
+            }
+
+            guard let chosenId else { return nil }
+            return Self.selectResolvedLocked(id: chosenId, recordHistory: true, in: &state)
+        }
+    }
+
+    // MARK: - Single-Lock Tags, Favorites & Quarantine
+
+    @discardableResult
+    public func setTags(_ tags: [String], for presetId: String) -> PresetInfo? {
+        let normalized = PresetScanner.normalizeTags(tags)
+        return mutateStore { state in
+            Self.applyTagsLocked(normalized, to: presetId, in: &state)
+        }
+    }
+
+    @discardableResult
+    public func addTag(_ tag: String, to presetId: String) -> PresetInfo? {
+        guard let normalized = PresetScanner.normalizeTag(tag) else { return nil }
+        return mutateStore { state in
+            guard let idx = state.byId[presetId] else { return nil }
+            let nextTags = PresetScanner.normalizeTags(state.entries[idx].info.tags + [normalized])
+            return Self.applyTagsLocked(nextTags, to: presetId, in: &state)
+        }
+    }
+
+    @discardableResult
+    public func removeTag(_ tag: String, from presetId: String) -> PresetInfo? {
+        guard let normalized = PresetScanner.normalizeTag(tag) else { return nil }
+        return mutateStore { state in
+            guard let idx = state.byId[presetId] else { return nil }
+            let nextTags = state.entries[idx].info.tags.filter { $0 != normalized }
+            return Self.applyTagsLocked(nextTags, to: presetId, in: &state)
+        }
+    }
+
+    @discardableResult
+    public func renameTag(from oldTag: String, to newTag: String) -> Int {
+        guard let oldNormalized = PresetScanner.normalizeTag(oldTag),
+              let newNormalized = PresetScanner.normalizeTag(newTag),
+              oldNormalized != newNormalized else {
+            return 0
+        }
+        let count: Int? = mutateStore { state in
+            var modifiedIds = Set<String>()
+
+            for idx in state.entries.indices {
+                let info = state.entries[idx].info
+                if info.tags.contains(oldNormalized) {
+                    let mapped = PresetScanner.normalizeTags(info.tags.map { $0 == oldNormalized ? newNormalized : $0 })
+                    _ = Self.applyTagsLocked(mapped, to: info.id, in: &state)
+                    modifiedIds.insert(info.id)
+                }
+            }
+
+            for (presetId, storedTags) in state.store.tagsByPresetId {
+                let normalizedStored = PresetScanner.normalizeTags(storedTags)
+                if normalizedStored.contains(oldNormalized) {
+                    let mapped = PresetScanner.normalizeTags(normalizedStored.map { $0 == oldNormalized ? newNormalized : $0 })
+                    state.store.tagsByPresetId[presetId] = mapped
+                    if mapped.contains(Self.favoriteTag) {
+                        state.store.favoriteIds.insert(presetId)
+                    } else {
+                        state.store.favoriteIds.remove(presetId)
+                    }
+                    modifiedIds.insert(presetId)
+                }
+            }
+
+            if oldNormalized == Self.favoriteTag && !state.store.favoriteIds.isEmpty {
+                for favId in state.store.favoriteIds where !modifiedIds.contains(favId) {
+                    let existingStored = state.store.tagsByPresetId[favId] ?? []
+                    let mapped = PresetScanner.normalizeTags(existingStored + [newNormalized])
+                    state.store.tagsByPresetId[favId] = mapped
+                    modifiedIds.insert(favId)
+                }
+                state.store.favoriteIds.removeAll()
+            }
+
+            return modifiedIds.isEmpty ? nil : modifiedIds.count
+        }
+        return count ?? 0
+    }
+
+    @discardableResult
+    public func deleteTag(_ tag: String) -> Int {
+        guard let normalized = PresetScanner.normalizeTag(tag) else { return 0 }
+        let count: Int? = mutateStore { state in
+            var modifiedIds = Set<String>()
+
+            for idx in state.entries.indices {
+                let info = state.entries[idx].info
+                if info.tags.contains(normalized) {
+                    let filtered = info.tags.filter { $0 != normalized }
+                    _ = Self.applyTagsLocked(filtered, to: info.id, in: &state)
+                    modifiedIds.insert(info.id)
+                }
+            }
+
+            for (presetId, storedTags) in state.store.tagsByPresetId {
+                let normalizedStored = PresetScanner.normalizeTags(storedTags)
+                if normalizedStored.contains(normalized) {
+                    state.store.tagsByPresetId[presetId] = normalizedStored.filter { $0 != normalized }
+                    if normalized == Self.favoriteTag {
+                        state.store.favoriteIds.remove(presetId)
+                    }
+                    modifiedIds.insert(presetId)
+                }
+            }
+
+            if normalized == Self.favoriteTag && !state.store.favoriteIds.isEmpty {
+                for favId in state.store.favoriteIds where !modifiedIds.contains(favId) {
+                    let existingStored = state.store.tagsByPresetId[favId] ?? []
+                    state.store.tagsByPresetId[favId] = PresetScanner.normalizeTags(existingStored).filter { $0 != Self.favoriteTag }
+                    modifiedIds.insert(favId)
+                }
+                state.store.favoriteIds.removeAll()
+            }
+
+            return modifiedIds.isEmpty ? nil : modifiedIds.count
+        }
+        return count ?? 0
+    }
+
+    @discardableResult
+    public func setFavorite(id: String, isFavorite: Bool) -> PresetInfo? {
+        mutateStore { state in
+            Self.applyFavoriteLocked(id: id, isFavorite: isFavorite, in: &state)
+        }
+    }
+
+    @discardableResult
+    public func toggleFavorite(id: String) -> PresetInfo? {
+        mutateStore { state in
+            guard let idx = state.byId[id] else { return nil }
+            let nextFav = !state.entries[idx].info.isFavorite
+            return Self.applyFavoriteLocked(id: id, isFavorite: nextFav, in: &state)
+        }
+    }
+
+    @discardableResult
+    public func quarantine(pathOrId: String, reason: String) -> PresetInfo? {
+        let updated: PresetInfo? = mutateStore { state in
+            let candidateURL = URL(fileURLWithPath: pathOrId).standardizedFileURL
+            let resolvedId: String?
+            if state.byId[pathOrId] != nil {
+                resolvedId = pathOrId
+            } else if let direct = state.pathToId[candidateURL.path] ?? state.pathToId[candidateURL.resolvingSymlinksInPath().path] {
+                resolvedId = direct
+            } else {
+                // Only fall back to filename match when unambiguous (unique filename match).
+                let targetName = (pathOrId as NSString).lastPathComponent
+                let matches = state.entries.filter { $0.fileURL.lastPathComponent == targetName }
+                resolvedId = (matches.count == 1) ? matches[0].info.id : nil
+            }
+
+            guard let id = resolvedId, let idx = state.byId[id] else { return nil }
+            state.store.quarantined[id] = reason
+            let updated = state.entries[idx].info.updating(isQuarantined: true, quarantineReason: .some(reason))
+            state.entries[idx].info = updated
+            return updated
+        }
+        if let updated {
+            Self.logger.error("Quarantined preset '\(updated.fileName, privacy: .public)' (\(updated.title, privacy: .public)): \(reason, privacy: .public)")
+        } else {
+            Self.logger.warning("Could not resolve preset to quarantine for '\(pathOrId, privacy: .public)': \(reason, privacy: .public)")
+        }
+        return updated
+    }
+
+    @discardableResult
+    public func unquarantine(id: String) -> PresetInfo? {
+        mutateStore { state in
+            guard let idx = state.byId[id] else { return nil }
+            state.store.quarantined.removeValue(forKey: id)
+            let updated = state.entries[idx].info.updating(isQuarantined: false, quarantineReason: .some(nil))
+            state.entries[idx].info = updated
+            return updated
+        }
+    }
+
+    // MARK: - Public Static Helpers (Preserved API Surface)
+
+    public static func folder(_ presetFolder: String, matches filterFolder: String) -> Bool {
+        PresetScanner.folder(presetFolder, matches: filterFolder)
+    }
+
+    public static func stablePresetId(relativePath: String, fileSize: Int) -> String {
+        PresetScanner.stablePresetId(relativePath: relativePath, fileSize: fileSize)
+    }
+
+    public static func normalizeTag(_ raw: String) -> String? {
+        PresetScanner.normalizeTag(raw)
+    }
+
+    public static func normalizeTags(_ raw: [String]) -> [String] {
+        PresetScanner.normalizeTags(raw)
+    }
+
+    public static func parseFileName(_ stem: String) -> (author: String?, title: String, tags: [String]) {
+        PresetScanner.parseFileName(stem)
+    }
+
+    // MARK: - Locked Helpers
+
+    private static func selectLocked(idOrSlug: String, recordHistory: Bool, in state: inout State) -> (info: PresetInfo, url: URL)? {
+        guard let resolvedId = resolvePresetIdLocked(idOrSlug, in: state) else { return nil }
+        return selectResolvedLocked(id: resolvedId, recordHistory: recordHistory, in: &state)
+    }
+
+    private static func selectResolvedLocked(id: String, recordHistory: Bool, in state: inout State) -> (info: PresetInfo, url: URL)? {
+        guard let idx = state.byId[id] else { return nil }
+        state.currentPresetId = id
+        if recordHistory {
+            if state.historyIndex + 1 < state.history.count {
+                state.history.removeSubrange((state.historyIndex + 1)...)
+            }
+            if state.history.last != id {
+                state.history.append(id)
+            }
+            state.historyIndex = state.history.count - 1
+        }
+        let entry = state.entries[idx]
+        return (entry.info, entry.fileURL)
+    }
+
+    private static func applyTagsLocked(_ normalized: [String], to presetId: String, in state: inout State) -> PresetInfo? {
+        guard let idx = state.byId[presetId] else { return nil }
+        let isFavorite = normalized.contains(Self.favoriteTag)
+        let wasFavorite = state.entries[idx].info.isFavorite
+        state.store.tagsByPresetId[presetId] = normalized
+        if isFavorite {
+            state.store.favoriteIds.insert(presetId)
+        } else {
+            state.store.favoriteIds.remove(presetId)
+        }
+        if wasFavorite != isFavorite {
+            state.favoritesCount += isFavorite ? 1 : -1
+        }
+        let updated = state.entries[idx].info.updating(isFavorite: isFavorite, tags: normalized)
+        state.entries[idx].info = updated
+        state.entries[idx].searchText = PresetScanner.makeSearchText(for: updated)
+        return updated
+    }
+
+    private static func applyFavoriteLocked(id: String, isFavorite: Bool, in state: inout State) -> PresetInfo? {
+        guard let idx = state.byId[id] else { return nil }
+        let current = state.entries[idx].info
+        let updatedTags: [String]
+        if isFavorite {
+            updatedTags = PresetScanner.normalizeTags(current.tags + [Self.favoriteTag])
+        } else {
+            updatedTags = current.tags.filter { $0 != Self.favoriteTag }
+        }
+        return applyTagsLocked(updatedTags, to: id, in: &state)
+    }
+
+    private static func resolvePresetIdLocked(_ idOrSlug: String, in state: State) -> String? {
+        if state.byId[idOrSlug] != nil {
+            return idOrSlug
+        }
+        let trimmed = idOrSlug.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let matched = state.slugToId[trimmed.lowercased()] {
+            return matched
+        }
+        if let normalized = AcidScopeSlug.normalize(trimmed) {
+            return state.slugToId[normalized]
+        }
+        return nil
+    }
+
+    private static func resolvePlaylistIdLocked(_ idOrSlug: String, in state: State) -> String? {
+        if state.store.playlists.contains(where: { $0.id == idOrSlug }) {
+            return idOrSlug
+        }
+        let trimmed = idOrSlug.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lowered = trimmed.lowercased()
+        if let matched = state.store.playlists.first(where: { $0.slug == lowered })?.id {
+            return matched
+        }
+        if let normalized = AcidScopeSlug.normalize(trimmed) {
+            return state.store.playlists.first(where: { $0.slug == normalized })?.id
+        }
+        return nil
+    }
 
     private static func isPlayableLocked(_ id: String, in state: State) -> Bool {
         guard let idx = state.byId[id] else { return false }
@@ -941,502 +1245,71 @@ public final class PresetManager: @unchecked Sendable {
         return fallback.randomElement() ?? currentPlayable
     }
 
-    @discardableResult
-    public func select(id: String, recordHistory: Bool = true) -> (info: PresetInfo, url: URL)? {
-        stateBox.withLock { state -> (PresetInfo, URL)? in
-            guard let resolvedId = Self.resolvePresetIdLocked(id, in: state),
-                  let idx = state.byId[resolvedId] else { return nil }
-            state.currentPresetId = resolvedId
-            if recordHistory {
-                if state.historyIndex + 1 < state.history.count {
-                    state.history.removeSubrange((state.historyIndex + 1)...)
-                }
-                if state.history.last != resolvedId {
-                    state.history.append(resolvedId)
-                }
-                state.historyIndex = state.history.count - 1
-            }
-            let entry = state.entries[idx]
-            return (entry.info, entry.fileURL)
+    private static func folderSummariesLocked(
+        in state: State,
+        countsByPath: [String: Int]
+    ) -> [PresetFolderInfo] {
+        var allPaths = Set(countsByPath.keys)
+        for record in state.userFolderRecords {
+            allPaths.insert(record.label)
+        }
+        let userRootByLabel = Dictionary(
+            state.userFolderRecords.map { ($0.label, $0.url) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return allPaths.sorted(by: PresetScanner.compareFolderPaths).map { path in
+            let components = path.split(separator: "/").map(String.init)
+            let displayName = components.last ?? path
+            let depth = max(0, components.count - 1)
+            let rootURL = userRootByLabel[path]
+            return PresetFolderInfo(
+                path: path,
+                displayName: displayName,
+                depth: depth,
+                presetCount: countsByPath[path] ?? 0,
+                isUserRoot: rootURL != nil,
+                rootURL: rootURL
+            )
         }
     }
 
-    @discardableResult
-    public func next() -> (info: PresetInfo, url: URL)? {
-        let target = stateBox.withLock { state -> (String, Bool)? in
-            if let playlist = Self.activePlaylistLocked(in: state) {
-                let playableIds = Self.playlistPlayableIdsLocked(playlist, in: state)
-                guard !playableIds.isEmpty else { return nil }
-                let playableSet = Set(playableIds)
-
-                if state.historyIndex + 1 < state.history.count {
-                    var idx = state.historyIndex + 1
-                    while idx < state.history.count {
-                        let nextHistId = state.history[idx]
-                        if playableSet.contains(nextHistId) {
-                            state.historyIndex = idx
-                            return (nextHistId, false)
-                        }
-                        idx += 1
-                    }
-                }
-                guard let chosen = PlaylistController.nextPresetId(
-                    currentId: state.currentPresetId,
-                    isShuffled: state.isShuffled,
-                    playableIds: playableIds
-                ) else {
-                    return nil
-                }
-                return (chosen, true)
-            }
-
-            let count = state.entries.count
-            guard count > 0 else { return nil }
-
-            if state.historyIndex + 1 < state.history.count {
-                var idx = state.historyIndex + 1
-                while idx < state.history.count {
-                    let nextHistId = state.history[idx]
-                    if Self.isPlayableLocked(nextHistId, in: state) {
-                        state.historyIndex = idx
-                        return (nextHistId, false)
-                    }
-                    idx += 1
-                }
-            }
-
-            if state.isShuffled && count > 1 {
-                guard let chosen = Self.randomPlayableLibraryIdLocked(in: state, excludingCurrent: true) else {
-                    return nil
-                }
-                return (chosen, true)
-            }
-
-            let startIndex: Int
-            if let currentId = state.currentPresetId, let currentIndex = state.byId[currentId] {
-                startIndex = (currentIndex + 1) % count
-            } else {
-                startIndex = 0
-            }
-            for step in 0..<count {
-                let candidate = state.entries[(startIndex + step) % count].info
-                if !candidate.isQuarantined {
-                    return (candidate.id, true)
-                }
-            }
-            return nil
+    private static func userFolderInfosLocked(
+        in state: State,
+        countsByPath: [String: Int]
+    ) -> [PresetUserFolderInfo] {
+        state.userFolderRecords.map { record in
+            PresetUserFolderInfo(
+                url: record.url,
+                label: record.label,
+                presetCount: countsByPath[record.label] ?? 0,
+                exists: record.exists
+            )
         }
-        guard let target else { return nil }
-        return select(id: target.0, recordHistory: target.1)
     }
 
-    @discardableResult
-    public func previous() -> (info: PresetInfo, url: URL)? {
-        let targetId = stateBox.withLock { state -> (String, Bool)? in
-            if let playlist = Self.activePlaylistLocked(in: state) {
-                let playableIds = Self.playlistPlayableIdsLocked(playlist, in: state)
-                guard !playableIds.isEmpty else { return nil }
-                let playableSet = Set(playableIds)
-
-                var idx = state.historyIndex - 1
-                while idx >= 0 {
-                    let candidateId = state.history[idx]
-                    if playableSet.contains(candidateId) {
-                        state.historyIndex = idx
-                        return (candidateId, false)
-                    }
-                    idx -= 1
-                }
-                guard let chosen = PlaylistController.previousPresetId(
-                    currentId: state.currentPresetId,
-                    playableIds: playableIds
-                ) else {
-                    return nil
-                }
-                return (chosen, true)
+    private static func computeTagsLocked(in state: State) -> [TagSummary] {
+        var counts: [String: Int] = [:]
+        for entry in state.entries {
+            for tag in entry.info.tags {
+                counts[tag, default: 0] += 1
             }
-
-            let count = state.entries.count
-            guard count > 0 else { return nil }
-
-            var idx = state.historyIndex - 1
-            while idx >= 0 {
-                let candidateId = state.history[idx]
-                if Self.isPlayableLocked(candidateId, in: state) {
-                    state.historyIndex = idx
-                    return (candidateId, false)
-                }
-                idx -= 1
-            }
-
-            let startIndex: Int
-            if let currentId = state.currentPresetId, let currentIndex = state.byId[currentId] {
-                startIndex = (currentIndex - 1 + count) % count
-            } else {
-                startIndex = count - 1
-            }
-            for step in 0..<count {
-                let candidate = state.entries[(startIndex - step + count) % count].info
-                if !candidate.isQuarantined {
-                    return (candidate.id, true)
-                }
-            }
-            return nil
         }
-        guard let targetId else { return nil }
-        return select(id: targetId.0, recordHistory: targetId.1)
+        return counts
+            .map { TagSummary(tag: $0.key, count: $0.value) }
+            .sorted { $0.tag.localizedCaseInsensitiveCompare($1.tag) == .orderedAscending }
     }
 
-    @discardableResult
-    public func random(favoritesOnly: Bool = false, playlistId: String? = nil, tag: String? = nil) -> (info: PresetInfo, url: URL)? {
-        let normalizedTag = tag.flatMap(Self.normalizeTag)
-        let targetId = stateBox.withLock { state -> String? in
-            if let playlist = Self.activePlaylistLocked(in: state, overrideId: playlistId) {
-                var candidates: [String] = []
-                candidates.reserveCapacity(playlist.presetIds.count)
-                for id in playlist.presetIds {
-                    guard let idx = state.byId[id] else { continue }
-                    let info = state.entries[idx].info
-                    if info.isQuarantined { continue }
-                    if favoritesOnly && !info.isFavorite { continue }
-                    if let normalizedTag, !info.tags.contains(normalizedTag) { continue }
-                    candidates.append(id)
-                }
-                guard !candidates.isEmpty else { return nil }
-                if candidates.count > 1, let cur = state.currentPresetId {
-                    return candidates.filter { $0 != cur }.randomElement()
-                }
-                return candidates.randomElement()
+    private static func computePlaylistPlayableCountsLocked(in state: State) -> [String: Int] {
+        var result: [String: Int] = [:]
+        result.reserveCapacity(state.store.playlists.count)
+        for playlist in state.store.playlists {
+            var count = 0
+            for id in playlist.presetIds where isPlayableLocked(id, in: state) {
+                count += 1
             }
-
-            if !favoritesOnly && normalizedTag == nil {
-                return Self.randomPlayableLibraryIdLocked(in: state, excludingCurrent: true)
-            }
-
-            var candidates: [String] = []
-            for entry in state.entries {
-                let info = entry.info
-                if info.isQuarantined { continue }
-                if favoritesOnly && !info.isFavorite { continue }
-                if let normalizedTag, !info.tags.contains(normalizedTag) { continue }
-                candidates.append(info.id)
-            }
-            guard !candidates.isEmpty else { return nil }
-            if candidates.count > 1, let cur = state.currentPresetId {
-                return candidates.filter { $0 != cur }.randomElement()
-            }
-            return candidates.randomElement()
-        }
-        guard let targetId else { return nil }
-        return select(id: targetId, recordHistory: true)
-    }
-
-    // MARK: - Tags
-
-    @discardableResult
-    public func setTags(_ tags: [String], for presetId: String) -> PresetInfo? {
-        let normalized = Self.normalizeTags(tags)
-        let isFavorite = normalized.contains(Self.favoriteTag)
-        let result = stateBox.withLock { state -> (PresetInfo, PresetLibraryStoreData)? in
-            guard let idx = state.byId[presetId] else { return nil }
-            let wasFavorite = state.entries[idx].info.isFavorite
-            state.store.tagsByPresetId[presetId] = normalized
-            if isFavorite {
-                state.store.favoriteIds.insert(presetId)
-            } else {
-                state.store.favoriteIds.remove(presetId)
-            }
-            if wasFavorite != isFavorite {
-                state.favoritesCount += isFavorite ? 1 : -1
-            }
-            let updated = state.entries[idx].info.updating(isFavorite: isFavorite, tags: normalized)
-            state.entries[idx].info = updated
-            state.entries[idx].searchText = Self.makeSearchText(for: updated)
-            return (updated, state.store)
-        }
-        guard let result else { return nil }
-        PresetStore.save(result.1, to: storeURL)
-        return result.0
-    }
-
-    @discardableResult
-    public func addTag(_ tag: String, to presetId: String) -> PresetInfo? {
-        guard let normalized = Self.normalizeTag(tag) else { return nil }
-        let existing = stateBox.withLock { state -> [String]? in
-            guard let idx = state.byId[presetId] else { return nil }
-            return state.entries[idx].info.tags
-        }
-        guard let existing else { return nil }
-        return setTags(existing + [normalized], for: presetId)
-    }
-
-    @discardableResult
-    public func removeTag(_ tag: String, from presetId: String) -> PresetInfo? {
-        guard let normalized = Self.normalizeTag(tag) else { return nil }
-        let existing = stateBox.withLock { state -> [String]? in
-            guard let idx = state.byId[presetId] else { return nil }
-            return state.entries[idx].info.tags
-        }
-        guard let existing else { return nil }
-        return setTags(existing.filter { $0 != normalized }, for: presetId)
-    }
-
-    @discardableResult
-    public func renameTag(from oldTag: String, to newTag: String) -> Int {
-        guard let oldNormalized = Self.normalizeTag(oldTag),
-              let newNormalized = Self.normalizeTag(newTag),
-              oldNormalized != newNormalized else {
-            return 0
-        }
-        let result = stateBox.withLock { state -> (Int, PresetLibraryStoreData)? in
-            var modifiedIds = Set<String>()
-
-            for idx in state.entries.indices {
-                let info = state.entries[idx].info
-                if info.tags.contains(oldNormalized) {
-                    let mapped = Self.normalizeTags(info.tags.map { $0 == oldNormalized ? newNormalized : $0 })
-                    let isFavorite = mapped.contains(Self.favoriteTag)
-                    if isFavorite {
-                        state.store.favoriteIds.insert(info.id)
-                    } else {
-                        state.store.favoriteIds.remove(info.id)
-                    }
-                    if info.isFavorite != isFavorite {
-                        state.favoritesCount += isFavorite ? 1 : -1
-                    }
-                    let updated = info.updating(isFavorite: isFavorite, tags: mapped)
-                    state.entries[idx].info = updated
-                    state.entries[idx].searchText = Self.makeSearchText(for: updated)
-                    state.store.tagsByPresetId[info.id] = mapped
-                    modifiedIds.insert(info.id)
-                }
-            }
-
-            for (presetId, storedTags) in state.store.tagsByPresetId {
-                let normalizedStored = Self.normalizeTags(storedTags)
-                if normalizedStored.contains(oldNormalized) {
-                    let mapped = Self.normalizeTags(normalizedStored.map { $0 == oldNormalized ? newNormalized : $0 })
-                    state.store.tagsByPresetId[presetId] = mapped
-                    if mapped.contains(Self.favoriteTag) {
-                        state.store.favoriteIds.insert(presetId)
-                    } else {
-                        state.store.favoriteIds.remove(presetId)
-                    }
-                    modifiedIds.insert(presetId)
-                }
-            }
-
-            if oldNormalized == Self.favoriteTag && !state.store.favoriteIds.isEmpty {
-                for favId in state.store.favoriteIds where !modifiedIds.contains(favId) {
-                    let existingStored = state.store.tagsByPresetId[favId] ?? []
-                    let mapped = Self.normalizeTags(existingStored + [newNormalized])
-                    state.store.tagsByPresetId[favId] = mapped
-                    modifiedIds.insert(favId)
-                }
-                state.store.favoriteIds.removeAll()
-            }
-
-            guard !modifiedIds.isEmpty else { return nil }
-            return (modifiedIds.count, state.store)
-        }
-        guard let result else { return 0 }
-        PresetStore.save(result.1, to: storeURL)
-        return result.0
-    }
-
-    @discardableResult
-    public func deleteTag(_ tag: String) -> Int {
-        guard let normalized = Self.normalizeTag(tag) else { return 0 }
-        let result = stateBox.withLock { state -> (Int, PresetLibraryStoreData)? in
-            var modifiedIds = Set<String>()
-
-            for idx in state.entries.indices {
-                let info = state.entries[idx].info
-                if info.tags.contains(normalized) {
-                    let filtered = info.tags.filter { $0 != normalized }
-                    let isFavorite = filtered.contains(Self.favoriteTag)
-                    if !isFavorite {
-                        state.store.favoriteIds.remove(info.id)
-                    }
-                    if info.isFavorite != isFavorite {
-                        state.favoritesCount += isFavorite ? 1 : -1
-                    }
-                    let updated = info.updating(isFavorite: isFavorite, tags: filtered)
-                    state.entries[idx].info = updated
-                    state.entries[idx].searchText = Self.makeSearchText(for: updated)
-                    state.store.tagsByPresetId[info.id] = filtered
-                    modifiedIds.insert(info.id)
-                }
-            }
-
-            for (presetId, storedTags) in state.store.tagsByPresetId {
-                let normalizedStored = Self.normalizeTags(storedTags)
-                if normalizedStored.contains(normalized) {
-                    state.store.tagsByPresetId[presetId] = normalizedStored.filter { $0 != normalized }
-                    if normalized == Self.favoriteTag {
-                        state.store.favoriteIds.remove(presetId)
-                    }
-                    modifiedIds.insert(presetId)
-                }
-            }
-
-            if normalized == Self.favoriteTag && !state.store.favoriteIds.isEmpty {
-                for favId in state.store.favoriteIds where !modifiedIds.contains(favId) {
-                    let existingStored = state.store.tagsByPresetId[favId] ?? []
-                    state.store.tagsByPresetId[favId] = Self.normalizeTags(existingStored).filter { $0 != Self.favoriteTag }
-                    modifiedIds.insert(favId)
-                }
-                state.store.favoriteIds.removeAll()
-            }
-
-            guard !modifiedIds.isEmpty else { return nil }
-            return (modifiedIds.count, state.store)
-        }
-        guard let result else { return 0 }
-        PresetStore.save(result.1, to: storeURL)
-        return result.0
-    }
-
-    // MARK: - Favorites & Quarantine
-
-    @discardableResult
-    public func setFavorite(id: String, isFavorite: Bool) -> PresetInfo? {
-        let result = stateBox.withLock { state -> (PresetInfo, PresetLibraryStoreData)? in
-            guard let idx = state.byId[id] else { return nil }
-            let current = state.entries[idx].info
-            let updatedTags: [String]
-            if isFavorite {
-                state.store.favoriteIds.insert(id)
-                updatedTags = Self.normalizeTags(current.tags + [Self.favoriteTag])
-            } else {
-                state.store.favoriteIds.remove(id)
-                updatedTags = current.tags.filter { $0 != Self.favoriteTag }
-            }
-            if current.isFavorite != isFavorite {
-                state.favoritesCount += isFavorite ? 1 : -1
-            }
-            state.store.tagsByPresetId[id] = updatedTags
-            let updated = current.updating(isFavorite: isFavorite, tags: updatedTags)
-            state.entries[idx].info = updated
-            state.entries[idx].searchText = Self.makeSearchText(for: updated)
-            return (updated, state.store)
-        }
-        guard let result else { return nil }
-        PresetStore.save(result.1, to: storeURL)
-        return result.0
-    }
-
-    @discardableResult
-    public func toggleFavorite(id: String) -> PresetInfo? {
-        let current = stateBox.withLock { state -> Bool? in
-            guard let idx = state.byId[id] else { return nil }
-            return state.entries[idx].info.isFavorite
-        }
-        guard let current else { return nil }
-        return setFavorite(id: id, isFavorite: !current)
-    }
-
-    @discardableResult
-    public func quarantine(pathOrId: String, reason: String) -> PresetInfo? {
-        let result = stateBox.withLock { state -> (PresetInfo, PresetLibraryStoreData)? in
-            let candidateURL = URL(fileURLWithPath: pathOrId).standardizedFileURL
-            let resolvedId = state.byId[pathOrId] != nil
-                ? pathOrId
-                : (state.pathToId[candidateURL.path]
-                   ?? state.pathToId[candidateURL.resolvingSymlinksInPath().path]
-                   ?? state.entries.first { $0.fileURL.lastPathComponent == (pathOrId as NSString).lastPathComponent }?.info.id)
-            guard let id = resolvedId, let idx = state.byId[id] else { return nil }
-            state.store.quarantined[id] = reason
-            let updated = state.entries[idx].info.updating(isQuarantined: true, quarantineReason: .some(reason))
-            state.entries[idx].info = updated
-            return (updated, state.store)
-        }
-        guard let result else {
-            Self.logger.warning("Could not resolve preset to quarantine for '\(pathOrId, privacy: .public)': \(reason, privacy: .public)")
-            return nil
-        }
-        Self.logger.error("Quarantined preset '\(result.0.fileName, privacy: .public)' (\(result.0.title, privacy: .public)): \(reason, privacy: .public)")
-        PresetStore.save(result.1, to: storeURL)
-        return result.0
-    }
-
-    @discardableResult
-    public func unquarantine(id: String) -> PresetInfo? {
-        let result = stateBox.withLock { state -> (PresetInfo, PresetLibraryStoreData)? in
-            guard let idx = state.byId[id] else { return nil }
-            state.store.quarantined.removeValue(forKey: id)
-            let updated = state.entries[idx].info.updating(isQuarantined: false, quarantineReason: .some(nil))
-            state.entries[idx].info = updated
-            return (updated, state.store)
-        }
-        guard let result else { return nil }
-        PresetStore.save(result.1, to: storeURL)
-        return result.0
-    }
-
-    // MARK: - Helpers
-
-    public static func folder(_ presetFolder: String, matches filterFolder: String) -> Bool {
-        presetFolder == filterFolder || presetFolder.hasPrefix(filterFolder + "/")
-    }
-
-    private static func normalizedFolderURL(_ url: URL) -> URL {
-        URL(fileURLWithPath: url.standardizedFileURL.path, isDirectory: true)
-    }
-
-    private static func normalizedFolderPath(_ rawPath: String) -> String {
-        URL(fileURLWithPath: rawPath, isDirectory: true).standardizedFileURL.path
-    }
-
-    private static func deduplicatedFolderURLs(_ urls: [URL]) -> [URL] {
-        var seen = Set<String>()
-        var result: [URL] = []
-        for url in urls {
-            let normalized = normalizedFolderURL(url)
-            if seen.insert(normalized.path).inserted {
-                result.append(normalized)
-            }
+            result[playlist.id] = count
         }
         return result
-    }
-
-    private static func uniqueRootLabel(for folderURL: URL, usedLowercased: inout Set<String>) -> String {
-        let standardized = folderURL.standardizedFileURL
-        let rawBase = standardized.lastPathComponent
-        let baseName = (rawBase.isEmpty || rawBase == "/") ? "Folder" : rawBase
-        if usedLowercased.insert(baseName.lowercased()).inserted {
-            return baseName
-        }
-
-        let parentName = standardized.deletingLastPathComponent().lastPathComponent
-        if !parentName.isEmpty && parentName != "/" {
-            let parentQualified = "\(baseName) (\(parentName))"
-            if usedLowercased.insert(parentQualified.lowercased()).inserted {
-                return parentQualified
-            }
-        }
-
-        var suffix = 2
-        while true {
-            let candidate = "\(baseName) (\(suffix))"
-            if usedLowercased.insert(candidate.lowercased()).inserted {
-                return candidate
-            }
-            suffix += 1
-        }
-    }
-
-    private static func compareFolderPaths(_ lhs: String, _ rhs: String) -> Bool {
-        let leftParts = lhs.split(separator: "/")
-        let rightParts = rhs.split(separator: "/")
-        let commonCount = min(leftParts.count, rightParts.count)
-        for index in 0..<commonCount {
-            let order = leftParts[index].localizedCaseInsensitiveCompare(rightParts[index])
-            if order != .orderedSame {
-                return order == .orderedAscending
-            }
-        }
-        return leftParts.count < rightParts.count
     }
 
     private static func recursiveFolderCounts(for entries: [Entry]) -> [String: Int] {
@@ -1450,59 +1323,6 @@ public final class PresetManager: @unchecked Sendable {
             }
         }
         return counts
-    }
-
-    private static func makeSearchText(for info: PresetInfo) -> String {
-        "\(info.title) \(info.slug) \(info.author ?? "") \(info.fileName) \(info.folder) \(info.tags.joined(separator: " "))".lowercased()
-    }
-
-    public static func stablePresetId(relativePath: String, fileSize: Int) -> String {
-        let input = "\(relativePath)|\(fileSize)"
-        let digest = SHA256.hash(data: Data(input.utf8))
-        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
-    }
-
-    public static func normalizeTag(_ raw: String) -> String? {
-        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        while trimmed.hasPrefix("#") {
-            trimmed.removeFirst()
-            trimmed = trimmed.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        let collapsed = trimmed
-            .split(whereSeparator: { $0.isWhitespace })
-            .joined(separator: " ")
-            .lowercased()
-        return collapsed.isEmpty ? nil : collapsed
-    }
-
-    public static func normalizeTags(_ raw: [String]) -> [String] {
-        var seen = Set<String>()
-        var result: [String] = []
-        for item in raw {
-            guard let normalized = normalizeTag(item), seen.insert(normalized).inserted else { continue }
-            result.append(normalized)
-        }
-        return result.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
-    }
-
-    public static func parseFileName(_ stem: String) -> (author: String?, title: String, tags: [String]) {
-        let author: String?
-        let title: String
-        if let range = stem.range(of: " - ") {
-            let parsedAuthor = String(stem[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
-            let parsedTitle = String(stem[range.upperBound...]).trimmingCharacters(in: .whitespaces)
-            if !parsedAuthor.isEmpty && !parsedTitle.isEmpty {
-                author = parsedAuthor
-                title = parsedTitle
-            } else {
-                author = nil
-                title = stem.trimmingCharacters(in: .whitespaces)
-            }
-        } else {
-            author = nil
-            title = stem.trimmingCharacters(in: .whitespaces)
-        }
-        return (author, title, [])
     }
 }
 

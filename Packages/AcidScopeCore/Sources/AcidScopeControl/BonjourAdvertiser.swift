@@ -23,6 +23,7 @@ public enum BonjourAdvertiserError: Error, LocalizedError, Sendable {
 
 /// Advertises AcidScope's control API over Bonjour/mDNS (`_acidscope._tcp`) using native `dnssd`
 /// so it attaches cleanly alongside Hummingbird's SwiftNIO TCP listener without RunLoop dependencies.
+/// Uses `DispatchSpecificKey` reentrancy protection so callbacks cannot deadlock on `start()`/`stop()`.
 public final class BonjourAdvertiser: @unchecked Sendable {
     private struct State: Sendable {
         var isAdvertising: Bool = false
@@ -31,6 +32,7 @@ public final class BonjourAdvertiser: @unchecked Sendable {
     }
 
     private let queue = DispatchQueue(label: "com.acidscope.bonjour")
+    private let queueKey = DispatchSpecificKey<Void>()
     private let stateBox = Mutex<State>(State())
     private let callbackBox = Mutex<(@Sendable (Bool, String?, String?) -> Void)?>(nil)
     private var serviceRef: DNSServiceRef?
@@ -48,10 +50,20 @@ public final class BonjourAdvertiser: @unchecked Sendable {
         stateBox.withLock { $0.registeredName }
     }
 
-    public init() {}
+    public init() {
+        queue.setSpecific(key: queueKey, value: ())
+    }
 
     deinit {
         stop()
+    }
+
+    private func performOnQueueSync(_ block: () -> Void) {
+        if DispatchQueue.getSpecific(key: queueKey) != nil {
+            block()
+        } else {
+            queue.sync(execute: block)
+        }
     }
 
     public func start(name: String, port: UInt16, serverId: String) throws {
@@ -64,7 +76,7 @@ public final class BonjourAdvertiser: @unchecked Sendable {
         let txtEntries = AcidScopeBonjourConstants.makeTXTRecord(serverId: serverId)
 
         var startError: BonjourAdvertiserError?
-        queue.sync {
+        performOnQueueSync {
             self.stopOnQueue()
 
             var txtRecord = TXTRecordRef()
@@ -119,7 +131,7 @@ public final class BonjourAdvertiser: @unchecked Sendable {
     }
 
     public func stop() {
-        queue.sync {
+        performOnQueueSync {
             self.stopOnQueue()
         }
     }
