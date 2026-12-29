@@ -19,6 +19,9 @@ packages:
     path: Packages/AcidScopeProtocol
   AcidScopeCore:
     path: Packages/AcidScopeCore
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    from: 2.6.0
 
 targets:
   AcidScopeMac:
@@ -45,6 +48,10 @@ targets:
         NSBonjourServices:
           - _acidscope._tcp
           - _ndi._tcp
+        SUFeedURL: "https://github.com/DPattee/AcidScope/releases/latest/download/appcast.xml"
+        SUPublicEDKey: "UcqVXsmzoDVNA3BfTuBMwF3ktdVwnaWoH7gJNGJgjcw="
+        SUEnableAutomaticChecks: true
+        SUScheduledCheckInterval: 86400
     entitlements:
       path: Apps/AcidScopeMac/Resources/AcidScopeMac.entitlements
       properties:
@@ -72,6 +79,8 @@ targets:
         product: AcidScopePresets
       - package: AcidScopeCore
         product: AcidScopeControl
+      - package: Sparkle
+        product: Sparkle
       - target: AcidScopeMacWidget
         embed: true
     postBuildScripts:
@@ -100,10 +109,15 @@ targets:
           mkdir -p "$LICENSES_DIR"
           PM_LICENSE="${SRCROOT}/ThirdParty/projectM/LICENSE.txt"
           NDI_NOTICE="${SRCROOT}/ThirdParty/NDI/NOTICE.txt"
+          SPARKLE_LICENSE="${SRCROOT}/ThirdParty/Sparkle/LICENSE.txt"
           [ -f "$PM_LICENSE" ] || { echo "error: Missing $PM_LICENSE" >&2; exit 1; }
           [ -f "$NDI_NOTICE" ] || { echo "error: Missing $NDI_NOTICE" >&2; exit 1; }
           cp -f "$PM_LICENSE" "$LICENSES_DIR/libprojectM-LGPL-2.1.txt"
           cp -f "$NDI_NOTICE" "$LICENSES_DIR/NDI-NOTICE.txt"
+          if [ -d "${TARGET_BUILD_DIR}/${FRAMEWORKS_FOLDER_PATH}/Sparkle.framework" ]; then
+            [ -f "$SPARKLE_LICENSE" ] || { echo "error: Missing $SPARKLE_LICENSE" >&2; exit 1; }
+            cp -f "$SPARKLE_LICENSE" "$LICENSES_DIR/Sparkle-LICENSE.txt"
+          fi
         basedOnDependencyAnalysis: false
       - name: Stamp Build Version
         script: |
