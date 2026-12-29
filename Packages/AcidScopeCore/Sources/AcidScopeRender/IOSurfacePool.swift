@@ -4,8 +4,9 @@ import Metal
 import Synchronization
 
 /// Zero-copy Metal texture pool backed by `ProjectMOffscreenEngine`'s quad-buffered `IOSurface`s.
-/// Safe for concurrent reads from multiple `MTKView` instances (Control mini-preview + Visualizer Window)
-/// with ref-counted reader leases preventing OpenGL from overwriting any slot still sampled by Metal.
+/// Safe for concurrent reads from multiple `MTKView` instances (Control mini-preview + Visualizer Window),
+/// NDI video send, and `SnapshotEncoder` with ref-counted reader leases preventing OpenGL from overwriting
+/// any slot still sampled by Metal.
 public final class IOSurfacePool: @unchecked Sendable {
     public struct TextureSnapshot: @unchecked Sendable {
         public let texture: MTLTexture
@@ -133,9 +134,11 @@ public final class IOSurfacePool: @unchecked Sendable {
     }
 
     /// Claims the next pool slot that is neither the latest published slot, currently being written,
-    /// nor held by any active Metal GPU reader lease.
+    /// nor held by any active Metal GPU reader lease, using a monotonic deadline immune to wall-clock jumps.
     public func claimWritableSlot(timeoutSeconds: TimeInterval = 0.05) -> Int? {
-        let deadline = Date(timeIntervalSinceNow: max(0, timeoutSeconds))
+        let timeoutNanos = UInt64(max(0, timeoutSeconds) * 1_000_000_000.0)
+        let deadlineNanos = DispatchTime.now().uptimeNanoseconds &+ timeoutNanos
+
         condition.lock()
         defer { condition.unlock() }
 
@@ -144,10 +147,12 @@ public final class IOSurfacePool: @unchecked Sendable {
                 writingSlot = freeSlot
                 return freeSlot
             }
-            if Date() >= deadline {
+            let nowNanos = DispatchTime.now().uptimeNanoseconds
+            if nowNanos >= deadlineNanos {
                 return nil
             }
-            condition.wait(until: deadline)
+            let remainingSec = Double(deadlineNanos &- nowNanos) / 1_000_000_000.0
+            condition.wait(until: Date(timeIntervalSinceNow: min(remainingSec, 0.05)))
         }
         return nil
     }

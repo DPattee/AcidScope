@@ -6,15 +6,20 @@ import Metal
 import Synchronization
 
 /// Zero-copy GPU-accelerated NDI video sender sink (`NDIlib_send_send_video_async_v2` + optional audio v3).
-/// Uses double-buffered `storageModeShared` `MTLBuffer`s so NDI transmits Buffer A while Metal encodes Buffer B.
+/// Uses double-buffered `storageModeShared` `MTLBuffer`s with strong buffer retention across both GPU
+/// completion and NDI async ownership (eliminating any use-after-free on resize/teardown), `DispatchGroup`
+/// encode synchronization (zero busy-sleep), and a decoupled audio drain queue.
 public final class NDIVideoSendSink: @unchecked Sendable {
     private let surfacePool: IOSurfacePool
     private let converter: MetalUYVYConverter
     private let commandQueue: MTLCommandQueue
     private let sendQueue = DispatchQueue(label: "com.acidscope.ndi.send", qos: .userInitiated)
     private let submitQueue = DispatchQueue(label: "com.acidscope.ndi.submit", qos: .userInitiated)
+    private let audioQueue = DispatchQueue(label: "com.acidscope.ndi.audio", qos: .userInitiated)
+    private let sendQueueKey = DispatchSpecificKey<Void>()
     private let audioRingBuffer = LockFreeAudioRingBuffer(capacityFrames: 8_192)
     private let senderLock = Mutex<Void>(())
+    private let inFlightEncodeGroup = DispatchGroup()
 
     private struct ConfigState: Sendable {
         var config: NDIVideoState = NDIVideoState()
@@ -36,21 +41,26 @@ public final class NDIVideoSendSink: @unchecked Sendable {
     private let onReceiverCountChangedBox = Mutex<(@Sendable (Int) -> Void)?>(nil)
     private let onConfigurationAppliedBox = Mutex<(@Sendable (String?, Int) -> Void)?>(nil)
 
-    // Exclusively owned by `sendQueue`
+    // Protected by `senderLock` when accessed across `sendQueue` / `submitQueue` / `audioQueue`
     private var sender: acidscope_ndi_sender_t?
     private var senderGeneration: UInt64 = 0
+    private var nextBufferIndex: Int = 0
+    private var inFlightNDIBuffer: MTLBuffer?
+
+    // Exclusively owned by `sendQueue`
     private var senderStreamName: String = ""
     private var senderGroups: String?
     private var outputBuffers: [MTLBuffer] = []
     private var allocatedWidth: Int = 0
     private var allocatedHeight: Int = 0
     private var allocatedFormat: NDIPixelFormat = .uyvy
-    private var nextBufferIndex: Int = 0
     private var connectionPollTimer: DispatchSourceTimer?
     private var currentPollIntervalMs: Int = 0
+    private var ndiInitialized: Bool = false
+
+    // Exclusively owned by `audioQueue`
     private var audioInterleavedScratch = [Float](repeating: 0, count: 2_048 * 2)
     private var audioPlanarScratch = [Float](repeating: 0, count: 2_048 * 2)
-    private var ndiInitialized: Bool = false
 
     public var onReceiverCountChanged: (@Sendable (Int) -> Void)? {
         get { onReceiverCountChangedBox.withLock { $0 } }
@@ -96,34 +106,30 @@ public final class NDIVideoSendSink: @unchecked Sendable {
     }
 
     public static func fpsFraction(for fps: Double) -> (num: Int32, den: Int32) {
-        if abs(fps - 59.94) < 0.02 {
-            return (60_000, 1_001)
-        }
-        if abs(fps - 29.97) < 0.02 {
-            return (30_000, 1_001)
-        }
-        if abs(fps - 23.976) < 0.02 {
-            return (24_000, 1_001)
-        }
-        let rounded = fps.rounded()
-        if abs(fps - rounded) < 0.005 {
-            return (Int32(max(1, rounded)) * 1_000, 1_000)
-        }
-        return (Int32(max(1, (fps * 1_000.0).rounded())), 1_000)
+        FramePacingPolicy.fpsFraction(for: fps)
     }
 
     public init?(surfacePool: IOSurfacePool) {
         self.surfacePool = surfacePool
-        guard let queue = surfacePool.device.makeCommandQueue(),
+        guard let ctx = MetalRenderContext.shared(for: surfacePool.device),
               let converter = try? MetalUYVYConverter(device: surfacePool.device) else {
             return nil
         }
-        self.commandQueue = queue
+        self.commandQueue = ctx.commandQueue
         self.converter = converter
+        self.sendQueue.setSpecific(key: sendQueueKey, value: ())
     }
 
     deinit {
         stop()
+    }
+
+    private func performOnSendQueueSync(_ block: () -> Void) {
+        if DispatchQueue.getSpecific(key: sendQueueKey) != nil {
+            block()
+        } else {
+            sendQueue.sync(execute: block)
+        }
     }
 
     public func updateHUDState(_ state: NDIHUDBurnInState?) {
@@ -135,23 +141,8 @@ public final class NDIVideoSendSink: @unchecked Sendable {
     }
 
     public func updateConfiguration(_ newConfig: NDIVideoState) {
-        let sanitized = NDIVideoState(
-            enabled: newConfig.enabled,
-            streamName: newConfig.streamName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? "AcidScope"
-                : newConfig.streamName.trimmingCharacters(in: .whitespacesAndNewlines),
-            groups: newConfig.groups?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true
-                ? nil
-                : newConfig.groups?.trimmingCharacters(in: .whitespacesAndNewlines),
-            width: max(16, newConfig.width & ~1),
-            height: max(16, newConfig.height & ~1),
-            fps: max(1.0, min(newConfig.fps, 120.0)),
-            pixelFormat: newConfig.pixelFormat,
-            includeAudio: newConfig.includeAudio,
-            hudBurnIn: newConfig.hudBurnIn,
-            pauseWhenNoReceivers: newConfig.pauseWhenNoReceivers,
-            receiverCount: receiverCount
-        )
+        var sanitized = newConfig.clamped()
+        sanitized.receiverCount = receiverCount
 
         configBox.withLock { state in
             let fpsChanged = abs(state.config.fps - sanitized.fps) > 0.001
@@ -168,40 +159,32 @@ public final class NDIVideoSendSink: @unchecked Sendable {
             audioRingBuffer.requestReset()
         }
 
+        let finalConfig = sanitized
         sendQueue.async { [weak self] in
-            self?.applyConfigurationOnQueue(sanitized)
+            self?.applyConfigurationOnQueue(finalConfig)
         }
     }
 
-    /// Blocks until previously enqueued configuration and frame-submission work completes.
+    /// Blocks until previously enqueued configuration, frame-submission, and audio drain work completes.
     public func waitUntilIdle() {
-        sendQueue.sync {}
+        performOnSendQueueSync {}
+        _ = inFlightEncodeGroup.wait(timeout: .now() + .seconds(2))
         submitQueue.sync {}
+        audioQueue.sync {}
     }
 
     public func stop() {
         isAcceptingFramesAtomic.store(false, ordering: .releasing)
         isAcceptingAudioAtomic.store(false, ordering: .releasing)
         configBox.withLock { state in
-            state.config = NDIVideoState(
-                enabled: false,
-                streamName: state.config.streamName,
-                groups: state.config.groups,
-                width: state.config.width,
-                height: state.config.height,
-                fps: state.config.fps,
-                pixelFormat: state.config.pixelFormat,
-                includeAudio: state.config.includeAudio,
-                hudBurnIn: state.config.hudBurnIn,
-                pauseWhenNoReceivers: state.config.pauseWhenNoReceivers,
-                receiverCount: 0
-            )
+            state.config.enabled = false
+            state.config.receiverCount = 0
             state.isRunning = false
             state.activeSourceName = nil
             state.sentInitialFrame = false
             state.nextDueNanos = 0
         }
-        sendQueue.sync {
+        performOnSendQueueSync {
             teardownSenderOnQueue()
         }
         updateReceiverCount(0)
@@ -248,6 +231,7 @@ public final class NDIVideoSendSink: @unchecked Sendable {
             }
         }
 
+        inFlightEncodeGroup.enter()
         sendQueue.async { [weak self] in
             guard let self else {
                 lease.release()
@@ -257,7 +241,8 @@ public final class NDIVideoSendSink: @unchecked Sendable {
         }
     }
 
-    /// Lock-free ingestion of clean pre-AGC / pre-`AudioRouter` interleaved stereo PCM (or silence when muted) from the GL render thread.
+    /// Lock-free ingestion of clean pre-AGC / pre-`AudioRouter` interleaved stereo PCM (or silence when muted)
+    /// from the GL render thread, drained on a dedicated `audioQueue` independent of video/config work.
     public func submitProcessedAudio(
         interleavedStereo: UnsafePointer<Float>,
         frameCount: Int,
@@ -269,8 +254,8 @@ public final class NDIVideoSendSink: @unchecked Sendable {
         audioRingBuffer.writeInterleavedStereo(interleavedStereo, frameCount: frameCount)
 
         if audioDrainScheduled.compareExchange(expected: false, desired: true, ordering: .acquiringAndReleasing).exchanged {
-            sendQueue.async { [weak self] in
-                self?.drainAudioOnQueue()
+            audioQueue.async { [weak self] in
+                self?.drainAudioOnAudioQueue()
             }
         }
     }
@@ -301,9 +286,10 @@ public final class NDIVideoSendSink: @unchecked Sendable {
             ndiInitialized = true
         }
 
-        let needsSenderRecreate = (sender == nil) || (senderStreamName != config.streamName) || (senderGroups != config.groups)
+        let currentSenderExists = senderLock.withLock { _ in sender != nil }
+        let needsSenderRecreate = !currentSenderExists || (senderStreamName != config.streamName) || (senderGroups != config.groups)
         if needsSenderRecreate {
-            // Stop accepting new frames and wait for any in-flight GPU buffer before flushing/destroying sender.
+            // Stop accepting new frames/audio and wait for any in-flight GPU work before flushing/destroying sender.
             isAcceptingFramesAtomic.store(false, ordering: .releasing)
             isAcceptingAudioAtomic.store(false, ordering: .releasing)
             waitForInFlightEncoding()
@@ -327,13 +313,14 @@ public final class NDIVideoSendSink: @unchecked Sendable {
                 }
                 return
             }
-            sender = created
-            senderGeneration &+= 1
+            senderLock.withLock { _ in
+                sender = created
+                senderGeneration &+= 1
+                nextBufferIndex = 0
+                inFlightNDIBuffer = nil
+            }
             senderStreamName = config.streamName
             senderGroups = config.groups
-            senderLock.withLock { _ in
-                nextBufferIndex = 0
-            }
 
             let fullName: String?
             if let cName = acidscope_ndi_sender_get_source_name(created) {
@@ -351,7 +338,8 @@ public final class NDIVideoSendSink: @unchecked Sendable {
         }
 
         ensureBuffersOnQueue(width: config.width, height: config.height, format: config.pixelFormat)
-        isAcceptingFramesAtomic.store(!outputBuffers.isEmpty && sender != nil, ordering: .releasing)
+        let hasSender = senderLock.withLock { _ in sender != nil }
+        isAcceptingFramesAtomic.store(!outputBuffers.isEmpty && hasSender, ordering: .releasing)
         refreshAudioAcceptanceFlag(config: config)
         configurePollTimerOnQueue(config: config)
 
@@ -380,9 +368,11 @@ public final class NDIVideoSendSink: @unchecked Sendable {
         isAcceptingFramesAtomic.store(false, ordering: .releasing)
         waitForInFlightEncoding()
         senderLock.withLock { _ in
-            if let sender {
-                acidscope_ndi_sender_send_video_async(sender, nil, 0, 0, 0, ACIDSCOPE_NDI_PIXEL_UYVY, 60, 1)
+            if let activeSender = sender {
+                acidscope_ndi_sender_send_video_async(activeSender, nil, 0, 0, 0, ACIDSCOPE_NDI_PIXEL_UYVY, 60, 1)
             }
+            inFlightNDIBuffer = nil
+            nextBufferIndex = 0
         }
         outputBuffers.removeAll()
 
@@ -400,16 +390,10 @@ public final class NDIVideoSendSink: @unchecked Sendable {
         allocatedWidth = alignedW
         allocatedHeight = alignedH
         allocatedFormat = format
-        senderLock.withLock { _ in
-            nextBufferIndex = 0
-        }
     }
 
     private func waitForInFlightEncoding() {
-        let deadline = Date(timeIntervalSinceNow: 0.5)
-        while isEncoding.load(ordering: .acquiring) && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.002)
-        }
+        _ = inFlightEncodeGroup.wait(timeout: .now() + .seconds(2))
         submitQueue.sync {}
     }
 
@@ -419,21 +403,27 @@ public final class NDIVideoSendSink: @unchecked Sendable {
         hudState: NDIHUDBurnInState?,
         scalingMode: AspectScalingMode
     ) {
-        guard let _ = sender, outputBuffers.count == 2 else {
+        let hasSenderAndGen = senderLock.withLock { _ -> (Bool, UInt64, Int) in
+            (sender != nil, senderGeneration, nextBufferIndex)
+        }
+        guard hasSenderAndGen.0, outputBuffers.count == 2 else {
             lease.release()
             isEncoding.store(false, ordering: .releasing)
+            inFlightEncodeGroup.leave()
             return
         }
 
+        let capturedGeneration = hasSenderAndGen.1
+        let bufferIndex = hasSenderAndGen.2
         let targetW = allocatedWidth
         let targetH = allocatedHeight
         let targetFmt = allocatedFormat
-        let bufferIndex = senderLock.withLock { _ in nextBufferIndex }
         let buffer = outputBuffers[bufferIndex]
 
         guard let commandBuffer = commandQueue.makeCommandBuffer() else {
             lease.release()
             isEncoding.store(false, ordering: .releasing)
+            inFlightEncodeGroup.leave()
             return
         }
 
@@ -466,28 +456,35 @@ public final class NDIVideoSendSink: @unchecked Sendable {
         guard encoded else {
             lease.release()
             isEncoding.store(false, ordering: .releasing)
+            inFlightEncodeGroup.leave()
             return
         }
 
-        let capturedGeneration = senderGeneration
-        let fraction = Self.fpsFraction(for: config.fps)
+        let fraction = FramePacingPolicy.fpsFraction(for: config.fps)
         let lineStride = Int32(targetW * (targetFmt == .bgra ? 4 : 2))
         let cFormat: acidscope_ndi_pixel_format_t = (targetFmt == .bgra) ? ACIDSCOPE_NDI_PIXEL_BGRA : ACIDSCOPE_NDI_PIXEL_UYVY
-        let bufferAddress = UInt(bitPattern: buffer.contents())
 
-        commandBuffer.addCompletedHandler { [weak self] completed in
+        struct RetainedBuffer: @unchecked Sendable {
+            let buffer: MTLBuffer
+        }
+        let retained = RetainedBuffer(buffer: buffer)
+
+        // Strongly capture `retained` so its backing memory remains valid even if buffers reallocate
+        // during a GPU stall, and store it in `inFlightNDIBuffer` while owned by NDI async.
+        commandBuffer.addCompletedHandler { [weak self, retained] completed in
             lease.release()
             let didComplete = (completed.status == .completed)
             guard let self else { return }
             self.submitQueue.async {
                 defer {
                     self.isEncoding.store(false, ordering: .releasing)
+                    self.inFlightEncodeGroup.leave()
                 }
                 guard didComplete,
-                      self.isAcceptingFramesAtomic.load(ordering: .acquiring),
-                      let rawPtr = UnsafePointer<UInt8>(bitPattern: bufferAddress) else {
+                      self.isAcceptingFramesAtomic.load(ordering: .acquiring) else {
                     return
                 }
+                let rawPtr = retained.buffer.contents().assumingMemoryBound(to: UInt8.self)
                 var didSend = false
                 self.senderLock.withLock { _ in
                     guard let currentSender = self.sender,
@@ -504,6 +501,8 @@ public final class NDIVideoSendSink: @unchecked Sendable {
                         fraction.num,
                         fraction.den
                     ) {
+                        // Retain `buffer` until the next send or NULL flush guarantees NDI is done with it.
+                        self.inFlightNDIBuffer = retained.buffer
                         // Advance buffer index ONLY after NDI accepts the async frame pointer.
                         self.nextBufferIndex = (bufferIndex + 1) & 1
                         didSend = true
@@ -517,9 +516,9 @@ public final class NDIVideoSendSink: @unchecked Sendable {
         commandBuffer.commit()
     }
 
-    private func drainAudioOnQueue() {
+    private func drainAudioOnAudioQueue() {
         audioDrainScheduled.store(false, ordering: .releasing)
-        guard let activeSender = sender, isAcceptingAudioAtomic.load(ordering: .acquiring) else {
+        guard isAcceptingAudioAtomic.load(ordering: .acquiring) else {
             return
         }
 
@@ -542,14 +541,17 @@ public final class NDIVideoSendSink: @unchecked Sendable {
                         dst[i] = src[i * 2]
                         dstRight[i] = src[i * 2 + 1]
                     }
-                    acidscope_ndi_sender_send_audio_planar_f32(
-                        activeSender,
-                        dst,
-                        sampleRate,
-                        2,
-                        Int32(framesRead),
-                        strideBytes
-                    )
+                    senderLock.withLock { _ in
+                        guard let activeSender = sender else { return }
+                        acidscope_ndi_sender_send_audio_planar_f32(
+                            activeSender,
+                            dst,
+                            sampleRate,
+                            2,
+                            Int32(framesRead),
+                            strideBytes
+                        )
+                    }
                 }
             }
         }
@@ -575,8 +577,11 @@ public final class NDIVideoSendSink: @unchecked Sendable {
     }
 
     private func pollReceiversOnQueue() {
-        guard let activeSender = sender else { return }
-        let count = Int(max(0, acidscope_ndi_sender_get_connections(activeSender, 0)))
+        let count: Int? = senderLock.withLock { _ in
+            guard let activeSender = sender else { return nil }
+            return Int(max(0, acidscope_ndi_sender_get_connections(activeSender, 0)))
+        }
+        guard let count else { return }
         let changed = updateReceiverCount(count)
         let config = configBox.withLock { $0.config }
         refreshAudioAcceptanceFlag(config: config)
@@ -587,7 +592,8 @@ public final class NDIVideoSendSink: @unchecked Sendable {
 
     private func refreshAudioAcceptanceFlag(config: NDIVideoState) {
         let receivers = receiverCountAtomic.load(ordering: .acquiring)
-        let accepting = sender != nil
+        let hasSender = senderLock.withLock { _ in sender != nil }
+        let accepting = hasSender
             && config.enabled
             && config.includeAudio
             && (!config.pauseWhenNoReceivers || receivers > 0)
@@ -599,19 +605,7 @@ public final class NDIVideoSendSink: @unchecked Sendable {
         let previous = receiverCountAtomic.exchange(count, ordering: .acquiringAndReleasing)
         guard previous != count else { return false }
         configBox.withLock { state in
-            state.config = NDIVideoState(
-                enabled: state.config.enabled,
-                streamName: state.config.streamName,
-                groups: state.config.groups,
-                width: state.config.width,
-                height: state.config.height,
-                fps: state.config.fps,
-                pixelFormat: state.config.pixelFormat,
-                includeAudio: state.config.includeAudio,
-                hudBurnIn: state.config.hudBurnIn,
-                pauseWhenNoReceivers: state.config.pauseWhenNoReceivers,
-                receiverCount: count
-            )
+            state.config.receiverCount = count
         }
         let cb = onReceiverCountChangedBox.withLock { $0 }
         cb?(count)
@@ -622,11 +616,14 @@ public final class NDIVideoSendSink: @unchecked Sendable {
         connectionPollTimer?.cancel()
         connectionPollTimer = nil
         currentPollIntervalMs = 0
+        audioQueue.sync {}
         senderLock.withLock { _ in
             if let activeSender = sender {
                 acidscope_ndi_sender_destroy(activeSender)
                 sender = nil
             }
+            inFlightNDIBuffer = nil
+            nextBufferIndex = 0
         }
         senderStreamName = ""
         senderGroups = nil

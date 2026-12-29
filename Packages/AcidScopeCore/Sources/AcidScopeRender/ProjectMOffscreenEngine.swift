@@ -1,6 +1,7 @@
 import CProjectMBridge
 import Foundation
 import IOSurface
+import Synchronization
 
 public enum ProjectMEngineError: Error, Sendable {
     case initializationFailed(String)
@@ -18,9 +19,13 @@ public struct ProjectMRenderStats: Equatable, Sendable {
 /// Safe Swift wrapper around `CProjectMBridge` managing an offscreen CGLContext,
 /// IOSurface-backed FBO, and `libprojectM` v4.2 instance.
 public final class ProjectMOffscreenEngine: @unchecked Sendable {
+    private struct Handlers: Sendable {
+        var presetFailed: (@Sendable (String, String) -> Void)?
+        var presetRequested: (@Sendable (Bool) -> Void)?
+    }
+
     private let ctx: OpaquePointer
-    private var presetFailedHandler: (@Sendable (String, String) -> Void)?
-    private var presetRequestedHandler: (@Sendable (Bool) -> Void)?
+    private let handlersBox = Mutex<Handlers>(Handlers())
 
     public static var poolSize: Int { Int(acidscope_pm_get_pool_size()) }
 
@@ -68,13 +73,14 @@ public final class ProjectMOffscreenEngine: @unchecked Sendable {
     }
 
     public func setPresetRequestedHandler(_ handler: (@Sendable (Bool) -> Void)?) {
-        self.presetRequestedHandler = handler
+        handlersBox.withLock { $0.presetRequested = handler }
         if handler != nil {
             let unmanaged = Unmanaged.passUnretained(self).toOpaque()
             acidscope_pm_set_preset_requested_callback(ctx, { isHardCut, userData in
                 guard let userData else { return }
                 let engine = Unmanaged<ProjectMOffscreenEngine>.fromOpaque(userData).takeUnretainedValue()
-                engine.presetRequestedHandler?(isHardCut)
+                let cb = engine.handlersBox.withLock { $0.presetRequested }
+                cb?(isHardCut)
             }, unmanaged)
         } else {
             acidscope_pm_set_preset_requested_callback(ctx, nil, nil)
@@ -82,7 +88,7 @@ public final class ProjectMOffscreenEngine: @unchecked Sendable {
     }
 
     public func setPresetFailedHandler(_ handler: (@Sendable (String, String) -> Void)?) {
-        self.presetFailedHandler = handler
+        handlersBox.withLock { $0.presetFailed = handler }
         if handler != nil {
             let unmanaged = Unmanaged.passUnretained(self).toOpaque()
             acidscope_pm_set_preset_failed_callback(ctx, { filename, message, userData in
@@ -90,7 +96,8 @@ public final class ProjectMOffscreenEngine: @unchecked Sendable {
                 let engine = Unmanaged<ProjectMOffscreenEngine>.fromOpaque(userData).takeUnretainedValue()
                 let name = filename.map { String(cString: $0) } ?? ""
                 let msg = message.map { String(cString: $0) } ?? ""
-                engine.presetFailedHandler?(name, msg)
+                let cb = engine.handlersBox.withLock { $0.presetFailed }
+                cb?(name, msg)
             }, unmanaged)
         } else {
             acidscope_pm_set_preset_failed_callback(ctx, nil, nil)

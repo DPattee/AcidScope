@@ -5,7 +5,7 @@ import Synchronization
 
 /// Dedicated OpenGL Render Thread owning `ProjectMOffscreenEngine` exclusively.
 /// Drains PCM from `LockFreeAudioRingBuffer`, runs `AudioRouter`, processes queued control commands,
-/// renders into triple-buffered `IOSurface`s, and publishes completed slots to `IOSurfacePool`.
+/// renders into quad-buffered `IOSurface`s, and publishes completed slots to `IOSurfacePool`.
 public final class RenderCoordinator: @unchecked Sendable {
     private enum Command: Sendable {
         case loadPreset(path: String, smooth: Bool)
@@ -28,6 +28,16 @@ public final class RenderCoordinator: @unchecked Sendable {
         var ndiReceiverCountProvider: (@Sendable () -> Int)?
     }
 
+    private struct RunHandle: @unchecked Sendable {
+        let thread: Thread
+        let exitSemaphore: DispatchSemaphore
+    }
+
+    private struct ThreadState: @unchecked Sendable {
+        var runHandle: RunHandle?
+        var isRunning: Bool = false
+    }
+
     public let surfacePool: IOSurfacePool
     public let ringBuffer: LockFreeAudioRingBuffer
     public let audioRouter: AudioRouter
@@ -44,14 +54,6 @@ public final class RenderCoordinator: @unchecked Sendable {
     private var hasPendingDisplayTick = false
     private var hasPendingTimerTick = false
     private var hasPendingCommands = false
-    private let initSemaphore = DispatchSemaphore(value: 0)
-    private let exitSemaphore = DispatchSemaphore(value: 0)
-    private let initErrorBox = Mutex<String?>(nil)
-
-    private struct ThreadState: @unchecked Sendable {
-        var thread: Thread?
-        var isRunning: Bool = false
-    }
 
     private let initialWidth: Int
     private let initialHeight: Int
@@ -125,7 +127,14 @@ public final class RenderCoordinator: @unchecked Sendable {
         sampleRateBox.withLock { $0 = max(8_000.0, sampleRate) }
     }
 
+    private final class InitErrorBox: Sendable {
+        private let value = Mutex<String?>(nil)
+        func set(_ error: String?) { value.withLock { $0 = error } }
+        func get() -> String? { value.withLock { $0 } }
+    }
+
     /// Starts the dedicated GL render thread and waits for context initialization.
+    /// Uses fresh per-run semaphores so init failures or restarts never corrupt semaphore state.
     public func start() throws {
         let alreadyRunning = lifecycleLock.withLock { state -> Bool in
             if state.isRunning { return true }
@@ -134,38 +143,55 @@ public final class RenderCoordinator: @unchecked Sendable {
         }
         if alreadyRunning { return }
 
-        initErrorBox.withLock { $0 = nil }
+        let initSem = DispatchSemaphore(value: 0)
+        let exitSem = DispatchSemaphore(value: 0)
+        let initErrorBox = InitErrorBox()
+
         let thread = Thread { [weak self] in
-            self?.renderThreadMain()
+            // Unconditionally signal both semaphores on exit so callers/deinit never deadlock.
+            defer { exitSem.signal() }
+            guard let self else {
+                initErrorBox.set("RenderCoordinator deallocated before start")
+                initSem.signal()
+                return
+            }
+            self.renderThreadMain(initSemaphore: initSem, initErrorBox: initErrorBox)
         }
         thread.name = "com.acidscope.render.gl"
         thread.qualityOfService = .userInteractive
-        lifecycleLock.withLock { $0.thread = thread }
+
+        lifecycleLock.withLock { state in
+            state.runHandle = RunHandle(thread: thread, exitSemaphore: exitSem)
+        }
         thread.start()
 
-        initSemaphore.wait()
-        if let err = initErrorBox.withLock({ $0 }) {
-            lifecycleLock.withLock {
-                $0.thread = nil
-                $0.isRunning = false
+        initSem.wait()
+        if let err = initErrorBox.get() {
+            // Wait for thread teardown before returning error so clean restart is safe.
+            exitSem.wait()
+            lifecycleLock.withLock { state in
+                state.runHandle = nil
+                state.isRunning = false
             }
             throw ProjectMEngineError.initializationFailed(err)
         }
     }
 
-    /// Signals the render thread to stop and synchronously waits for GL cleanup.
+    /// Signals the render thread to stop and synchronously waits for GL cleanup
+    /// (guarding against self-deadlock if invoked from the render thread itself).
     public func stop() {
-        let shouldWait = lifecycleLock.withLock { state -> Bool in
-            guard state.isRunning else { return false }
-            return true
+        let handle = lifecycleLock.withLock { state -> RunHandle? in
+            guard state.isRunning else { return nil }
+            state.isRunning = false
+            let current = state.runHandle
+            state.runHandle = nil
+            return current
         }
-        guard shouldWait else { return }
+        guard let handle else { return }
 
         enqueue(.stop)
-        exitSemaphore.wait()
-        lifecycleLock.withLock { state in
-            state.thread = nil
-            state.isRunning = false
+        if Thread.current !== handle.thread {
+            handle.exitSemaphore.wait()
         }
         surfacePool.clear()
     }
@@ -270,17 +296,34 @@ public final class RenderCoordinator: @unchecked Sendable {
         wakeCondition.unlock()
     }
 
-    private func renderThreadMain() {
+    /// Waits on `wakeCondition` until `predicate()` is true or `timeoutSeconds` elapses monotonically.
+    /// Immune to wall-clock NTP/DST jumps.
+    private func waitMonotonicLocked(timeoutSeconds: Double, until predicate: () -> Bool) {
+        let timeoutNanos = UInt64(max(0.001, timeoutSeconds) * 1_000_000_000.0)
+        let deadlineNanos = DispatchTime.now().uptimeNanoseconds &+ timeoutNanos
+        while !predicate() {
+            let nowNanos = DispatchTime.now().uptimeNanoseconds
+            if nowNanos >= deadlineNanos {
+                break
+            }
+            let remainingSec = Double(deadlineNanos &- nowNanos) / 1_000_000_000.0
+            wakeCondition.wait(until: Date(timeIntervalSinceNow: min(remainingSec, 0.05)))
+        }
+    }
+
+    private func renderThreadMain(
+        initSemaphore: DispatchSemaphore,
+        initErrorBox: InitErrorBox
+    ) {
         defer {
             disarmHeadlessPacer()
-            exitSemaphore.signal()
         }
 
         let engine: ProjectMOffscreenEngine
         do {
             engine = try ProjectMOffscreenEngine(width: initialWidth, height: initialHeight)
         } catch {
-            initErrorBox.withLock { $0 = String(describing: error) }
+            initErrorBox.set(String(describing: error))
             initSemaphore.signal()
             return
         }
@@ -404,9 +447,7 @@ public final class RenderCoordinator: @unchecked Sendable {
                 guard readFrames > 0 else { break }
 
                 let computedLevels = scratchPCM.withUnsafeMutableBufferPointer { buf -> AudioLevels in
-                    guard let base = buf.baseAddress else {
-                        return AudioLevels(rmsL: 0, rmsR: 0, peakL: 0, peakR: 0, bass: 0, mid: 0, treble: 0, isSilent: true)
-                    }
+                    guard let base = buf.baseAddress else { return .silent }
                     if let pcmCallback {
                         if isMuted {
                             scratchSilence.withUnsafeBufferPointer { silBuf in
@@ -427,21 +468,22 @@ public final class RenderCoordinator: @unchecked Sendable {
                 }
             }
 
-            let levels = lastLevels ?? AudioLevels(rmsL: 0, rmsR: 0, peakL: 0, peakR: 0, bass: 0, mid: 0, treble: 0, isSilent: true)
+            let levels = lastLevels ?? .silent
 
             let nowForLevels = DispatchTime.now().uptimeNanoseconds
             if audioRouter.shouldEmitLevels(nowNanos: nowForLevels) {
                 callbacksBox.withLock { $0.onAudioLevels }?(levels)
             }
 
-            // Render directly into next free IOSurface slot not held by Metal GPU readers
+            // Render directly into next free IOSurface slot not held by Metal GPU readers.
+            // Measure pure GL render time separately from NDI fan-out dispatch overhead.
             if let writeSlot = surfacePool.claimWritableSlot(timeoutSeconds: 0.05) {
                 let renderStart = DispatchTime.now().uptimeNanoseconds
                 do {
                     try engine.render(intoSlot: writeSlot)
+                    let renderEnd = DispatchTime.now().uptimeNanoseconds
                     surfacePool.publish(slot: writeSlot)
                     callbacksBox.withLock { $0.onFramePublished }?()
-                    let renderEnd = DispatchTime.now().uptimeNanoseconds
                     gpuMsAccum += Double(renderEnd &- renderStart) / 1_000_000.0
                     framesInWindow += 1
                 } catch {
@@ -459,7 +501,9 @@ public final class RenderCoordinator: @unchecked Sendable {
                 let fps = Double(framesInWindow) / max(elapsedSec, 0.001)
                 let avgMs = gpuMsAccum / Double(max(framesInWindow, 1))
                 if framesInWindow > 0 {
-                    engine.setFPS(max(15, min(Int(fps.rounded()), max(1, Int(targetFPS.rounded())))))
+                    let targetInt = max(1, Int(targetFPS.rounded()))
+                    let floorFPS = min(15, targetInt)
+                    engine.setFPS(min(targetInt, max(floorFPS, Int(fps.rounded()))))
                 }
                 let receiverCount = callbacksBox.withLock { $0.ndiReceiverCountProvider }?() ?? 0
                 let metrics = RenderMetrics(
@@ -474,8 +518,8 @@ public final class RenderCoordinator: @unchecked Sendable {
                 lastMetricsTime = nowMetrics
             }
 
-            // Frame pacing: couple to display VSync ticks when visualizer is visible,
-            // or a strict DispatchSourceTimer in headless / NDI-only mode.
+            // Frame pacing: couple to display VSync ticks when visualizer is visible and compatible,
+            // or a strict DispatchSourceTimer in headless / mixed-FPS NDI modes.
             let frameBudgetNanos = UInt64(1_000_000_000.0 / max(1.0, targetFPS))
             wakeCondition.lock()
             let syncActive = displaySyncActive
@@ -489,27 +533,24 @@ public final class RenderCoordinator: @unchecked Sendable {
                 disarmHeadlessPacer()
                 wakeCondition.lock()
                 let fallbackTimeout = max(Double(frameBudgetNanos) * 2.0 / 1_000_000_000.0, 0.045)
-                let deadline = Date(timeIntervalSinceNow: fallbackTimeout)
-                while !hasPendingDisplayTick && !hasPendingCommands && displaySyncActive {
-                    if Date() >= deadline {
-                        break
-                    }
-                    wakeCondition.wait(until: deadline)
+                waitMonotonicLocked(timeoutSeconds: fallbackTimeout) {
+                    hasPendingDisplayTick || hasPendingCommands || !displaySyncActive
                 }
-                hasPendingDisplayTick = false
+                // Only consume the display tick if it actually fired (preserve tick across command wakes).
+                if hasPendingDisplayTick {
+                    hasPendingDisplayTick = false
+                }
                 wakeCondition.unlock()
             } else {
                 armHeadlessPacer(fps: targetFPS)
                 wakeCondition.lock()
                 let fallbackTimeout = max(Double(frameBudgetNanos) * 3.0 / 1_000_000_000.0, 0.05)
-                let deadline = Date(timeIntervalSinceNow: fallbackTimeout)
-                while !hasPendingTimerTick && !hasPendingCommands && !displaySyncActive {
-                    if Date() >= deadline {
-                        break
-                    }
-                    wakeCondition.wait(until: deadline)
+                waitMonotonicLocked(timeoutSeconds: fallbackTimeout) {
+                    hasPendingTimerTick || hasPendingCommands || displaySyncActive
                 }
-                hasPendingTimerTick = false
+                if hasPendingTimerTick {
+                    hasPendingTimerTick = false
+                }
                 wakeCondition.unlock()
             }
         }
