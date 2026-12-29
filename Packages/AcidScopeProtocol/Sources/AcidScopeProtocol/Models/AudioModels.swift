@@ -22,13 +22,15 @@ public enum NDIConnectionState: String, Codable, Equatable, Sendable {
 }
 
 public struct ActiveAudioSource: Codable, Equatable, Sendable {
-    public let type: AudioSourceType
-    public let identifier: String?
-    public let displayName: String
-    public let channelOffset: Int
-    public let sampleRate: Double?
-    public let channels: Int?
-    public let ndiConnectionState: NDIConnectionState?
+    public var type: AudioSourceType
+    public var identifier: String?
+    public var displayName: String
+    public var channelOffset: Int
+    public var sampleRate: Double?
+    public var channels: Int?
+    public var ndiConnectionState: NDIConnectionState?
+
+    public static let stopped = ActiveAudioSource(type: .inputDevice, displayName: "Stopped")
 
     public init(
         type: AudioSourceType,
@@ -50,12 +52,24 @@ public struct ActiveAudioSource: Codable, Equatable, Sendable {
 }
 
 public struct AudioSettings: Codable, Equatable, Sendable {
-    public let gainDb: Double
-    public let agcEnabled: Bool
-    public let isMuted: Bool
-    public let bassSensitivity: Double
-    public let midSensitivity: Double
-    public let trebleSensitivity: Double
+    public var gainDb: Double
+    public var agcEnabled: Bool
+    public var isMuted: Bool
+    public var bassSensitivity: Double
+    public var midSensitivity: Double
+    public var trebleSensitivity: Double
+
+    /// Returns a copy with gain and band sensitivities clamped to valid DSP ranges.
+    public func clamped() -> AudioSettings {
+        AudioSettings(
+            gainDb: min(max(gainDb, -24.0), 24.0),
+            agcEnabled: agcEnabled,
+            isMuted: isMuted,
+            bassSensitivity: min(max(bassSensitivity, 0.0), 3.0),
+            midSensitivity: min(max(midSensitivity, 0.0), 3.0),
+            trebleSensitivity: min(max(trebleSensitivity, 0.0), 3.0)
+        )
+    }
 
     public init(
         gainDb: Double = 0.0,
@@ -187,6 +201,17 @@ public struct AudioMuteRequest: Codable, Equatable, Sendable {
 }
 
 public struct AudioLevels: Codable, Equatable, Sendable {
+    public static let silent = AudioLevels(
+        rmsL: 0,
+        rmsR: 0,
+        peakL: 0,
+        peakR: 0,
+        bass: 0,
+        mid: 0,
+        treble: 0,
+        isSilent: true
+    )
+
     public let rmsL: Double
     public let rmsR: Double
     public let peakL: Double

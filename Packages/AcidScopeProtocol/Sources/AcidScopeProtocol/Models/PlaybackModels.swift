@@ -1,17 +1,34 @@
 import Foundation
 
 public struct PlaybackState: Codable, Equatable, Sendable {
-    public let isPaused: Bool
-    public let isPresetLocked: Bool
-    public let isShuffled: Bool
-    public let presetDurationSec: Double
-    public let softCutDurationSec: Double
-    public let beatSensitivity: Double
-    public let hardCutEnabled: Bool
-    public let hardCutSensitivity: Double
-    public let hardCutDurationSec: Double
-    public let meshWidth: Int
-    public let meshHeight: Int
+    public var isPaused: Bool
+    public var isPresetLocked: Bool
+    public var isShuffled: Bool
+    public var presetDurationSec: Double
+    public var softCutDurationSec: Double
+    public var beatSensitivity: Double
+    public var hardCutEnabled: Bool
+    public var hardCutSensitivity: Double
+    public var hardCutDurationSec: Double
+    public var meshWidth: Int
+    public var meshHeight: Int
+
+    /// Returns a copy with all numeric fields clamped to safe engine limits.
+    public func clamped() -> PlaybackState {
+        PlaybackState(
+            isPaused: isPaused,
+            isPresetLocked: isPresetLocked,
+            isShuffled: isShuffled,
+            presetDurationSec: min(max(presetDurationSec, 5.0), 600.0),
+            softCutDurationSec: min(max(softCutDurationSec, 0.0), 30.0),
+            beatSensitivity: min(max(beatSensitivity, 0.0), 5.0),
+            hardCutEnabled: hardCutEnabled,
+            hardCutSensitivity: min(max(hardCutSensitivity, 0.5), 5.0),
+            hardCutDurationSec: min(max(hardCutDurationSec, 5.0), 120.0),
+            meshWidth: min(max(meshWidth, 16), 256),
+            meshHeight: min(max(meshHeight, 12), 192)
+        )
+    }
 
     public init(
         isPaused: Bool = false,

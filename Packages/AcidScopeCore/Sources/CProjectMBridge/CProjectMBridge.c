@@ -18,6 +18,7 @@ struct AcidScopePMContext {
     IOSurfaceRef surfaces[ACIDSCOPE_PM_POOL_SIZE];
     GLuint textures[ACIDSCOPE_PM_POOL_SIZE];
     GLuint fbos[ACIDSCOPE_PM_POOL_SIZE];
+    GLsync fences[ACIDSCOPE_PM_POOL_SIZE];
     int32_t latest_slot;
     uint64_t generation;
     uint32_t width;
@@ -29,6 +30,12 @@ struct AcidScopePMContext {
     AcidScopePMPresetRequestedCallback requested_cb;
     void *requested_user_data;
 };
+
+static inline bool ensure_current_context(AcidScopePMContext *ctx) {
+    if (!ctx || !ctx->gl_ctx) return false;
+    if (CGLGetCurrentContext() == ctx->gl_ctx) return true;
+    return CGLSetCurrentContext(ctx->gl_ctx) == kCGLNoError;
+}
 
 static void write_err(char *buf, size_t len, const char *msg) {
     if (buf && len > 0) {
@@ -109,6 +116,10 @@ static IOSurfaceRef create_bgra_iosurface(uint32_t width, uint32_t height) {
 
 static void destroy_pool(AcidScopePMContext *ctx) {
     for (int i = 0; i < ACIDSCOPE_PM_POOL_SIZE; ++i) {
+        if (ctx->fences[i]) {
+            glDeleteSync(ctx->fences[i]);
+            ctx->fences[i] = NULL;
+        }
         if (ctx->fbos[i]) {
             glDeleteFramebuffers(1, &ctx->fbos[i]);
             ctx->fbos[i] = 0;
@@ -328,7 +339,7 @@ void acidscope_pm_destroy(AcidScopePMContext *ctx) {
 
 bool acidscope_pm_resize(AcidScopePMContext *ctx, uint32_t width, uint32_t height) {
     if (!ctx || width == 0 || height == 0) return false;
-    if (CGLSetCurrentContext(ctx->gl_ctx) != kCGLNoError) return false;
+    if (!ensure_current_context(ctx)) return false;
     if (!attach_surface_fbo(ctx, width, height, NULL, 0)) return false;
     projectm_set_window_size(ctx->pm, width, height);
     return true;
@@ -394,19 +405,19 @@ void acidscope_pm_set_preset_requested_callback(
 
 void acidscope_pm_load_preset_file(AcidScopePMContext *ctx, const char *path, bool smooth_transition) {
     if (!ctx || !ctx->pm || !path) return;
-    CGLSetCurrentContext(ctx->gl_ctx);
+    if (!ensure_current_context(ctx)) return;
     projectm_load_preset_file(ctx->pm, path, smooth_transition);
 }
 
 void acidscope_pm_load_preset_data(AcidScopePMContext *ctx, const char *data, bool smooth_transition) {
     if (!ctx || !ctx->pm || !data) return;
-    CGLSetCurrentContext(ctx->gl_ctx);
+    if (!ensure_current_context(ctx)) return;
     projectm_load_preset_data(ctx->pm, data, smooth_transition);
 }
 
 void acidscope_pm_add_pcm_float_stereo(AcidScopePMContext *ctx, const float *samples, uint32_t frame_count) {
     if (!ctx || !ctx->pm || !samples || frame_count == 0) return;
-    CGLSetCurrentContext(ctx->gl_ctx);
+    if (!ensure_current_context(ctx)) return;
     projectm_pcm_add_float(ctx->pm, samples, frame_count, PROJECTM_STEREO);
 }
 
@@ -464,11 +475,33 @@ bool acidscope_pm_render_to_slot(AcidScopePMContext *ctx, int32_t slot) {
     if (!ctx || !ctx->pm || slot < 0 || slot >= ACIDSCOPE_PM_POOL_SIZE) return false;
     GLuint fbo = ctx->fbos[slot];
     if (!fbo) return false;
-    if (CGLSetCurrentContext(ctx->gl_ctx) != kCGLNoError) return false;
+    if (!ensure_current_context(ctx)) return false;
+
+    if (ctx->fences[slot]) {
+        glDeleteSync(ctx->fences[slot]);
+        ctx->fences[slot] = NULL;
+    }
 
     projectm_opengl_render_frame_fbo(ctx->pm, fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glFinish();
+
+    // Cross-API GL -> Metal synchronization on IOSurface:
+    // Use a GLsync fence + flush and wait until GPU writes to the IOSurface complete
+    // before publishing to Metal/NDI readers (falling back to glFinish if unavailable).
+    GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (fence) {
+        ctx->fences[slot] = fence;
+        glFlush();
+        GLenum wait_res = glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ULL);
+        if (wait_res == GL_TIMEOUT_EXPIRED || wait_res == GL_WAIT_FAILED) {
+            glFinish();
+        }
+        glDeleteSync(fence);
+        ctx->fences[slot] = NULL;
+    } else {
+        glFinish();
+    }
+
     ctx->latest_slot = slot;
     return true;
 }

@@ -44,11 +44,21 @@ public struct DisplayDescriptor: Codable, Equatable, Identifiable, Sendable {
 }
 
 public struct LocalVideoState: Codable, Equatable, Sendable {
-    public let enabled: Bool
-    public let mode: LocalDisplayMode
-    public let displayId: String?
-    public let hudMode: HUDMode
-    public let fps: Int
+    public var enabled: Bool
+    public var mode: LocalDisplayMode
+    public var displayId: String?
+    public var hudMode: HUDMode
+    public var fps: Int
+
+    public func clamped() -> LocalVideoState {
+        LocalVideoState(
+            enabled: enabled,
+            mode: mode,
+            displayId: displayId,
+            hudMode: hudMode,
+            fps: min(max(fps, 15), 240)
+        )
+    }
 
     public init(
         enabled: Bool = true,
@@ -66,17 +76,36 @@ public struct LocalVideoState: Codable, Equatable, Sendable {
 }
 
 public struct NDIVideoState: Codable, Equatable, Sendable {
-    public let enabled: Bool
-    public let streamName: String
-    public let groups: String?
-    public let width: Int
-    public let height: Int
-    public let fps: Double
-    public let pixelFormat: NDIPixelFormat
-    public let includeAudio: Bool
-    public let hudBurnIn: Bool
-    public let pauseWhenNoReceivers: Bool
-    public let receiverCount: Int
+    public var enabled: Bool
+    public var streamName: String
+    public var groups: String?
+    public var width: Int
+    public var height: Int
+    public var fps: Double
+    public var pixelFormat: NDIPixelFormat
+    public var includeAudio: Bool
+    public var hudBurnIn: Bool
+    public var pauseWhenNoReceivers: Bool
+    public var receiverCount: Int
+
+    /// Returns a copy with even-aligned dimensions (>= 16), safe FPS, and non-empty stream name.
+    public func clamped() -> NDIVideoState {
+        let trimmedName = streamName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedGroups = groups?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return NDIVideoState(
+            enabled: enabled,
+            streamName: trimmedName.isEmpty ? "AcidScope" : trimmedName,
+            groups: (trimmedGroups?.isEmpty ?? true) ? nil : trimmedGroups,
+            width: max(16, width & ~1),
+            height: max(16, height & ~1),
+            fps: min(max(fps, 15.0), 120.0),
+            pixelFormat: pixelFormat,
+            includeAudio: includeAudio,
+            hudBurnIn: hudBurnIn,
+            pauseWhenNoReceivers: pauseWhenNoReceivers,
+            receiverCount: max(0, receiverCount)
+        )
+    }
 
     public init(
         enabled: Bool = false,

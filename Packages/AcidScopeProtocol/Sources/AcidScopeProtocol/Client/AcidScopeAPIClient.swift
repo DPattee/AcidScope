@@ -161,8 +161,9 @@ public struct AcidScopeAPIClient: Sendable {
             throw AcidScopeClientError.invalidURL(baseURL.absoluteString)
         }
         components.scheme = (components.scheme?.lowercased() == "https") ? "wss" : "ws"
-        let prefix = components.path.hasSuffix("/") ? String(components.path.dropLast()) : components.path
-        components.path = prefix + AcidScopeBonjourConstants.webSocketPath
+        let existingPath = components.percentEncodedPath
+        let prefix = existingPath.hasSuffix("/") ? String(existingPath.dropLast()) : existingPath
+        components.percentEncodedPath = prefix + AcidScopeBonjourConstants.webSocketPath
         guard let wsURL = components.url else {
             throw AcidScopeClientError.invalidURL(baseURL.absoluteString)
         }
