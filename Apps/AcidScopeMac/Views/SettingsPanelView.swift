@@ -5,15 +5,10 @@ import SwiftUI
 struct SettingsPanelView: View {
     @Bindable var controller: AcidScopeAppController
     @Environment(\.colorScheme) private var systemColorScheme
+    @Environment(\.acidScopePalette) private var palette
     @State private var isManageFoldersPresented = false
 
     var body: some View {
-        let palette = AcidScopeTheme.palette(
-            for: controller.themeMode,
-            appearance: controller.appearanceMode,
-            system: systemColorScheme
-        )
-
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 GroupBox {

@@ -72,7 +72,13 @@ struct ControlWindowView: View {
                                 .lineLimit(1)
                         }
                         Spacer()
-                        TopDeckMetricsView(controller: controller, palette: palette)
+                        TopDeckMetricsView(
+                            telemetry: controller.telemetry,
+                            ndiVideo: controller.ndiVideo,
+                            renderWidth: controller.renderWidth,
+                            renderHeight: controller.renderHeight,
+                            palette: palette
+                        )
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
@@ -136,7 +142,7 @@ struct ControlWindowView: View {
                         .controlSize(.small)
                     }
 
-                    TopDeckVUMeterView(controller: controller, palette: palette)
+                    TopDeckVUMeterView(telemetry: controller.telemetry, palette: palette)
                 }
             }
             .padding(14)
@@ -218,6 +224,7 @@ struct ControlWindowView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .environment(\.acidScopePalette, palette)
         .background(palette.windowBackground)
         .foregroundStyle(palette.primaryText)
         .tint(palette.accent)
@@ -256,28 +263,27 @@ struct ControlWindowView: View {
 }
 
 private struct TopDeckMetricsView: View {
-    let controller: AcidScopeAppController
+    let telemetry: TelemetryStore
+    let ndiVideo: NDIVideoState
+    let renderWidth: Int
+    let renderHeight: Int
     let palette: AcidScopePalette
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 2) {
             HStack(spacing: 6) {
-                if controller.ndiVideo.enabled {
-                    let isStandby = controller.ndiVideo.pauseWhenNoReceivers && controller.ndiVideo.receiverCount == 0
-                    let badgeColor = isStandby ? palette.warning : palette.accent
-                    Text(isStandby ? "NDI PAUSED" : "NDI · \(controller.ndiVideo.receiverCount) RX")
-                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(badgeColor.opacity(0.18))
-                        .foregroundStyle(badgeColor)
-                        .clipShape(RoundedRectangle(cornerRadius: 3))
+                if ndiVideo.enabled {
+                    let isStandby = ndiVideo.pauseWhenNoReceivers && ndiVideo.receiverCount == 0
+                    AcidScopeStatusBadge(
+                        label: isStandby ? "NDI PAUSED" : "NDI · \(ndiVideo.receiverCount) RX",
+                        color: isStandby ? palette.warning : palette.accent
+                    )
                 }
-                Text(String(format: "%.0f FPS", controller.metrics.renderFps))
+                Text(String(format: "%.0f FPS", telemetry.metrics.renderFps))
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .foregroundStyle(palette.accent)
             }
-            Text("\(controller.renderWidth)×\(controller.renderHeight) · \(String(format: "%.1f ms", controller.metrics.gpuFrameMs))")
+            Text("\(renderWidth)×\(renderHeight) · \(String(format: "%.1f ms", telemetry.metrics.gpuFrameMs))")
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(palette.secondaryText)
         }
@@ -285,10 +291,10 @@ private struct TopDeckMetricsView: View {
 }
 
 private struct TopDeckVUMeterView: View {
-    let controller: AcidScopeAppController
+    let telemetry: TelemetryStore
     let palette: AcidScopePalette
 
     var body: some View {
-        VUMeterView(levels: controller.audioLevels, palette: palette)
+        VUMeterView(levels: telemetry.audioLevels, palette: palette)
     }
 }

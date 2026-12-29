@@ -4,16 +4,11 @@ import SwiftUI
 
 struct NetworkPanelView: View {
     @Bindable var controller: AcidScopeAppController
-    @Environment(\.colorScheme) private var systemColorScheme
+    @Environment(\.acidScopePalette) private var palette
     @State private var ndiGroupsDraft: String = ""
     @State private var ndiExtraIPsDraft: String = ""
 
     private var ndiOutputBadge: (label: String, color: Color) {
-        let palette = AcidScopeTheme.palette(
-            for: controller.themeMode,
-            appearance: controller.appearanceMode,
-            system: systemColorScheme
-        )
         if !controller.ndiVideo.enabled {
             return ("OFF", palette.secondaryText)
         }
@@ -24,11 +19,6 @@ struct NetworkPanelView: View {
     }
 
     var body: some View {
-        let palette = AcidScopeTheme.palette(
-            for: controller.themeMode,
-            appearance: controller.appearanceMode,
-            system: systemColorScheme
-        )
         let outputBadge = ndiOutputBadge
 
         ScrollView {
@@ -56,13 +46,7 @@ struct NetworkPanelView: View {
                                     Text(controller.ndiVideo.streamName)
                                         .font(.system(size: 11, design: .monospaced))
                                         .foregroundStyle(palette.primaryText)
-                                    Text(outputBadge.label)
-                                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(outputBadge.color.opacity(0.18))
-                                        .foregroundStyle(outputBadge.color)
-                                        .clipShape(RoundedRectangle(cornerRadius: 3))
+                                    AcidScopeStatusBadge(label: outputBadge.label, color: outputBadge.color)
                                     Text("\(controller.ndiVideo.receiverCount) RX · ~\(String(format: "%.0f Mbps", controller.ndiEstimatedBandwidthMbps))")
                                         .font(.system(size: 11, design: .monospaced))
                                         .foregroundStyle(palette.secondaryText)
@@ -81,18 +65,12 @@ struct NetworkPanelView: View {
                                     .frame(width: 72, alignment: .leading)
                                 if controller.activeAudioSource.type == .ndi {
                                     let state = controller.activeAudioSource.ndiConnectionState ?? .connecting
-                                    let badge = ndiConnectionBadge(for: state, palette: palette)
+                                    let badge = ndiConnectionBadge(for: state)
                                     Text(controller.activeAudioSource.displayName)
                                         .font(.system(size: 11, design: .monospaced))
                                         .foregroundStyle(palette.primaryText)
                                         .lineLimit(1)
-                                    Text(badge.label)
-                                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(badge.color.opacity(0.18))
-                                        .foregroundStyle(badge.color)
-                                        .clipShape(RoundedRectangle(cornerRadius: 3))
+                                    AcidScopeStatusBadge(label: badge.label, color: badge.color)
                                 } else {
                                     Text("Not connected")
                                         .font(.caption)
@@ -177,16 +155,12 @@ struct NetworkPanelView: View {
         }
     }
 
-    private func ndiConnectionBadge(for state: NDIConnectionState, palette: AcidScopePalette) -> (label: String, color: Color) {
+    private func ndiConnectionBadge(for state: NDIConnectionState) -> (label: String, color: Color) {
         switch state {
-        case .connected:
-            return ("CONNECTED", palette.accent)
-        case .connecting:
-            return ("CONNECTING", palette.secondaryAccent)
-        case .reconnecting:
-            return ("RECONNECTING", palette.warning)
-        case .disconnected:
-            return ("DISCONNECTED", palette.secondaryText)
+        case .connected: return ("CONNECTED", palette.accent)
+        case .connecting: return ("CONNECTING", palette.secondaryAccent)
+        case .reconnecting: return ("RECONNECTING", palette.warning)
+        case .disconnected: return ("DISCONNECTED", palette.secondaryText)
         }
     }
 }

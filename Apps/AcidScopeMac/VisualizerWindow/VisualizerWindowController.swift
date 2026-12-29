@@ -53,14 +53,12 @@ struct RetroHUDOverlayView: View {
                         .font(.system(size: 12, design: .monospaced))
                     }
                     Spacer()
-                    VStack(alignment: .trailing, spacing: 2) {
-                        Text(String(format: "%.0f FPS", controller.metrics.renderFps))
-                            .font(.system(size: 14, weight: .bold, design: .monospaced))
-                            .foregroundStyle(palette.accent)
-                        Text("\(controller.renderWidth)×\(controller.renderHeight)")
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(palette.hudText.opacity(0.75))
-                    }
+                    HUDMetricsLeaf(
+                        telemetry: controller.telemetry,
+                        renderWidth: controller.renderWidth,
+                        renderHeight: controller.renderHeight,
+                        palette: palette
+                    )
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 12)
@@ -77,6 +75,24 @@ struct RetroHUDOverlayView: View {
         .animation(.easeInOut(duration: 0.25), value: controller.hudVisible)
         .allowsHitTesting(false)
         .preferredColorScheme(controller.appearanceMode.preferredColorScheme)
+    }
+}
+
+private struct HUDMetricsLeaf: View {
+    let telemetry: TelemetryStore
+    let renderWidth: Int
+    let renderHeight: Int
+    let palette: AcidScopePalette
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 2) {
+            Text(String(format: "%.0f FPS", telemetry.metrics.renderFps))
+                .font(.system(size: 14, weight: .bold, design: .monospaced))
+                .foregroundStyle(palette.accent)
+            Text("\(renderWidth)×\(renderHeight)")
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(palette.hudText.opacity(0.75))
+        }
     }
 }
 

@@ -58,6 +58,70 @@ struct AcidScopePalette {
     let swatchColors: [Color]
 }
 
+extension EnvironmentValues {
+    @Entry var acidScopePalette: AcidScopePalette = AcidScopeTheme.palette(for: .jazz, colorScheme: .dark)
+}
+
+struct AcidScopeStatusBadge: View {
+    let label: String
+    let color: Color
+
+    var body: some View {
+        Text(label)
+            .font(.system(size: 9, weight: .bold, design: .monospaced))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.18))
+            .foregroundStyle(color)
+            .clipShape(RoundedRectangle(cornerRadius: 3))
+    }
+}
+
+struct AcidScopeLabeledSliderRow: View {
+    let label: String
+    let value: Double
+    let range: ClosedRange<Double>
+    let unit: String
+    let labelWidth: CGFloat
+    let valueWidth: CGFloat
+    let palette: AcidScopePalette
+    let onChange: @MainActor @Sendable (Double) -> Void
+
+    init(
+        label: String,
+        value: Double,
+        range: ClosedRange<Double>,
+        unit: String,
+        labelWidth: CGFloat = 120,
+        valueWidth: CGFloat = 56,
+        palette: AcidScopePalette,
+        onChange: @escaping @MainActor @Sendable (Double) -> Void
+    ) {
+        self.label = label
+        self.value = value
+        self.range = range
+        self.unit = unit
+        self.labelWidth = labelWidth
+        self.valueWidth = valueWidth
+        self.palette = palette
+        self.onChange = onChange
+    }
+
+    var body: some View {
+        HStack {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(palette.primaryText)
+                .frame(width: labelWidth, alignment: .leading)
+            Slider(value: Binding(get: { value }, set: onChange), in: range)
+            Text(String(format: "%.1f%@", value, unit))
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(palette.primaryText)
+                .frame(width: valueWidth, alignment: .trailing)
+        }
+    }
+}
+
 enum AcidScopeTheme {
     static func palette(
         for mode: UIThemeMode,

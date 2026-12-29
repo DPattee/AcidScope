@@ -8,46 +8,52 @@ import SwiftUI
 struct RemoteControlPanelView: View {
     @Bindable var controller: AcidScopeAppController
     var embedded: Bool = false
-    @Environment(\.colorScheme) private var systemColorScheme
+    @Environment(\.acidScopePalette) private var palette
 
     @State private var draftServerName: String = ""
     @State private var draftPort: String = ""
     @State private var draftLocalhostOnly: Bool = false
     @State private var draftBonjourEnabled: Bool = true
     @State private var didCopyURL: Bool = false
+    @State private var cachedQRURI: String = ""
+    @State private var cachedQRImage: NSImage?
 
     private static let ciContext = CIContext()
 
+    private var activePairingURI: AcidScopePairingURL? {
+        controller.pairingURL(for: controller.activePairingSession)
+    }
+
     var body: some View {
-        let palette = AcidScopeTheme.palette(
-            for: controller.themeMode,
-            appearance: controller.appearanceMode,
-            system: systemColorScheme
-        )
+        let pairingURIString = activePairingURI?.url.absoluteString ?? ""
 
         Group {
             if embedded {
-                cardsStack(palette: palette)
+                cardsStack
             } else {
                 ScrollView {
-                    cardsStack(palette: palette)
+                    cardsStack
                         .padding(16)
                 }
             }
         }
         .onAppear {
             syncDrafts()
+            updateCachedQRCode(for: pairingURIString)
         }
         .onChange(of: controller.remoteControlSettings) { _, _ in
             syncDrafts()
         }
+        .onChange(of: pairingURIString) { _, newValue in
+            updateCachedQRCode(for: newValue)
+        }
     }
 
-    private func cardsStack(palette: AcidScopePalette) -> some View {
+    private var cardsStack: some View {
         VStack(alignment: .leading, spacing: 16) {
-            serverCard(palette: palette)
-            pairingCard(palette: palette)
-            clientsCard(palette: palette)
+            serverCard
+            pairingCard
+            clientsCard
         }
     }
 
@@ -59,16 +65,25 @@ struct RemoteControlPanelView: View {
         draftBonjourEnabled = settings.bonjourEnabled
     }
 
+    private func updateCachedQRCode(for uriString: String) {
+        guard uriString != cachedQRURI else { return }
+        cachedQRURI = uriString
+        if uriString.isEmpty {
+            cachedQRImage = nil
+        } else {
+            cachedQRImage = generateQRCodeImage(from: uriString)
+        }
+    }
+
     // MARK: - Card 1: API Server & Discovery
 
-    private func serverCard(palette: AcidScopePalette) -> some View {
+    private var serverCard: some View {
         GroupBox("API Server & Bonjour Discovery") {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 12) {
                     statusPill(
                         label: controller.isControlServerRunning ? "ONLINE" : "OFFLINE",
-                        color: controller.isControlServerRunning ? palette.accent : palette.secondaryText,
-                        palette: palette
+                        color: controller.isControlServerRunning ? palette.accent : palette.secondaryText
                     )
 
                     if controller.isControlServerRunning {
@@ -216,7 +231,7 @@ struct RemoteControlPanelView: View {
 
     // MARK: - Card 2: Pair New Device
 
-    private func pairingCard(palette: AcidScopePalette) -> some View {
+    private var pairingCard: some View {
         GroupBox("Pair New Device (iOS / Remote CLI)") {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 10) {
@@ -260,66 +275,66 @@ struct RemoteControlPanelView: View {
                 }
 
                 if let session = controller.activePairingSession {
-                    TimelineView(.periodic(from: .now, by: 1.0)) { context in
-                        let remaining = max(0, Int(session.expiresAt.timeIntervalSince(context.date).rounded(.up)))
-                        let pairingURI = controller.pairingURL(for: session)
+                    let pairingURI = activePairingURI
 
-                        HStack(alignment: .center, spacing: 20) {
-                            if let qrString = pairingURI?.url.absoluteString,
-                               let qrImage = generateQRCodeImage(from: qrString) {
-                                Image(nsImage: qrImage)
-                                    .interpolation(.none)
-                                    .resizable()
-                                    .scaledToFit()
-                                    .frame(width: 140, height: 140)
-                                    .padding(8)
-                                    .background(Color.white)
-                                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 8)
-                                            .stroke(palette.bezel, lineWidth: 1)
-                                    )
-                            }
+                    HStack(alignment: .center, spacing: 20) {
+                        // Cached QR image stays outside the 1-second countdown TimelineView.
+                        if let qrImage = cachedQRImage {
+                            Image(nsImage: qrImage)
+                                .interpolation(.none)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 140, height: 140)
+                                .padding(8)
+                                .background(Color.white)
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .stroke(palette.bezel, lineWidth: 1)
+                                )
+                        }
 
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text("6-DIGIT PAIRING PIN")
-                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(palette.secondaryText)
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("6-DIGIT PAIRING PIN")
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .foregroundStyle(palette.secondaryText)
 
-                                Text(formatPIN(session.pin))
-                                    .font(.system(size: 32, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(palette.accent)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                    .background(palette.lcdBackground)
-                                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 6)
-                                            .stroke(palette.lcdBorder, lineWidth: 1)
-                                    )
-                                    .textSelection(.enabled)
+                            Text(formatPIN(session.pin))
+                                .font(.system(size: 32, weight: .bold, design: .monospaced))
+                                .foregroundStyle(palette.accent)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(palette.lcdBackground)
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .stroke(palette.lcdBorder, lineWidth: 1)
+                                )
+                                .textSelection(.enabled)
 
-                                HStack(spacing: 12) {
+                            HStack(spacing: 12) {
+                                TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                                    let remaining = max(0, Int(session.expiresAt.timeIntervalSince(context.date).rounded(.up)))
                                     Text("Expires in \(remaining)s")
                                         .font(.system(size: 11, design: .monospaced))
                                         .foregroundStyle(remaining <= 20 ? palette.warning : palette.secondaryText)
-
-                                    Text("Attempts left: \(session.remainingAttempts)/\(session.maxFailedAttempts)")
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .foregroundStyle(palette.secondaryText)
                                 }
 
-                                if let host = pairingURI?.host, let port = pairingURI?.port {
-                                    Text("Manual host: \(host):\(port)")
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .foregroundStyle(palette.secondaryText)
-                                        .textSelection(.enabled)
-                                }
+                                Text("Attempts left: \(session.remainingAttempts)/\(session.maxFailedAttempts)")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(palette.secondaryText)
                             }
-                            Spacer()
+
+                            if let host = pairingURI?.host, let port = pairingURI?.port {
+                                Text("Manual host: \(host):\(port)")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(palette.secondaryText)
+                                    .textSelection(.enabled)
+                            }
                         }
-                        .padding(.top, 4)
+                        Spacer()
                     }
+                    .padding(.top, 4)
                 } else {
                     Text("Generate a temporary 6-digit PIN and QR code to pair AcidScope iOS or a remote CLI client. Tokens are stored as SHA-256 hashes and can be revoked individually.")
                         .font(.caption)
@@ -332,7 +347,7 @@ struct RemoteControlPanelView: View {
 
     // MARK: - Card 3: Paired Clients
 
-    private func clientsCard(palette: AcidScopePalette) -> some View {
+    private var clientsCard: some View {
         GroupBox("Paired Clients (\(controller.pairedClients.count))") {
             VStack(alignment: .leading, spacing: 8) {
                 if controller.pairedClients.isEmpty {
@@ -374,7 +389,7 @@ struct RemoteControlPanelView: View {
         }
     }
 
-    private func statusPill(label: String, color: Color, palette: AcidScopePalette) -> some View {
+    private func statusPill(label: String, color: Color) -> some View {
         HStack(spacing: 5) {
             Circle()
                 .fill(color)

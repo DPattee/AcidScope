@@ -59,6 +59,7 @@ struct PresetBrowserView: View {
     @State private var lastFilterRequest: FilterRequest?
     @State private var sidebarPlaylistFrames: [String: CGRect] = [:]
     @State private var draggingSidebarPlaylistId: String?
+    @State private var isHoveringSidebarDragHandle: Bool = false
     @State private var sidebarDragStartY: CGFloat = 0
     @State private var sidebarDragPointerY: CGFloat = 0
     @State private var sidebarDropIndex: Int?
@@ -592,10 +593,18 @@ struct PresetBrowserView: View {
                     .contentShape(Rectangle())
                     .onHover { hovering in
                         guard draggingSidebarPlaylistId == nil else { return }
-                        if hovering {
-                            NSCursor.openHand.set()
-                        } else {
-                            NSCursor.arrow.set()
+                        if hovering && !isHoveringSidebarDragHandle {
+                            isHoveringSidebarDragHandle = true
+                            NSCursor.openHand.push()
+                        } else if !hovering && isHoveringSidebarDragHandle {
+                            isHoveringSidebarDragHandle = false
+                            NSCursor.pop()
+                        }
+                    }
+                    .onDisappear {
+                        if isHoveringSidebarDragHandle {
+                            isHoveringSidebarDragHandle = false
+                            NSCursor.pop()
                         }
                     }
             }

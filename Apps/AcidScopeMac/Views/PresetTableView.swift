@@ -10,6 +10,7 @@ private extension NSPasteboard.PasteboardType {
 struct PresetTablePalette: Equatable {
     let themeMode: UIThemeMode
     let isDark: Bool
+    let accentSignature: String
     let listBackground: NSColor
     let primaryText: NSColor
     let secondaryText: NSColor
@@ -29,7 +30,13 @@ struct PresetTablePalette: Equatable {
         self.listBackground = NSColor(palette.listBackground)
         self.primaryText = NSColor(palette.primaryText)
         self.secondaryText = NSColor(palette.secondaryText)
-        self.accent = NSColor(palette.accent)
+        let resolvedAccent = NSColor(palette.accent)
+        self.accent = resolvedAccent
+        if themeMode == .nativeMac, let rgb = NSColor.controlAccentColor.usingColorSpace(.sRGB) {
+            self.accentSignature = String(format: "%.3f,%.3f,%.3f", rgb.redComponent, rgb.greenComponent, rgb.blueComponent)
+        } else {
+            self.accentSignature = ""
+        }
         self.accentForeground = NSColor(palette.accentForeground)
         self.secondaryAccent = NSColor(palette.secondaryAccent)
         self.danger = NSColor(palette.danger)
@@ -41,7 +48,9 @@ struct PresetTablePalette: Equatable {
     }
 
     static func == (lhs: PresetTablePalette, rhs: PresetTablePalette) -> Bool {
-        lhs.themeMode == rhs.themeMode && lhs.isDark == rhs.isDark
+        lhs.themeMode == rhs.themeMode
+            && lhs.isDark == rhs.isDark
+            && lhs.accentSignature == rhs.accentSignature
     }
 }
 

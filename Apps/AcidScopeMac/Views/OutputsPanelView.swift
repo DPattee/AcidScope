@@ -22,7 +22,7 @@ struct OutputsPanelView: View {
     @Bindable var controller: AcidScopeAppController
     @Binding var selectedOutputTab: OutputTab?
     @Binding var isEngineTuningExpanded: Bool
-    @Environment(\.colorScheme) private var systemColorScheme
+    @Environment(\.acidScopePalette) private var palette
     @State private var streamNameDraft: String = ""
     @State private var groupsDraft: String = ""
 
@@ -38,19 +38,12 @@ struct OutputsPanelView: View {
 
     private func isOptionEnabled(_ tab: OutputTab) -> Bool {
         switch tab {
-        case .localDisplay:
-            return controller.isVisualizerOpen
-        case .ndiOutput:
-            return controller.ndiVideo.enabled
+        case .localDisplay: return controller.isVisualizerOpen
+        case .ndiOutput: return controller.ndiVideo.enabled
         }
     }
 
     private var ndiStatusBadge: (label: String, color: Color) {
-        let palette = AcidScopeTheme.palette(
-            for: controller.themeMode,
-            appearance: controller.appearanceMode,
-            system: systemColorScheme
-        )
         if !controller.ndiVideo.enabled {
             return ("OFF", palette.secondaryText)
         }
@@ -63,20 +56,9 @@ struct OutputsPanelView: View {
     private func applyNDIIdentityDrafts() {
         let name = streamNameDraft
         let groups = groupsDraft
-        controller.updateNDIVideo { current in
-            NDIVideoState(
-                enabled: current.enabled,
-                streamName: name,
-                groups: groups.isEmpty ? nil : groups,
-                width: current.width,
-                height: current.height,
-                fps: current.fps,
-                pixelFormat: current.pixelFormat,
-                includeAudio: current.includeAudio,
-                hudBurnIn: current.hudBurnIn,
-                pauseWhenNoReceivers: current.pauseWhenNoReceivers,
-                receiverCount: current.receiverCount
-            )
+        controller.mutateNDIVideo { current in
+            current.streamName = name
+            current.groups = groups.isEmpty ? nil : groups
         }
         streamNameDraft = controller.ndiVideo.streamName
         groupsDraft = controller.ndiVideo.groups ?? ""
@@ -98,14 +80,9 @@ struct OutputsPanelView: View {
                 let parts = raw.split(separator: "x").compactMap { Int($0) }
                 guard parts.count == 2 else { return }
                 controller.setNDIMatchCanvasResolution(false)
-                controller.updateNDIVideo { c in
-                    NDIVideoState(
-                        enabled: c.enabled, streamName: c.streamName, groups: c.groups,
-                        width: parts[0], height: parts[1], fps: c.fps,
-                        pixelFormat: c.pixelFormat, includeAudio: c.includeAudio,
-                        hudBurnIn: c.hudBurnIn, pauseWhenNoReceivers: c.pauseWhenNoReceivers,
-                        receiverCount: c.receiverCount
-                    )
+                controller.mutateNDIVideo {
+                    $0.width = parts[0]
+                    $0.height = parts[1]
                 }
             }
         )
@@ -114,12 +91,6 @@ struct OutputsPanelView: View {
     private static let ndiStandardResolutions = ["1280x720", "1920x1080", "2560x1440", "3840x2160"]
 
     var body: some View {
-        let palette = AcidScopeTheme.palette(
-            for: controller.themeMode,
-            appearance: controller.appearanceMode,
-            system: systemColorScheme
-        )
-
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 AcidScopeTabbedBox(
@@ -146,9 +117,9 @@ struct OutputsPanelView: View {
                 } content: {
                     switch effectiveSelectedTab {
                     case .localDisplay:
-                        localDisplaySection(palette: palette)
+                        localDisplaySection
                     case .ndiOutput:
-                        ndiOutputSection(palette: palette)
+                        ndiOutputSection
                     }
                 }
 
@@ -157,147 +128,11 @@ struct OutputsPanelView: View {
                     isExpanded: $isEngineTuningExpanded,
                     palette: palette
                 ) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        sliderRow(
-                            label: "Preset Duration",
-                            value: controller.playback.presetDurationSec,
-                            range: 5...120,
-                            unit: "s",
-                            palette: palette
-                        ) { val in
-                            controller.updatePlayback { p in
-                                PlaybackState(
-                                    isPaused: p.isPaused, isPresetLocked: p.isPresetLocked, isShuffled: p.isShuffled,
-                                    presetDurationSec: val, softCutDurationSec: p.softCutDurationSec,
-                                    beatSensitivity: p.beatSensitivity, hardCutEnabled: p.hardCutEnabled,
-                                    hardCutSensitivity: p.hardCutSensitivity, hardCutDurationSec: p.hardCutDurationSec,
-                                    meshWidth: p.meshWidth, meshHeight: p.meshHeight
-                                )
-                            }
-                        }
-
-                        sliderRow(
-                            label: "Soft Cut Duration",
-                            value: controller.playback.softCutDurationSec,
-                            range: 0.5...10,
-                            unit: "s",
-                            palette: palette
-                        ) { val in
-                            controller.updatePlayback { p in
-                                PlaybackState(
-                                    isPaused: p.isPaused, isPresetLocked: p.isPresetLocked, isShuffled: p.isShuffled,
-                                    presetDurationSec: p.presetDurationSec, softCutDurationSec: val,
-                                    beatSensitivity: p.beatSensitivity, hardCutEnabled: p.hardCutEnabled,
-                                    hardCutSensitivity: p.hardCutSensitivity, hardCutDurationSec: p.hardCutDurationSec,
-                                    meshWidth: p.meshWidth, meshHeight: p.meshHeight
-                                )
-                            }
-                        }
-
-                        sliderRow(
-                            label: "Beat Sensitivity",
-                            value: controller.playback.beatSensitivity,
-                            range: 0.2...3.0,
-                            unit: "×",
-                            palette: palette
-                        ) { val in
-                            controller.updatePlayback { p in
-                                PlaybackState(
-                                    isPaused: p.isPaused, isPresetLocked: p.isPresetLocked, isShuffled: p.isShuffled,
-                                    presetDurationSec: p.presetDurationSec, softCutDurationSec: p.softCutDurationSec,
-                                    beatSensitivity: val, hardCutEnabled: p.hardCutEnabled,
-                                    hardCutSensitivity: p.hardCutSensitivity, hardCutDurationSec: p.hardCutDurationSec,
-                                    meshWidth: p.meshWidth, meshHeight: p.meshHeight
-                                )
-                            }
-                        }
-
-                        HStack(spacing: 16) {
-                            Toggle("Beat-Driven Hard Cuts", isOn: Binding(
-                                get: { controller.playback.hardCutEnabled },
-                                set: { val in
-                                    controller.updatePlayback { p in
-                                        PlaybackState(
-                                            isPaused: p.isPaused, isPresetLocked: p.isPresetLocked, isShuffled: p.isShuffled,
-                                            presetDurationSec: p.presetDurationSec, softCutDurationSec: p.softCutDurationSec,
-                                            beatSensitivity: p.beatSensitivity, hardCutEnabled: val,
-                                            hardCutSensitivity: p.hardCutSensitivity, hardCutDurationSec: p.hardCutDurationSec,
-                                            meshWidth: p.meshWidth, meshHeight: p.meshHeight
-                                        )
-                                    }
-                                }
-                            ))
-
-                            Picker("Mesh Quality", selection: Binding(
-                                get: { controller.playback.meshWidth },
-                                set: { w in
-                                    let h = (w * 3) / 4
-                                    controller.updatePlayback { p in
-                                        PlaybackState(
-                                            isPaused: p.isPaused, isPresetLocked: p.isPresetLocked, isShuffled: p.isShuffled,
-                                            presetDurationSec: p.presetDurationSec, softCutDurationSec: p.softCutDurationSec,
-                                            beatSensitivity: p.beatSensitivity, hardCutEnabled: p.hardCutEnabled,
-                                            hardCutSensitivity: p.hardCutSensitivity, hardCutDurationSec: p.hardCutDurationSec,
-                                            meshWidth: w, meshHeight: h
-                                        )
-                                    }
-                                }
-                            )) {
-                                Text("32×24").tag(32)
-                                Text("48×36").tag(48)
-                                Text("64×48").tag(64)
-                                Text("96×72").tag(96)
-                                Text("128×96").tag(128)
-                            }
-                            .frame(width: 170)
-                        }
-                        .font(.caption)
-
-                        sliderRow(
-                            label: "Hard Cut Sensitivity",
-                            value: controller.playback.hardCutSensitivity,
-                            range: 0.5...5.0,
-                            unit: "×",
-                            palette: palette
-                        ) { val in
-                            controller.updatePlayback { p in
-                                PlaybackState(
-                                    isPaused: p.isPaused, isPresetLocked: p.isPresetLocked, isShuffled: p.isShuffled,
-                                    presetDurationSec: p.presetDurationSec, softCutDurationSec: p.softCutDurationSec,
-                                    beatSensitivity: p.beatSensitivity, hardCutEnabled: p.hardCutEnabled,
-                                    hardCutSensitivity: val, hardCutDurationSec: p.hardCutDurationSec,
-                                    meshWidth: p.meshWidth, meshHeight: p.meshHeight
-                                )
-                            }
-                        }
-                        .disabled(!controller.playback.hardCutEnabled)
-                        .opacity(controller.playback.hardCutEnabled ? 1.0 : 0.5)
-
-                        sliderRow(
-                            label: "Hard Cut Min Delay",
-                            value: controller.playback.hardCutDurationSec,
-                            range: 5.0...120.0,
-                            unit: "s",
-                            palette: palette
-                        ) { val in
-                            controller.updatePlayback { p in
-                                PlaybackState(
-                                    isPaused: p.isPaused, isPresetLocked: p.isPresetLocked, isShuffled: p.isShuffled,
-                                    presetDurationSec: p.presetDurationSec, softCutDurationSec: p.softCutDurationSec,
-                                    beatSensitivity: p.beatSensitivity, hardCutEnabled: p.hardCutEnabled,
-                                    hardCutSensitivity: p.hardCutSensitivity, hardCutDurationSec: val,
-                                    meshWidth: p.meshWidth, meshHeight: p.meshHeight
-                                )
-                            }
-                        }
-                        .disabled(!controller.playback.hardCutEnabled)
-                        .opacity(controller.playback.hardCutEnabled ? 1.0 : 0.5)
-                    }
-                    .padding(6)
+                    engineTuningSection
                 }
 
                 GroupBox("Keyboard Shortcuts (Visualizer Window)") {
-                    Text("Space: Lock · ←/→: Prev/Next · R: Random · F: Borderless Fullscreen · H: Cycle HUD · L: Favorite · M: Mute · P: Pause · N: Toggle NDI · Esc: Exit Fullscreen")
+                    Text("Space: Lock · ←/→: Prev/Next · ⌥←/→: Hard Cut · R: Random · F: Borderless Fullscreen · H: Cycle HUD · L: Favorite · M: Mute · P: Pause · N: Toggle NDI · Esc: Exit Fullscreen")
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(palette.secondaryText)
                         .padding(4)
@@ -324,7 +159,92 @@ struct OutputsPanelView: View {
         }
     }
 
-    private func localDisplaySection(palette: AcidScopePalette) -> some View {
+    private var engineTuningSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            AcidScopeLabeledSliderRow(
+                label: "Preset Duration",
+                value: controller.playback.presetDurationSec,
+                range: 5...120,
+                unit: "s",
+                palette: palette
+            ) { val in
+                controller.mutatePlayback { $0.presetDurationSec = val }
+            }
+
+            AcidScopeLabeledSliderRow(
+                label: "Soft Cut Duration",
+                value: controller.playback.softCutDurationSec,
+                range: 0.5...10,
+                unit: "s",
+                palette: palette
+            ) { val in
+                controller.mutatePlayback { $0.softCutDurationSec = val }
+            }
+
+            AcidScopeLabeledSliderRow(
+                label: "Beat Sensitivity",
+                value: controller.playback.beatSensitivity,
+                range: 0.2...3.0,
+                unit: "×",
+                palette: palette
+            ) { val in
+                controller.mutatePlayback { $0.beatSensitivity = val }
+            }
+
+            HStack(spacing: 16) {
+                Toggle("Beat-Driven Hard Cuts", isOn: Binding(
+                    get: { controller.playback.hardCutEnabled },
+                    set: { val in controller.mutatePlayback { $0.hardCutEnabled = val } }
+                ))
+
+                Picker("Mesh Quality", selection: Binding(
+                    get: { controller.playback.meshWidth },
+                    set: { w in
+                        let h = (w * 3) / 4
+                        controller.mutatePlayback {
+                            $0.meshWidth = w
+                            $0.meshHeight = h
+                        }
+                    }
+                )) {
+                    Text("32×24").tag(32)
+                    Text("48×36").tag(48)
+                    Text("64×48").tag(64)
+                    Text("96×72").tag(96)
+                    Text("128×96").tag(128)
+                }
+                .frame(width: 170)
+            }
+            .font(.caption)
+
+            AcidScopeLabeledSliderRow(
+                label: "Hard Cut Sensitivity",
+                value: controller.playback.hardCutSensitivity,
+                range: 0.5...5.0,
+                unit: "×",
+                palette: palette
+            ) { val in
+                controller.mutatePlayback { $0.hardCutSensitivity = val }
+            }
+            .disabled(!controller.playback.hardCutEnabled)
+            .opacity(controller.playback.hardCutEnabled ? 1.0 : 0.5)
+
+            AcidScopeLabeledSliderRow(
+                label: "Hard Cut Min Delay",
+                value: controller.playback.hardCutDurationSec,
+                range: 5.0...120.0,
+                unit: "s",
+                palette: palette
+            ) { val in
+                controller.mutatePlayback { $0.hardCutDurationSec = val }
+            }
+            .disabled(!controller.playback.hardCutEnabled)
+            .opacity(controller.playback.hardCutEnabled ? 1.0 : 0.5)
+        }
+        .padding(6)
+    }
+
+    private var localDisplaySection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
                 Button(controller.isVisualizerOpen ? "Hide Visualizer" : "Show Visualizer") {
@@ -409,7 +329,7 @@ struct OutputsPanelView: View {
             }
             .font(.caption)
 
-            sliderRow(
+            AcidScopeLabeledSliderRow(
                 label: "HUD Auto-Hide",
                 value: controller.hudDurationSec,
                 range: 1.0...15.0,
@@ -423,7 +343,7 @@ struct OutputsPanelView: View {
         }
     }
 
-    private func ndiOutputSection(palette: AcidScopePalette) -> some View {
+    private var ndiOutputSection: some View {
         let badge = ndiStatusBadge
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
@@ -433,13 +353,7 @@ struct OutputsPanelView: View {
                 ))
                 .font(.caption.weight(.semibold))
 
-                Text(badge.label)
-                    .font(.system(size: 9, weight: .bold, design: .monospaced))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(badge.color.opacity(0.18))
-                    .foregroundStyle(badge.color)
-                    .clipShape(RoundedRectangle(cornerRadius: 3))
+                AcidScopeStatusBadge(label: badge.label, color: badge.color)
 
                 if controller.ndiVideo.enabled {
                     Text("\(controller.ndiVideo.receiverCount) RX")
@@ -504,17 +418,7 @@ struct OutputsPanelView: View {
 
                 Picker("FPS", selection: Binding(
                     get: { controller.ndiVideo.fps },
-                    set: { fps in
-                        controller.updateNDIVideo { c in
-                            NDIVideoState(
-                                enabled: c.enabled, streamName: c.streamName, groups: c.groups,
-                                width: c.width, height: c.height, fps: fps,
-                                pixelFormat: c.pixelFormat, includeAudio: c.includeAudio,
-                                hudBurnIn: c.hudBurnIn, pauseWhenNoReceivers: c.pauseWhenNoReceivers,
-                                receiverCount: c.receiverCount
-                            )
-                        }
-                    }
+                    set: { fps in controller.mutateNDIVideo { $0.fps = fps } }
                 )) {
                     Text("30").tag(30.0)
                     Text("59.94").tag(59.94)
@@ -524,17 +428,7 @@ struct OutputsPanelView: View {
 
                 Picker("Format", selection: Binding(
                     get: { controller.ndiVideo.pixelFormat },
-                    set: { fmt in
-                        controller.updateNDIVideo { c in
-                            NDIVideoState(
-                                enabled: c.enabled, streamName: c.streamName, groups: c.groups,
-                                width: c.width, height: c.height, fps: c.fps,
-                                pixelFormat: fmt, includeAudio: c.includeAudio,
-                                hudBurnIn: c.hudBurnIn, pauseWhenNoReceivers: c.pauseWhenNoReceivers,
-                                receiverCount: c.receiverCount
-                            )
-                        }
-                    }
+                    set: { fmt in controller.mutateNDIVideo { $0.pixelFormat = fmt } }
                 )) {
                     Text("UYVY 4:2:2").tag(NDIPixelFormat.uyvy)
                     Text("BGRA 4:4:4").tag(NDIPixelFormat.bgra)
@@ -546,72 +440,19 @@ struct OutputsPanelView: View {
             HStack(spacing: 16) {
                 Toggle("Include Audio", isOn: Binding(
                     get: { controller.ndiVideo.includeAudio },
-                    set: { val in
-                        controller.updateNDIVideo { c in
-                            NDIVideoState(
-                                enabled: c.enabled, streamName: c.streamName, groups: c.groups,
-                                width: c.width, height: c.height, fps: c.fps,
-                                pixelFormat: c.pixelFormat, includeAudio: val,
-                                hudBurnIn: c.hudBurnIn, pauseWhenNoReceivers: c.pauseWhenNoReceivers,
-                                receiverCount: c.receiverCount
-                            )
-                        }
-                    }
+                    set: { val in controller.mutateNDIVideo { $0.includeAudio = val } }
                 ))
                 .help("Streams clean pre-filter stereo audio alongside NDI video (respects Mute; ignores Gain, AGC, and band sliders).")
                 Toggle("Include HUD", isOn: Binding(
                     get: { controller.ndiVideo.hudBurnIn },
-                    set: { val in
-                        controller.updateNDIVideo { c in
-                            NDIVideoState(
-                                enabled: c.enabled, streamName: c.streamName, groups: c.groups,
-                                width: c.width, height: c.height, fps: c.fps,
-                                pixelFormat: c.pixelFormat, includeAudio: c.includeAudio,
-                                hudBurnIn: val, pauseWhenNoReceivers: c.pauseWhenNoReceivers,
-                                receiverCount: c.receiverCount
-                            )
-                        }
-                    }
+                    set: { val in controller.mutateNDIVideo { $0.hudBurnIn = val } }
                 ))
                 Toggle("Pause When No Receivers Detected", isOn: Binding(
                     get: { controller.ndiVideo.pauseWhenNoReceivers },
-                    set: { val in
-                        controller.updateNDIVideo { c in
-                            NDIVideoState(
-                                enabled: c.enabled, streamName: c.streamName, groups: c.groups,
-                                width: c.width, height: c.height, fps: c.fps,
-                                pixelFormat: c.pixelFormat, includeAudio: c.includeAudio,
-                                hudBurnIn: c.hudBurnIn, pauseWhenNoReceivers: val,
-                                receiverCount: c.receiverCount
-                            )
-                        }
-                    }
+                    set: { val in controller.mutateNDIVideo { $0.pauseWhenNoReceivers = val } }
                 ))
             }
             .font(.caption)
-        }
-    }
-
-    private func sliderRow(
-        label: String,
-        value: Double,
-        range: ClosedRange<Double>,
-        unit: String,
-        palette: AcidScopePalette,
-        onChange: @escaping @MainActor (Double) -> Void
-    ) -> some View {
-        HStack {
-            Text(label)
-                .font(.caption)
-                .foregroundStyle(palette.primaryText)
-                .frame(width: 120, alignment: .leading)
-            Slider(value: Binding(get: { value }, set: { val in
-                MainActor.assumeIsolated { onChange(val) }
-            }), in: range)
-            Text(String(format: "%.1f%@", value, unit))
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(palette.primaryText)
-                .frame(width: 56, alignment: .trailing)
         }
     }
 }

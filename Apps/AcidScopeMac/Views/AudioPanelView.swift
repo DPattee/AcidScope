@@ -44,9 +44,10 @@ enum AudioSourceTab: String, CaseIterable, Identifiable, Hashable, Sendable {
 struct AudioPanelView: View {
     @Bindable var controller: AcidScopeAppController
     @Binding var selectedSourceTab: AudioSourceTab?
-    @Environment(\.colorScheme) private var systemColorScheme
+    @Environment(\.acidScopePalette) private var palette
     @State private var channelOffset: Int = 0
     @State private var ndiChannelOffset: Int = 0
+    @State private var appIconCache: [Int32: NSImage] = [:]
 
     private var effectiveSelectedTab: AudioSourceTab {
         selectedSourceTab
@@ -68,8 +69,7 @@ struct AudioPanelView: View {
     }
 
     private var availableChannelOffsets: [Int] {
-        let count = activeInputChannelCount
-        let pairCount = max(1, (count + 1) / 2)
+        let pairCount = max(1, (activeInputChannelCount + 1) / 2)
         return (0..<pairCount).map { $0 * 2 }
     }
 
@@ -79,8 +79,7 @@ struct AudioPanelView: View {
     }
 
     private var availableNDIChannelOffsets: [Int] {
-        let count = max(2, activeNDIChannelCount)
-        let pairCount = max(1, (count + 1) / 2)
+        let pairCount = max(1, (max(2, activeNDIChannelCount) + 1) / 2)
         return (0..<pairCount).map { $0 * 2 }
     }
 
@@ -92,15 +91,9 @@ struct AudioPanelView: View {
     }
 
     var body: some View {
-        let palette = AcidScopeTheme.palette(
-            for: controller.themeMode,
-            appearance: controller.appearanceMode,
-            system: systemColorScheme
-        )
-
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                // Input Conditioning
+                // Input Conditioning (isolated from 15 Hz telemetry ticks)
                 GroupBox("Audio Filters") {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
@@ -111,18 +104,7 @@ struct AudioPanelView: View {
                             Slider(
                                 value: Binding(
                                     get: { controller.audioSettings.gainDb },
-                                    set: { val in
-                                        controller.updateAudioSettings { current in
-                                            AudioSettings(
-                                                gainDb: val,
-                                                agcEnabled: current.agcEnabled,
-                                                isMuted: current.isMuted,
-                                                bassSensitivity: current.bassSensitivity,
-                                                midSensitivity: current.midSensitivity,
-                                                trebleSensitivity: current.trebleSensitivity
-                                            )
-                                        }
-                                    }
+                                    set: { val in controller.mutateAudioSettings { $0.gainDb = val } }
                                 ),
                                 in: -24...24
                             )
@@ -135,47 +117,20 @@ struct AudioPanelView: View {
                         HStack(spacing: 16) {
                             Toggle("Auto-Gain Control (AGC)", isOn: Binding(
                                 get: { controller.audioSettings.agcEnabled },
-                                set: { val in
-                                    controller.updateAudioSettings { current in
-                                        AudioSettings(
-                                            gainDb: current.gainDb,
-                                            agcEnabled: val,
-                                            isMuted: current.isMuted,
-                                            bassSensitivity: current.bassSensitivity,
-                                            midSensitivity: current.midSensitivity,
-                                            trebleSensitivity: current.trebleSensitivity
-                                        )
-                                    }
-                                }
+                                set: { val in controller.mutateAudioSettings { $0.agcEnabled = val } }
                             ))
                             Toggle("Mute", isOn: Binding(
                                 get: { controller.audioSettings.isMuted },
-                                set: { val in
-                                    controller.updateAudioSettings { current in
-                                        AudioSettings(
-                                            gainDb: current.gainDb,
-                                            agcEnabled: current.agcEnabled,
-                                            isMuted: val,
-                                            bassSensitivity: current.bassSensitivity,
-                                            midSensitivity: current.midSensitivity,
-                                            trebleSensitivity: current.trebleSensitivity
-                                        )
-                                    }
-                                }
+                                set: { val in controller.mutateAudioSettings { $0.isMuted = val } }
                             ))
 
                             Spacer()
 
                             Button("Reset Bands") {
-                                controller.updateAudioSettings { current in
-                                    AudioSettings(
-                                        gainDb: current.gainDb,
-                                        agcEnabled: current.agcEnabled,
-                                        isMuted: current.isMuted,
-                                        bassSensitivity: 1.0,
-                                        midSensitivity: 1.0,
-                                        trebleSensitivity: 1.0
-                                    )
+                                controller.mutateAudioSettings {
+                                    $0.bassSensitivity = 1.0
+                                    $0.midSensitivity = 1.0
+                                    $0.trebleSensitivity = 1.0
                                 }
                             }
                             .controlSize(.mini)
@@ -187,72 +142,37 @@ struct AudioPanelView: View {
                         }
                         .font(.caption)
 
-                        VUMeterView(levels: controller.audioLevels, palette: palette, showBandMonitors: false)
+                        // Isolated 15 Hz L/R VU meter leaf view
+                        AudioPanelVUMeterLeaf(telemetry: controller.telemetry, palette: palette)
                             .padding(.top, 4)
 
                         HStack(spacing: 12) {
                             bandMonitorControl(
                                 label: "Bass",
-                                level: controller.audioLevels.bass,
+                                band: .bass,
                                 color: palette.vuLow,
                                 sensitivity: Binding(
                                     get: { controller.audioSettings.bassSensitivity },
-                                    set: { val in
-                                        controller.updateAudioSettings { current in
-                                            AudioSettings(
-                                                gainDb: current.gainDb,
-                                                agcEnabled: current.agcEnabled,
-                                                isMuted: current.isMuted,
-                                                bassSensitivity: val,
-                                                midSensitivity: current.midSensitivity,
-                                                trebleSensitivity: current.trebleSensitivity
-                                            )
-                                        }
-                                    }
-                                ),
-                                palette: palette
+                                    set: { val in controller.mutateAudioSettings { $0.bassSensitivity = val } }
+                                )
                             )
                             bandMonitorControl(
                                 label: "Mid",
-                                level: controller.audioLevels.mid,
+                                band: .mid,
                                 color: palette.vuMid,
                                 sensitivity: Binding(
                                     get: { controller.audioSettings.midSensitivity },
-                                    set: { val in
-                                        controller.updateAudioSettings { current in
-                                            AudioSettings(
-                                                gainDb: current.gainDb,
-                                                agcEnabled: current.agcEnabled,
-                                                isMuted: current.isMuted,
-                                                bassSensitivity: current.bassSensitivity,
-                                                midSensitivity: val,
-                                                trebleSensitivity: current.trebleSensitivity
-                                            )
-                                        }
-                                    }
-                                ),
-                                palette: palette
+                                    set: { val in controller.mutateAudioSettings { $0.midSensitivity = val } }
+                                )
                             )
                             bandMonitorControl(
                                 label: "Treble",
-                                level: controller.audioLevels.treble,
+                                band: .treble,
                                 color: palette.tertiaryAccent,
                                 sensitivity: Binding(
                                     get: { controller.audioSettings.trebleSensitivity },
-                                    set: { val in
-                                        controller.updateAudioSettings { current in
-                                            AudioSettings(
-                                                gainDb: current.gainDb,
-                                                agcEnabled: current.agcEnabled,
-                                                isMuted: current.isMuted,
-                                                bassSensitivity: current.bassSensitivity,
-                                                midSensitivity: current.midSensitivity,
-                                                trebleSensitivity: val
-                                            )
-                                        }
-                                    }
-                                ),
-                                palette: palette
+                                    set: { val in controller.mutateAudioSettings { $0.trebleSensitivity = val } }
+                                )
                             )
                         }
                         .padding(.top, 2)
@@ -290,13 +210,13 @@ struct AudioPanelView: View {
                 } content: {
                     switch effectiveSelectedTab {
                     case .systemAudio:
-                        systemAudioSection(palette: palette)
+                        systemAudioSection
                     case .runningApps:
-                        runningAppsSection(palette: palette)
+                        runningAppsSection
                     case .inputDevices:
-                        inputDevicesSection(palette: palette)
+                        inputDevicesSection
                     case .ndiAudioSources:
-                        ndiAudioSourcesSection(palette: palette)
+                        ndiAudioSourcesSection
                     }
                 }
 
@@ -353,6 +273,10 @@ struct AudioPanelView: View {
             } else if controller.activeAudioSource.type == .ndi {
                 ndiChannelOffset = controller.activeAudioSource.channelOffset
             }
+            refreshAppIconCache(for: controller.runningAudioApps)
+        }
+        .onChange(of: controller.runningAudioApps) { _, newApps in
+            refreshAppIconCache(for: newApps)
         }
         .onChange(of: controller.activeAudioSource.channelOffset) { _, newOffset in
             if controller.activeAudioSource.type == .inputDevice && channelOffset != newOffset {
@@ -409,10 +333,9 @@ struct AudioPanelView: View {
 
     private func bandMonitorControl(
         label: String,
-        level: Double,
+        band: AudioBandLevelBar.Band,
         color: Color,
-        sensitivity: Binding<Double>,
-        palette: AcidScopePalette
+        sensitivity: Binding<Double>
     ) -> some View {
         let isCustom = abs(sensitivity.wrappedValue - 1.0) > 0.01
         return VStack(alignment: .leading, spacing: 4) {
@@ -430,16 +353,13 @@ struct AudioPanelView: View {
                     .help("Double-click to reset to 1.0×")
             }
 
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 1.5)
-                        .fill(palette.meterTrack)
-                    RoundedRectangle(cornerRadius: 1.5)
-                        .fill(color.opacity(0.9))
-                        .frame(width: max(0, geo.size.width * min(max(level, 0), 1)))
-                }
-            }
-            .frame(height: 6)
+            // Isolated 15 Hz Canvas level bar leaf view (keeps Slider outside 15 Hz invalidation)
+            AudioBandLevelBar(
+                telemetry: controller.telemetry,
+                band: band,
+                color: color,
+                trackColor: palette.meterTrack
+            )
 
             Slider(value: sensitivity, in: 0.0...3.0, step: 0.1)
                 .controlSize(.small)
@@ -449,7 +369,7 @@ struct AudioPanelView: View {
         .frame(maxWidth: .infinity)
     }
 
-    private func systemAudioSection(palette: AcidScopePalette) -> some View {
+    private var systemAudioSection: some View {
         let isSystemActive = controller.activeAudioSource.type == .systemTap
         return Button {
             controller.selectSystemAudioTap()
@@ -467,7 +387,7 @@ struct AudioPanelView: View {
                 }
                 Spacer()
                 if isSystemActive {
-                    statusBadgeView(for: controller.audioPermissionStatus, palette: palette)
+                    statusBadgeView(for: controller.audioPermissionStatus)
                 }
             }
             .padding(.vertical, 4)
@@ -480,7 +400,7 @@ struct AudioPanelView: View {
         .buttonStyle(.plain)
     }
 
-    private func runningAppsSection(palette: AcidScopePalette) -> some View {
+    private var runningAppsSection: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text("Capture a single application's audio")
@@ -508,7 +428,7 @@ struct AudioPanelView: View {
                         controller.selectAppAudioTap(bundleIdOrPid: key, displayName: app.name)
                     } label: {
                         HStack(spacing: 8) {
-                            appIcon(for: app.pid)
+                            cachedAppIcon(for: app.pid)
                                 .resizable()
                                 .frame(width: 18, height: 18)
                             VStack(alignment: .leading, spacing: 1) {
@@ -521,7 +441,7 @@ struct AudioPanelView: View {
                             }
                             Spacer()
                             if isActive {
-                                statusBadgeView(for: controller.audioPermissionStatus, palette: palette)
+                                statusBadgeView(for: controller.audioPermissionStatus)
                                 Image(systemName: "checkmark.circle.fill")
                                     .foregroundStyle(palette.accent)
                             }
@@ -539,7 +459,7 @@ struct AudioPanelView: View {
         }
     }
 
-    private func inputDevicesSection(palette: AcidScopePalette) -> some View {
+    private var inputDevicesSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text("Channel Pair:")
@@ -604,7 +524,7 @@ struct AudioPanelView: View {
         }
     }
 
-    private func ndiAudioSourcesSection(palette: AcidScopePalette) -> some View {
+    private var ndiAudioSourcesSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text("Receive audio over local network via NDI")
@@ -677,10 +597,7 @@ struct AudioPanelView: View {
                             }
                             Spacer()
                             if isActive {
-                                ndiStateBadgeView(
-                                    for: controller.activeAudioSource.ndiConnectionState ?? .connecting,
-                                    palette: palette
-                                )
+                                ndiStateBadgeView(for: controller.activeAudioSource.ndiConnectionState ?? .connecting)
                             }
                         }
                         .padding(.vertical, 4)
@@ -696,34 +613,37 @@ struct AudioPanelView: View {
         }
     }
 
-    private func appIcon(for pid: Int32) -> Image {
-        if let nsIcon = NSRunningApplication(processIdentifier: pid)?.icon {
+    private func refreshAppIconCache(for apps: [RunningAudioApp]) {
+        let livePIDs = Set(apps.map(\.pid))
+        var nextCache = appIconCache.filter { livePIDs.contains($0.key) }
+        for app in apps where nextCache[app.pid] == nil {
+            if let icon = NSRunningApplication(processIdentifier: app.pid)?.icon {
+                nextCache[app.pid] = icon
+            }
+        }
+        appIconCache = nextCache
+    }
+
+    private func cachedAppIcon(for pid: Int32) -> Image {
+        if let nsIcon = appIconCache[pid] {
             return Image(nsImage: nsIcon)
         }
         return Image(systemName: "app.fill")
     }
 
-    private func statusBadgeView(for status: AudioPermissionStatus, palette: AcidScopePalette) -> some View {
+    private func statusBadgeView(for status: AudioPermissionStatus) -> some View {
         let color: Color = status == .deniedOrSilent ? palette.warning : palette.accent
-        return Text(statusBadge(for: status))
-            .font(.system(size: 9, weight: .bold, design: .monospaced))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(color.opacity(0.18))
-            .foregroundStyle(color)
-            .clipShape(RoundedRectangle(cornerRadius: 3))
-    }
-
-    private func statusBadge(for status: AudioPermissionStatus) -> String {
+        let label: String
         switch status {
-        case .granted: return "LIVE"
-        case .deniedOrSilent: return "SILENT"
-        case .unavailable: return "UNAVAILABLE"
-        case .unknown: return "ACTIVE"
+        case .granted: label = "LIVE"
+        case .deniedOrSilent: label = "SILENT"
+        case .unavailable: label = "UNAVAILABLE"
+        case .unknown: label = "ACTIVE"
         }
+        return AcidScopeStatusBadge(label: label, color: color)
     }
 
-    private func ndiStateBadgeView(for state: NDIConnectionState, palette: AcidScopePalette) -> some View {
+    private func ndiStateBadgeView(for state: NDIConnectionState) -> some View {
         let color: Color
         let label: String
         switch state {
@@ -740,12 +660,48 @@ struct AudioPanelView: View {
             color = palette.secondaryText
             label = "DISCONNECTED"
         }
-        return Text(label)
-            .font(.system(size: 9, weight: .bold, design: .monospaced))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(color.opacity(0.18))
-            .foregroundStyle(color)
-            .clipShape(RoundedRectangle(cornerRadius: 3))
+        return AcidScopeStatusBadge(label: label, color: color)
+    }
+}
+
+/// Isolated 15 Hz leaf view so `AudioPanelView.body` never re-evaluates on audio meter ticks.
+private struct AudioPanelVUMeterLeaf: View {
+    let telemetry: TelemetryStore
+    let palette: AcidScopePalette
+
+    var body: some View {
+        VUMeterView(levels: telemetry.audioLevels, palette: palette, showBandMonitors: false)
+    }
+}
+
+/// Isolated 15 Hz Canvas-rendered frequency band bar leaf view.
+private struct AudioBandLevelBar: View {
+    enum Band { case bass, mid, treble }
+
+    let telemetry: TelemetryStore
+    let band: Band
+    let color: Color
+    let trackColor: Color
+
+    private var value: Double {
+        switch band {
+        case .bass: return telemetry.audioLevels.bass
+        case .mid: return telemetry.audioLevels.mid
+        case .treble: return telemetry.audioLevels.treble
+        }
+    }
+
+    var body: some View {
+        let clamped = min(max(value, 0), 1)
+        Canvas { context, size in
+            let fullRect = CGRect(origin: .zero, size: size)
+            context.fill(Path(roundedRect: fullRect, cornerRadius: 1.5), with: .color(trackColor))
+            let fillW = size.width * clamped
+            if fillW > 0.5 {
+                let fillRect = CGRect(x: 0, y: 0, width: fillW, height: size.height)
+                context.fill(Path(roundedRect: fillRect, cornerRadius: 1.5), with: .color(color.opacity(0.9)))
+            }
+        }
+        .frame(height: 6)
     }
 }
