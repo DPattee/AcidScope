@@ -307,4 +307,255 @@ struct AppGroupBridgeTests {
         controller.shutdown()
         #expect(storage.readState()?.isRunning == false)
     }
+
+    @Test func markHostStoppedPreventsStaleThumbnailOverwriteAndReloads() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("acidscope-appgroup-stop-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let reloader = RecordingWidgetReloader()
+        let bridge = AppGroupBridge(
+            containerURL: tempDir,
+            reloader: reloader,
+            reloadMinInterval: 0.05
+        )
+        let storage = WidgetAppGroupStorage(containerURL: tempDir)
+
+        bridge.publishState(WidgetSharedState(isRunning: true, currentPresetId: "p-0", currentPresetTitle: "Init"))
+        let thumbData = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10])
+
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                for idx in 1...20 {
+                    bridge.publishState(WidgetSharedState(isRunning: true, currentPresetId: "p-\(idx)", currentPresetTitle: "Preset \(idx)"))
+                }
+            }
+            group.addTask {
+                for _ in 1...20 {
+                    bridge.publishThumbnail(thumbData)
+                }
+            }
+            await group.waitForAll()
+        }
+
+        bridge.markHostStopped(state: WidgetSharedState(isRunning: true, currentPresetId: "p-final", currentPresetTitle: "Final"))
+        let reloadsAfterStop = reloader.reloadCount
+        let revAfterStop = storage.readState()?.stateRevision ?? 0
+
+        // Late thumbnail publish after shutdown must be ignored.
+        bridge.publishThumbnail(Data([0xFF, 0xD8, 0xFF, 0xD9]))
+
+        try await Task.sleep(for: .milliseconds(120))
+        let finalState = storage.readState()
+        #expect(finalState?.isRunning == false)
+        #expect(finalState?.stateRevision == revAfterStop)
+        #expect(reloader.reloadCount == reloadsAfterStop)
+
+        let entries = try FileManager.default.contentsOfDirectory(atPath: tempDir.path)
+        #expect(!entries.contains { $0.hasSuffix(".tmp") })
+    }
+
+    @Test func silentThumbnailPublishUpdatesDiskWithoutReloadingTimelines() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("acidscope-appgroup-silent-thumb-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let reloader = RecordingWidgetReloader()
+        let bridge = AppGroupBridge(
+            containerURL: tempDir,
+            reloader: reloader,
+            reloadMinInterval: 0.0
+        )
+        let storage = WidgetAppGroupStorage(containerURL: tempDir)
+
+        bridge.publishState(WidgetSharedState(isRunning: true, currentPresetId: "p-1", currentPresetTitle: "One"))
+        #expect(reloader.reloadCount == 1)
+
+        let thumbBytes = Data([0xFF, 0xD8, 0xFF, 0xE0, 0xAA, 0xBB])
+        let thumbDate = Date(timeIntervalSince1970: 1_735_000_500)
+        bridge.publishThumbnail(thumbBytes, updatedAt: thumbDate, reloadTimeline: false)
+
+        #expect(reloader.reloadCount == 1)
+        #expect(try Data(contentsOf: storage.thumbnailURL) == thumbBytes)
+        let onDisk = storage.readState()
+        #expect(onDisk?.hasThumbnail == true)
+        #expect(onDisk?.thumbnailUpdatedAt == thumbDate)
+    }
+
+    @MainActor
+    @Test func controllerOutsideAppBundleDoesNotTouchSystemAppGroupContainer() {
+        let suiteName = "com.acidscope.tests.noappgroup.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            Issue.record("Failed to create UserDefaults suite")
+            return
+        }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("acidscope-noappgroup-\(UUID().uuidString)", isDirectory: true)
+        let storeURL = tempDir.appendingPathComponent("preset-library.json")
+        let authURL = tempDir.appendingPathComponent("paired-clients.json")
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let controller = AcidScopeAppController(
+            userDefaults: defaults,
+            presetStoreURL: storeURL,
+            autoStartControlServer: false,
+            authStorageURL: authURL
+        )
+        defer { controller.shutdown() }
+
+        #expect(controller.appGroupBridge.storage == nil)
+    }
+
+    @MainActor
+    @Test func nonWidgetSliderUpdatesDoNotPublishOrReloadWidgetState() throws {
+        let suiteName = "com.acidscope.tests.widgetdedupe.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            throw NSError(domain: "Test", code: 1)
+        }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("acidscope-widget-dedupe-\(UUID().uuidString)", isDirectory: true)
+        let storeURL = tempDir.appendingPathComponent("preset-library.json")
+        let authURL = tempDir.appendingPathComponent("paired-clients.json")
+        let tokenURL = tempDir.appendingPathComponent("local.token")
+        let appGroupDir = tempDir.appendingPathComponent("appgroup", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let reloader = RecordingWidgetReloader()
+        let tokenStore = FileLocalAuthTokenStore(localTokenURL: tokenURL, appGroupDirectory: appGroupDir)
+        let controller = AcidScopeAppController(
+            userDefaults: defaults,
+            presetStoreURL: storeURL,
+            autoStartControlServer: false,
+            authStorageURL: authURL,
+            tokenStore: tokenStore,
+            appGroupDirectory: appGroupDir,
+            widgetTimelineReloader: reloader,
+            widgetReloadMinInterval: 0.0
+        )
+        defer { controller.shutdown() }
+
+        let storage = WidgetAppGroupStorage(containerURL: appGroupDir)
+
+        // Initial widget-relevant mutation establishes baseline revision.
+        controller.toggleMute()
+        let baselineRev = storage.readState()?.stateRevision ?? 0
+        let baselineReloads = reloader.reloadCount
+        #expect(baselineRev > 0)
+        #expect(storage.readState()?.isAudioMuted == true)
+
+        // Slider updates for non-widget fields must not publish or reload.
+        controller.updateAudioSettings { current in
+            AudioSettings(
+                gainDb: 6.5,
+                agcEnabled: current.agcEnabled,
+                isMuted: current.isMuted,
+                bassSensitivity: 1.8,
+                midSensitivity: 0.9,
+                trebleSensitivity: 1.4
+            )
+        }
+        controller.updatePlayback { p in
+            PlaybackState(
+                isPaused: p.isPaused,
+                isPresetLocked: p.isPresetLocked,
+                isShuffled: p.isShuffled,
+                presetDurationSec: 45.0,
+                softCutDurationSec: 4.0,
+                beatSensitivity: 2.1,
+                hardCutEnabled: p.hardCutEnabled,
+                hardCutSensitivity: p.hardCutSensitivity,
+                hardCutDurationSec: p.hardCutDurationSec,
+                meshWidth: p.meshWidth,
+                meshHeight: p.meshHeight
+            )
+        }
+
+        #expect(storage.readState()?.stateRevision == baselineRev)
+        #expect(reloader.reloadCount == baselineReloads)
+
+        // Widget-relevant mutations must still publish and reload immediately.
+        controller.toggleMute()
+        let afterMuteRev = storage.readState()?.stateRevision ?? 0
+        #expect(afterMuteRev > baselineRev)
+        #expect(storage.readState()?.isAudioMuted == false)
+        #expect(reloader.reloadCount == baselineReloads + 1)
+
+        controller.toggleLock()
+        let afterLockRev = storage.readState()?.stateRevision ?? 0
+        #expect(afterLockRev > afterMuteRev)
+        #expect(storage.readState()?.isPresetLocked == true)
+        #expect(reloader.reloadCount == baselineReloads + 2)
+    }
+
+    @MainActor
+    @Test func commandFileSetAndToggleActionsAlignWithStartVisualizerAndSupportFalse() throws {
+        let suiteName = "com.acidscope.tests.widgetset.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            throw NSError(domain: "Test", code: 1)
+        }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("acidscope-widget-set-\(UUID().uuidString)", isDirectory: true)
+        let storeURL = tempDir.appendingPathComponent("preset-library.json")
+        let authURL = tempDir.appendingPathComponent("paired-clients.json")
+        let tokenURL = tempDir.appendingPathComponent("local.token")
+        let appGroupDir = tempDir.appendingPathComponent("appgroup", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let reloader = RecordingWidgetReloader()
+        let tokenStore = FileLocalAuthTokenStore(localTokenURL: tokenURL, appGroupDirectory: appGroupDir)
+        let controller = AcidScopeAppController(
+            userDefaults: defaults,
+            presetStoreURL: storeURL,
+            autoStartControlServer: false,
+            authStorageURL: authURL,
+            tokenStore: tokenStore,
+            appGroupDirectory: appGroupDir,
+            widgetTimelineReloader: reloader,
+            widgetReloadMinInterval: 0.0
+        )
+        defer { controller.shutdown() }
+
+        // setLock true -> false
+        controller.handleWidgetCommand(WidgetCommand(action: .setLock, boolValue: true))
+        #expect(controller.playback.isPresetLocked == true)
+        controller.handleWidgetCommand(WidgetCommand(action: .setLock, boolValue: false))
+        #expect(controller.playback.isPresetLocked == false)
+
+        // setMute true -> false
+        controller.handleWidgetCommand(WidgetCommand(action: .setMute, boolValue: true))
+        #expect(controller.audioSettings.isMuted == true)
+        controller.handleWidgetCommand(WidgetCommand(action: .setMute, boolValue: false))
+        #expect(controller.audioSettings.isMuted == false)
+
+        // toggleVisualizer while paused must unpause like REST startVisualizer
+        controller.togglePause()
+        #expect(controller.playback.isPaused == true)
+        controller.handleWidgetCommand(WidgetCommand(action: .toggleVisualizer))
+        #expect(controller.isVisualizerOpen == true)
+        #expect(controller.playback.isPaused == false)
+
+        controller.handleWidgetCommand(WidgetCommand(action: .setVisualizer, boolValue: false))
+        #expect(controller.isVisualizerOpen == false)
+
+        // toggleNDI while paused must unpause like REST startVisualizer
+        controller.togglePause()
+        #expect(controller.playback.isPaused == true)
+        controller.handleWidgetCommand(WidgetCommand(action: .toggleNDI))
+        #expect(controller.ndiVideo.enabled == true)
+        #expect(controller.playback.isPaused == false)
+
+        controller.handleWidgetCommand(WidgetCommand(action: .setNDI, boolValue: false))
+        #expect(controller.ndiVideo.enabled == false)
+    }
 }

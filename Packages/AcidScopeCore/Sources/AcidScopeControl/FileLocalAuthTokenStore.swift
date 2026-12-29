@@ -32,8 +32,10 @@ public actor FileLocalAuthTokenStore: LocalAuthTokenStore {
 
         if let appGroupDirectory {
             self.appGroupDirectory = appGroupDirectory
-        } else {
+        } else if Bundle.main.bundlePath.hasSuffix(".app") {
             self.appGroupDirectory = AcidScopeAppGroupConstants.defaultContainerURL()
+        } else {
+            self.appGroupDirectory = nil
         }
     }
 

@@ -40,11 +40,14 @@ public final class AppGroupBridge: @unchecked Sendable {
 
     private struct BridgeState {
         var revision: UInt64 = 0
+        var lastWrittenRevision: UInt64 = 0
+        var isStopped: Bool = false
         var lastState: WidgetSharedState?
         var hasThumbnail: Bool = false
         var thumbnailUpdatedAt: Date?
         var lastReloadUptime: TimeInterval?
         var pendingReloadWorkItem: SendableWorkItem?
+        var pendingReloadToken: UInt64 = 0
         var watchSource: DispatchSourceFileSystemObject?
         var commandHandler: (@Sendable (WidgetCommand) -> Void)?
     }
@@ -55,11 +58,14 @@ public final class AppGroupBridge: @unchecked Sendable {
 
     private let reloader: any WidgetTimelineReloader
     private let stateBox = Mutex<BridgeState>(BridgeState())
+    private let ioQueue = DispatchQueue(label: "com.acidscope.appgroup.io", qos: .userInitiated)
     private let watcherQueue = DispatchQueue(label: "com.acidscope.appgroup.watcher", qos: .userInitiated)
     private let reloadQueue = DispatchQueue(label: "com.acidscope.appgroup.reload", qos: .utility)
 
     public init(
-        containerURL: URL? = AcidScopeAppGroupConstants.defaultContainerURL(),
+        containerURL: URL? = Bundle.main.bundlePath.hasSuffix(".app")
+            ? AcidScopeAppGroupConstants.defaultContainerURL()
+            : nil,
         reloader: any WidgetTimelineReloader = Bundle.main.bundlePath.hasSuffix(".app")
             ? SystemWidgetTimelineReloader()
             : NoOpWidgetTimelineReloader(),
@@ -82,11 +88,16 @@ public final class AppGroupBridge: @unchecked Sendable {
         workItem?.cancel()
     }
 
-    /// Writes `widget-state.json` immediately and atomically with a monotonic `stateRevision`,
+    /// Writes `widget-state.json` atomically with a monotonic `stateRevision`,
     /// while throttling `WidgetCenter.shared.reloadAllTimelines()` via leading+trailing debounce.
     @discardableResult
-    public func publishState(_ state: WidgetSharedState, forceReload: Bool = false) -> WidgetSharedState {
+    public func publishState(
+        _ state: WidgetSharedState,
+        forceReload: Bool = false,
+        writeSynchronously: Bool = true
+    ) -> WidgetSharedState {
         let prepared = stateBox.withLock { box -> WidgetSharedState in
+            box.isStopped = !state.isRunning
             box.revision &+= 1
             var updated = state
             updated.stateRevision = box.revision
@@ -103,62 +114,73 @@ public final class AppGroupBridge: @unchecked Sendable {
             return updated
         }
 
-        if let storage {
-            do {
-                try storage.writeState(prepared)
-            } catch {
-                Self.logger.error("Failed to write widget-state.json: \(error.localizedDescription, privacy: .public)")
-            }
-        }
-
+        persistLatestState(synchronous: writeSynchronously)
         scheduleTimelineReload(force: forceReload)
         return prepared
     }
 
     /// Atomically writes `widget-thumb.jpg`, updates thumbnail metadata in `widget-state.json`,
-    /// and requests a throttled timeline reload.
-    public func publishThumbnail(_ jpegData: Data, updatedAt: Date = Date(), forceReload: Bool = false) {
+    /// and optionally requests a throttled timeline reload.
+    public func publishThumbnail(
+        _ jpegData: Data,
+        updatedAt: Date = Date(),
+        forceReload: Bool = false,
+        reloadTimeline: Bool = true
+    ) {
         guard !jpegData.isEmpty else { return }
+        guard !stateBox.withLock({ $0.isStopped }) else { return }
 
-        if let storage {
-            do {
-                try storage.writeThumbnail(jpegData)
-            } catch {
-                Self.logger.error("Failed to write widget-thumb.jpg: \(error.localizedDescription, privacy: .public)")
-                return
+        ioQueue.sync {
+            guard !stateBox.withLock({ $0.isStopped }) else { return }
+
+            if let storage {
+                do {
+                    try storage.writeThumbnail(jpegData)
+                } catch {
+                    Self.logger.error("Failed to write widget-thumb.jpg: \(error.localizedDescription, privacy: .public)")
+                    return
+                }
+            }
+
+            let updatedState = stateBox.withLock { box -> WidgetSharedState? in
+                guard !box.isStopped else { return nil }
+                box.hasThumbnail = true
+                box.thumbnailUpdatedAt = updatedAt
+                guard var current = box.lastState else { return nil }
+                box.revision &+= 1
+                current.stateRevision = box.revision
+                current.updatedAt = updatedAt
+                current.hasThumbnail = true
+                current.thumbnailUpdatedAt = updatedAt
+                box.lastState = current
+                return current.stateRevision > box.lastWrittenRevision ? current : nil
+            }
+
+            if let updatedState, let storage {
+                do {
+                    try storage.writeState(updatedState)
+                    stateBox.withLock { box in
+                        box.lastWrittenRevision = max(box.lastWrittenRevision, updatedState.stateRevision)
+                    }
+                } catch {
+                    Self.logger.error("Failed to update widget-state.json thumbnail metadata: \(error.localizedDescription, privacy: .public)")
+                }
             }
         }
 
-        let updatedState = stateBox.withLock { box -> WidgetSharedState? in
-            box.hasThumbnail = true
-            box.thumbnailUpdatedAt = updatedAt
-            guard var current = box.lastState else { return nil }
-            box.revision &+= 1
-            current.stateRevision = box.revision
-            current.updatedAt = updatedAt
-            current.hasThumbnail = true
-            current.thumbnailUpdatedAt = updatedAt
-            box.lastState = current
-            return current
+        if reloadTimeline && !stateBox.withLock({ $0.isStopped }) {
+            scheduleTimelineReload(force: forceReload)
         }
-
-        if let updatedState, let storage {
-            do {
-                try storage.writeState(updatedState)
-            } catch {
-                Self.logger.error("Failed to update widget-state.json thumbnail metadata: \(error.localizedDescription, privacy: .public)")
-            }
-        }
-
-        scheduleTimelineReload(force: forceReload)
     }
 
     /// Cancels any pending throttled reload, synchronously persists `isRunning = false`,
     /// and immediately triggers a timeline reload bypassing the debounce interval.
     public func markHostStopped(state: WidgetSharedState) {
-        let (prepared, pendingWork) = stateBox.withLock { box -> (WidgetSharedState, SendableWorkItem?) in
+        let pendingWork = stateBox.withLock { box -> SendableWorkItem? in
+            box.isStopped = true
             let item = box.pendingReloadWorkItem
             box.pendingReloadWorkItem = nil
+            box.pendingReloadToken &+= 1
             box.revision &+= 1
             var stopped = state
             stopped.isRunning = false
@@ -170,20 +192,40 @@ public final class AppGroupBridge: @unchecked Sendable {
             }
             box.lastState = stopped
             box.lastReloadUptime = ProcessInfo.processInfo.systemUptime
-            return (stopped, item)
+            return item
         }
 
         pendingWork?.cancel()
+        persistLatestState(synchronous: true)
+        reloader.reloadAllTimelines()
+    }
 
-        if let storage {
+    private func persistLatestState(synchronous: Bool) {
+        guard let storage else { return }
+        let work = { [weak self] in
+            guard let self else { return }
+            let candidate = self.stateBox.withLock { box -> WidgetSharedState? in
+                guard let latest = box.lastState, latest.stateRevision > box.lastWrittenRevision else {
+                    return nil
+                }
+                return latest
+            }
+            guard let candidate else { return }
             do {
-                try storage.writeState(prepared)
+                try storage.writeState(candidate)
+                self.stateBox.withLock { box in
+                    box.lastWrittenRevision = max(box.lastWrittenRevision, candidate.stateRevision)
+                }
             } catch {
-                Self.logger.error("Failed to write stopped widget-state.json: \(error.localizedDescription, privacy: .public)")
+                Self.logger.error("Failed to write widget-state.json: \(error.localizedDescription, privacy: .public)")
             }
         }
 
-        reloader.reloadAllTimelines()
+        if synchronous {
+            ioQueue.sync(execute: work)
+        } else {
+            ioQueue.async(execute: work)
+        }
     }
 
     /// Starts watching `widget-commands/` for fallback command JSON files written by the widget extension.
@@ -264,13 +306,19 @@ public final class AppGroupBridge: @unchecked Sendable {
         let now = ProcessInfo.processInfo.systemUptime
 
         enum ReloadAction {
+            case none
             case reloadNow(cancel: SendableWorkItem?)
-            case scheduleTrailing(delay: TimeInterval)
+            case scheduleTrailing(delay: TimeInterval, item: SendableWorkItem)
             case alreadyScheduled
         }
 
         let action = stateBox.withLock { box -> ReloadAction in
+            guard !box.isStopped else {
+                return .none
+            }
+
             if force || reloadMinInterval <= 0 {
+                box.pendingReloadToken &+= 1
                 let pending = box.pendingReloadWorkItem
                 box.pendingReloadWorkItem = nil
                 box.lastReloadUptime = now
@@ -280,6 +328,7 @@ public final class AppGroupBridge: @unchecked Sendable {
             if let last = box.lastReloadUptime {
                 let elapsed = now - last
                 if elapsed >= reloadMinInterval {
+                    box.pendingReloadToken &+= 1
                     let pending = box.pendingReloadWorkItem
                     box.pendingReloadWorkItem = nil
                     box.lastReloadUptime = now
@@ -290,45 +339,44 @@ public final class AppGroupBridge: @unchecked Sendable {
                     return .alreadyScheduled
                 }
 
-                return .scheduleTrailing(delay: max(0.01, reloadMinInterval - elapsed))
+                box.pendingReloadToken &+= 1
+                let token = box.pendingReloadToken
+                let workItem = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    let shouldReload = self.stateBox.withLock { state -> Bool in
+                        guard !state.isStopped,
+                              state.pendingReloadToken == token,
+                              state.pendingReloadWorkItem != nil else {
+                            return false
+                        }
+                        state.pendingReloadWorkItem = nil
+                        state.lastReloadUptime = ProcessInfo.processInfo.systemUptime
+                        return true
+                    }
+                    if shouldReload {
+                        self.reloader.reloadAllTimelines()
+                    }
+                }
+                let wrappedItem = SendableWorkItem(item: workItem)
+                box.pendingReloadWorkItem = wrappedItem
+                return .scheduleTrailing(delay: max(0.01, reloadMinInterval - elapsed), item: wrappedItem)
             }
 
+            box.pendingReloadToken &+= 1
             box.lastReloadUptime = now
             return .reloadNow(cancel: nil)
         }
 
         switch action {
+        case .none, .alreadyScheduled:
+            break
+
         case .reloadNow(let pending):
             pending?.cancel()
             reloader.reloadAllTimelines()
 
-        case .scheduleTrailing(let delay):
-            let workItem = DispatchWorkItem { [weak self] in
-                guard let self else { return }
-                let shouldReload = self.stateBox.withLock { box -> Bool in
-                    guard box.pendingReloadWorkItem != nil else { return false }
-                    box.pendingReloadWorkItem = nil
-                    box.lastReloadUptime = ProcessInfo.processInfo.systemUptime
-                    return true
-                }
-                if shouldReload {
-                    self.reloader.reloadAllTimelines()
-                }
-            }
-
-            let wrappedItem = SendableWorkItem(item: workItem)
-            let installed = stateBox.withLock { box -> Bool in
-                guard box.pendingReloadWorkItem == nil else { return false }
-                box.pendingReloadWorkItem = wrappedItem
-                return true
-            }
-
-            if installed {
-                reloadQueue.asyncAfter(deadline: .now() + delay, execute: wrappedItem.item)
-            }
-
-        case .alreadyScheduled:
-            break
+        case .scheduleTrailing(let delay, let wrappedItem):
+            reloadQueue.asyncAfter(deadline: .now() + delay, execute: wrappedItem.item)
         }
     }
 }

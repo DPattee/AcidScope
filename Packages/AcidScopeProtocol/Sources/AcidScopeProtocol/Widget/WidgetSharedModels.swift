@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 #if os(macOS)
 import Security
 #endif
@@ -160,6 +165,10 @@ public struct WidgetSharedState: Codable, Equatable, Sendable {
     public var favoritePresets: [WidgetFavoritePreset]
     public var hasThumbnail: Bool
     public var thumbnailUpdatedAt: Date?
+
+    public var isNDIStandby: Bool {
+        isNDIEnabled && ndiPauseWhenNoReceivers && ndiReceiverCount == 0
+    }
 
     public init(
         schemaVersion: Int = 1,
@@ -487,13 +496,40 @@ public struct WidgetAppGroupStorage: Sendable {
         let fm = FileManager.default
         let dir = url.deletingLastPathComponent()
         let tempURL = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        var moved = false
+        defer {
+            if !moved {
+                try? fm.removeItem(at: tempURL)
+            }
+        }
         try data.write(to: tempURL, options: [])
-        try? fm.setAttributes([.posixPermissions: permissions], ofItemAtPath: tempURL.path)
+        #if canImport(Darwin) || canImport(Glibc)
+        try fm.setAttributes([.posixPermissions: permissions], ofItemAtPath: tempURL.path)
+        let renameStatus: Int32 = tempURL.withUnsafeFileSystemRepresentation { srcPath in
+            url.withUnsafeFileSystemRepresentation { dstPath in
+                guard let srcPath, let dstPath else {
+                    errno = EINVAL
+                    return -1
+                }
+                return rename(srcPath, dstPath)
+            }
+        }
+        if renameStatus != 0 {
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(errno),
+                userInfo: [NSFilePathErrorKey: url.path]
+            )
+        }
+        moved = true
+        try fm.setAttributes([.posixPermissions: permissions], ofItemAtPath: url.path)
+        #else
         if fm.fileExists(atPath: url.path) {
             _ = try fm.replaceItemAt(url, withItemAt: tempURL)
         } else {
             try fm.moveItem(at: tempURL, to: url)
         }
-        try? fm.setAttributes([.posixPermissions: permissions], ofItemAtPath: url.path)
+        moved = true
+        #endif
     }
 }

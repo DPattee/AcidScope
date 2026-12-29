@@ -157,4 +157,90 @@ struct WidgetSharedModelsTests {
         let authAttrs = try FileManager.default.attributesOfItem(atPath: storage.authURL.path)
         #expect((authAttrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
     }
+
+    @Test func writeFileAtomicallyConcurrentWritesLeaveNoTempFilesAndPreserve0600() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("acidscope-widget-concurrent-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let targetURL = tempDir.appendingPathComponent("widget-state.json")
+
+        // Run concurrent writes starting from a non-existent destination and continuing through overwrites.
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for idx in 0..<24 {
+                group.addTask {
+                    let payload = Data("{\"idx\":\(idx)}".utf8)
+                    try WidgetAppGroupStorage.writeFileAtomically(data: payload, to: targetURL, permissions: 0o600)
+                }
+            }
+            try await group.waitForAll()
+        }
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: targetURL.path)
+        #expect((attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+
+        let entries = try FileManager.default.contentsOfDirectory(atPath: tempDir.path)
+        #expect(entries == ["widget-state.json"])
+
+        let finalData = try Data(contentsOf: targetURL)
+        let decoded = try JSONSerialization.jsonObject(with: finalData) as? [String: Int]
+        #expect(decoded?["idx"] != nil)
+    }
+
+    @Test func writeFileAtomicallyCleansUpTempFileOnFailure() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("acidscope-widget-cleanup-\(UUID().uuidString)", isDirectory: true)
+        let blockingDir = tempDir.appendingPathComponent("target", isDirectory: true)
+        try FileManager.default.createDirectory(at: blockingDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        var threwError = false
+        do {
+            try WidgetAppGroupStorage.writeFileAtomically(data: Data("payload".utf8), to: blockingDir, permissions: 0o600)
+        } catch {
+            threwError = true
+        }
+        #expect(threwError)
+
+        let entries = try FileManager.default.contentsOfDirectory(atPath: tempDir.path)
+        #expect(entries == ["target"])
+    }
+
+    @Test func ndiStandbyRespectsPauseWhenNoReceivers() {
+        let disabledPause = WidgetSharedState(
+            isNDIEnabled: false,
+            ndiReceiverCount: 0,
+            ndiPauseWhenNoReceivers: true
+        )
+        #expect(disabledPause.isNDIStandby == false)
+
+        let enabledNoPauseZeroRX = WidgetSharedState(
+            isNDIEnabled: true,
+            ndiReceiverCount: 0,
+            ndiPauseWhenNoReceivers: false
+        )
+        #expect(enabledNoPauseZeroRX.isNDIStandby == false)
+
+        let enabledPauseZeroRX = WidgetSharedState(
+            isNDIEnabled: true,
+            ndiReceiverCount: 0,
+            ndiPauseWhenNoReceivers: true
+        )
+        #expect(enabledPauseZeroRX.isNDIStandby == true)
+
+        let enabledPauseOneRX = WidgetSharedState(
+            isNDIEnabled: true,
+            ndiReceiverCount: 1,
+            ndiPauseWhenNoReceivers: true
+        )
+        #expect(enabledPauseOneRX.isNDIStandby == false)
+
+        let enabledNoPauseOneRX = WidgetSharedState(
+            isNDIEnabled: true,
+            ndiReceiverCount: 1,
+            ndiPauseWhenNoReceivers: false
+        )
+        #expect(enabledNoPauseOneRX.isNDIStandby == false)
+    }
 }

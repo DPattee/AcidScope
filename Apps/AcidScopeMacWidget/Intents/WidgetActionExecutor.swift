@@ -18,6 +18,7 @@ enum WidgetActionExecutor {
     static func perform(
         _ action: WidgetCommandAction,
         presetId: String? = nil,
+        boolValue: Bool? = nil,
         transition: TransitionType = .soft
     ) async {
         guard let containerURL = AcidScopeAppGroupConstants.defaultContainerURL() else {
@@ -36,41 +37,43 @@ enum WidgetActionExecutor {
         }
 
         let auth = storage.readAuth()
+        let port = state.apiPort > 0 ? state.apiPort : (auth?.port ?? 0)
         if state.apiEnabled,
            let auth,
            !auth.token.isEmpty,
-           auth.port > 0 {
-            let port = auth.port
+           port > 0 {
             if let baseURL = URL(string: "http://127.0.0.1:\(port)") {
                 let client = AcidScopeAPIClient(baseURL: baseURL, bearerToken: auth.token, session: session)
-                if await executeHTTP(action, client: client, state: state, presetId: presetId, transition: transition) {
+                if await executeHTTP(
+                    action,
+                    client: client,
+                    state: state,
+                    presetId: presetId,
+                    boolValue: boolValue,
+                    transition: transition
+                ) {
                     return
                 }
             }
         }
 
-        // Fallback: enqueue atomic command file and briefly wait for consumption / revision bump
+        // Fallback: enqueue atomic command file and wait for stateRevision bump
         // so WidgetKit's immediate post-intent reload renders updated state.
         let command = WidgetCommand(
             action: action,
             presetId: presetId,
+            boolValue: boolValue,
             transition: transition
         )
         let baselineRevision = state.stateRevision
-        guard let commandFileURL = try? storage.enqueueCommand(command) else {
+        guard (try? storage.enqueueCommand(command)) != nil else {
             return
         }
 
-        let fm = FileManager.default
         let deadline = Date().addingTimeInterval(0.30)
         while Date() < deadline {
             try? await Task.sleep(for: .milliseconds(15))
             if let latest = storage.readState(), latest.stateRevision > baselineRevision {
-                break
-            }
-            if !fm.fileExists(atPath: commandFileURL.path) {
-                // Give the main actor one short turn to flush updated state to disk.
-                try? await Task.sleep(for: .milliseconds(25))
                 break
             }
         }
@@ -81,6 +84,7 @@ enum WidgetActionExecutor {
         client: AcidScopeAPIClient,
         state: WidgetSharedState,
         presetId: String?,
+        boolValue: Bool?,
         transition: TransitionType
     ) async -> Bool {
         do {
@@ -94,7 +98,8 @@ enum WidgetActionExecutor {
             case .toggleLock:
                 _ = try await client.patchPlayback(PlaybackPatchRequest(isPresetLocked: !state.isPresetLocked))
             case .setLock:
-                _ = try await client.patchPlayback(PlaybackPatchRequest(isPresetLocked: true))
+                guard let locked = boolValue else { return false }
+                _ = try await client.patchPlayback(PlaybackPatchRequest(isPresetLocked: locked))
             case .toggleNDI:
                 if state.isNDIEnabled {
                     _ = try await client.stopVisualizer(VisualizerLifecycleRequest(ndi: true))
@@ -102,7 +107,12 @@ enum WidgetActionExecutor {
                     _ = try await client.startVisualizer(VisualizerLifecycleRequest(ndi: true))
                 }
             case .setNDI:
-                _ = try await client.startVisualizer(VisualizerLifecycleRequest(ndi: true))
+                guard let enabled = boolValue else { return false }
+                if enabled {
+                    _ = try await client.startVisualizer(VisualizerLifecycleRequest(ndi: true))
+                } else {
+                    _ = try await client.stopVisualizer(VisualizerLifecycleRequest(ndi: true))
+                }
             case .toggleVisualizer:
                 if state.isLocalVisualizerEnabled {
                     _ = try await client.stopVisualizer(VisualizerLifecycleRequest(local: true))
@@ -110,11 +120,17 @@ enum WidgetActionExecutor {
                     _ = try await client.startVisualizer(VisualizerLifecycleRequest(local: true))
                 }
             case .setVisualizer:
-                _ = try await client.startVisualizer(VisualizerLifecycleRequest(local: true))
+                guard let open = boolValue else { return false }
+                if open {
+                    _ = try await client.startVisualizer(VisualizerLifecycleRequest(local: true))
+                } else {
+                    _ = try await client.stopVisualizer(VisualizerLifecycleRequest(local: true))
+                }
             case .toggleMute:
                 _ = try await client.setAudioMuted(AudioMuteRequest(isMuted: !state.isAudioMuted))
             case .setMute:
-                _ = try await client.setAudioMuted(AudioMuteRequest(isMuted: true))
+                guard let muted = boolValue else { return false }
+                _ = try await client.setAudioMuted(AudioMuteRequest(isMuted: muted))
             case .selectPreset:
                 guard let presetId, !presetId.isEmpty else { return false }
                 _ = try await client.selectPreset(PresetSelectRequest(presetId: presetId, transition: transition))
