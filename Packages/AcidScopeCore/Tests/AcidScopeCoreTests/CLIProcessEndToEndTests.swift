@@ -8,18 +8,51 @@ import Testing
 /// against a live in-process `ControlAPIServer`, `AuthManager`, `WebSocketHub`, and `ProjectMOffscreenEngine`.
 @MainActor
 struct CLIProcessEndToEndTests {
-    private static func findCLIBinary() -> URL? {
+    private static func findOrBuildCLIBinary() throws -> URL {
+        if let override = ProcessInfo.processInfo.environment["ACIDSCOPE_CLI_BIN"],
+           !override.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           FileManager.default.isExecutableFile(atPath: override) {
+            return URL(fileURLWithPath: override)
+        }
+
         let packageRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent() // AcidScopeCoreTests
             .deletingLastPathComponent() // Tests
             .deletingLastPathComponent() // AcidScopeCore
             .deletingLastPathComponent() // Packages
             .deletingLastPathComponent() // repo root
-        let candidates = [
-            packageRoot.appendingPathComponent("Apps/AcidScopeCLI/.build/release/acidscope"),
-            packageRoot.appendingPathComponent("Apps/AcidScopeCLI/.build/debug/acidscope")
-        ]
-        return candidates.first { FileManager.default.isExecutableFile(atPath: $0.path) }
+        let cliPackage = packageRoot.appendingPathComponent("Apps/AcidScopeCLI", isDirectory: true)
+        let debugURL = cliPackage.appendingPathComponent(".build/debug/acidscope")
+        let releaseURL = cliPackage.appendingPathComponent(".build/release/acidscope")
+        let fm = FileManager.default
+
+        let existing = [debugURL, releaseURL].filter { fm.isExecutableFile(atPath: $0.path) }
+        if let newest = existing.max(by: { lhs, rhs in
+            let lDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let rDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return lDate < rDate
+        }) {
+            return newest
+        }
+
+        let buildProcess = Process()
+        buildProcess.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        buildProcess.arguments = ["swift", "build", "--package-path", cliPackage.path, "--product", "acidscope"]
+        buildProcess.environment = ProcessInfo.processInfo.environment
+        let errPipe = Pipe()
+        buildProcess.standardError = errPipe
+        try buildProcess.run()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        buildProcess.waitUntilExit()
+        guard buildProcess.terminationStatus == 0, fm.isExecutableFile(atPath: debugURL.path) else {
+            let detail = String(decoding: errData, as: UTF8.self)
+            throw NSError(
+                domain: "CLIProcessEndToEndTests",
+                code: Int(buildProcess.terminationStatus),
+                userInfo: [NSLocalizedDescriptionKey: "Failed to build acidscope CLI on demand: \(detail)"]
+            )
+        }
+        return debugURL
     }
 
     private struct ProcessResult {
@@ -67,10 +100,7 @@ struct CLIProcessEndToEndTests {
     }
 
     @Test func cliDrivesLiveControlAPIServerEndToEnd() async throws {
-        let binary = try #require(
-            Self.findCLIBinary(),
-            "acidscope binary not found in Apps/AcidScopeCLI/.build/{release,debug}/acidscope"
-        )
+        let binary = try Self.findOrBuildCLIBinary()
 
         let suiteName = "com.acidscope.tests.cli-e2e.\(UUID().uuidString)"
         guard let defaults = UserDefaults(suiteName: suiteName) else {

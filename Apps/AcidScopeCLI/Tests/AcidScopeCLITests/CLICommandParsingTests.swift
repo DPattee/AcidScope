@@ -112,6 +112,25 @@ struct CLICommandParsingTests {
         #expect(comp.shell == .powershell)
     }
 
+    @Test func parsesGlobalFlagsBeforeAndBetweenSubcommands() throws {
+        let jsonStatus = try #require(try parse(["--json", "status"]) as? StatusCommand)
+        #expect(jsonStatus.globals.json == true)
+
+        let hostStatus = try #require(try parse(["--host", "192.168.1.10", "status"]) as? StatusCommand)
+        #expect(hostStatus.globals.host == "192.168.1.10")
+
+        let mixedPreset = try #require(try parse(["--host", "192.168.1.10", "preset", "--json", "next", "--hard"]) as? PresetNextCommand)
+        #expect(mixedPreset.globals.host == "192.168.1.10")
+        #expect(mixedPreset.globals.json == true)
+        #expect(mixedPreset.hard == true)
+
+        let presetList = try #require(try parse(["preset", "--json", "list"]) as? PresetListCommand)
+        #expect(presetList.globals.json == true)
+
+        let profileDefault = try #require(try parse(["profile", "--json"]) as? ProfileListCommand)
+        #expect(profileDefault.globals.json == true)
+    }
+
     @Test func rejectsInvalidArguments() {
         #expect(throws: Error.self) {
             _ = try AcidScopeCommand.parseAsRoot(["playback", "shuffle", "maybe"])

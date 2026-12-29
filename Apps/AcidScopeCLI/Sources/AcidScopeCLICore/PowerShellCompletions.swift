@@ -34,10 +34,15 @@ public enum PowerShellCompletions: Sendable {
                 'completions' = @('zsh', 'bash', 'fish', 'powershell')
             }
 
+            $valueFlags = @('--host', '--profile', '--token', '--timeout', '--pin', '--name', '--uri', '--search', '--tag', '--playlist', '--limit', '--offset', '--count', '--width', '--output', '-o')
             $words = @()
             for ($i = 1; $i -lt $elements.Count; $i++) {
                 $el = $elements[$i]
                 if ($el -eq $wordToComplete) { continue }
+                if ($valueFlags -contains $el) {
+                    $i++
+                    continue
+                }
                 if ($el.StartsWith('-')) { continue }
                 $words += $el
             }

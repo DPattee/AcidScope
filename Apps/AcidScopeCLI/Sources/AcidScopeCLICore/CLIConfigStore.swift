@@ -164,6 +164,7 @@ public struct CLIConfigStore: Sendable {
     public func saveConfig(_ config: CLIConfigFile) throws {
         let fm = FileManager.default
         let dir = paths.configDirectory
+        let tempURL = dir.appendingPathComponent(".config.\(UUID().uuidString).tmp")
         do {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
             #if !os(Windows)
@@ -172,7 +173,6 @@ public struct CLIConfigStore: Sendable {
             let encoder = AcidScopeJSONCodec.makeEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(config)
-            let tempURL = dir.appendingPathComponent(".config.\(UUID().uuidString).tmp")
             try data.write(to: tempURL, options: [])
             #if !os(Windows)
             try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tempURL.path)
@@ -184,11 +184,16 @@ public struct CLIConfigStore: Sendable {
             try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: paths.configFile.path)
             #else
             if fm.fileExists(atPath: paths.configFile.path) {
-                try fm.removeItem(at: paths.configFile)
+                _ = try fm.replaceItemAt(paths.configFile, withItemAt: tempURL)
+            } else {
+                try fm.moveItem(at: tempURL, to: paths.configFile)
             }
-            try fm.moveItem(at: tempURL, to: paths.configFile)
             #endif
+        } catch let configError as CLIConfigError {
+            try? fm.removeItem(at: tempURL)
+            throw configError
         } catch {
+            try? fm.removeItem(at: tempURL)
             throw CLIConfigError.ioFailed("Could not write \(paths.configFile.path): \(error.localizedDescription)")
         }
     }
@@ -229,7 +234,11 @@ public enum HostURLNormalizer: Sendable {
         }
 
         components.scheme = scheme
-        if components.port == nil {
+        if let port = components.port {
+            guard (1...65535).contains(port) else {
+                throw CLIConfigError.invalidHost(raw)
+            }
+        } else if scheme == "http" {
             components.port = Int(defaultPort)
         }
         guard let url = components.url else {

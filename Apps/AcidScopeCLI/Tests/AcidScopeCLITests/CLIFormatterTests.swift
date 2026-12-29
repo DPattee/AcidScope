@@ -94,5 +94,27 @@ struct CLIFormatterTests {
         #expect(ps.contains("Register-ArgumentCompleter"))
         #expect(ps.contains("acidscope"))
         #expect(ps.contains("powershell"))
+        #expect(ps.contains("$valueFlags"))
+    }
+
+    @Test func redactsTokensInConfigJSONOutput() throws {
+        let config = CLIConfigFile(
+            defaultProfile: "studio",
+            profiles: [
+                "studio": CLIProfile(
+                    name: "studio",
+                    baseURL: "http://192.168.1.50:8765",
+                    token: "super-secret-bearer-token",
+                    serverId: "srv-studio",
+                    serverName: "Studio Mac",
+                    clientId: "cli-1",
+                    pairedAt: Date(timeIntervalSince1970: 1_734_738_000)
+                )
+            ]
+        )
+        let redacted = try CLIFormatter.prettyJSON(RedactedCLIConfigOutput(from: config))
+        #expect(!redacted.contains("super-secret-bearer-token"))
+        #expect(redacted.contains("\"hasToken\" : true"))
+        #expect(redacted.contains("studio"))
     }
 }

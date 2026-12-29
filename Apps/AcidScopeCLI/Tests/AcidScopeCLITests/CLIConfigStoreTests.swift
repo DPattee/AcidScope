@@ -33,8 +33,10 @@ struct CLIConfigStoreTests {
 
     @Test func normalizesHostURLsAndDetectsLoopback() throws {
         #expect(try HostURLNormalizer.normalize("192.168.1.10").absoluteString == "http://192.168.1.10:8765")
+        #expect(try HostURLNormalizer.normalize("http://studio.local").absoluteString == "http://studio.local:8765")
         #expect(try HostURLNormalizer.normalize("192.168.1.10:9000").absoluteString == "http://192.168.1.10:9000")
-        #expect(try HostURLNormalizer.normalize("https://studio.local").absoluteString == "https://studio.local:8765")
+        #expect(try HostURLNormalizer.normalize("https://studio.local").absoluteString == "https://studio.local")
+        #expect(try HostURLNormalizer.normalize("https://studio.local:8443").absoluteString == "https://studio.local:8443")
         #expect(try HostURLNormalizer.normalize("[::1]:8765").absoluteString == "http://[::1]:8765")
 
         #expect(HostURLNormalizer.isLoopback(URL(string: "http://127.0.0.1:8765")!) == true)
@@ -47,6 +49,9 @@ struct CLIConfigStoreTests {
         }
         #expect(throws: CLIConfigError.self) {
             _ = try HostURLNormalizer.normalize("ftp://example.com:21")
+        }
+        #expect(throws: CLIConfigError.self) {
+            _ = try HostURLNormalizer.normalize("192.168.1.10:0")
         }
     }
 

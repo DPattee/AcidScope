@@ -62,11 +62,13 @@ private struct MockDiscoverer: AcidScopeDiscovering {
 
 private final class MockWebSocketConnection: AcidScopeWebSocketConnection, @unchecked Sendable {
     let events: AsyncThrowingStream<WebSocketEvent, Error>
+    private let sendError: Error?
     private let lock = NSLock()
     private(set) var sentCommands: [WebSocketCommand] = []
     private(set) var closed = false
 
-    init(events: [WebSocketEvent]) {
+    init(events: [WebSocketEvent], sendError: Error? = nil) {
+        self.sendError = sendError
         self.events = AsyncThrowingStream { continuation in
             for event in events {
                 continuation.yield(event)
@@ -76,6 +78,9 @@ private final class MockWebSocketConnection: AcidScopeWebSocketConnection, @unch
     }
 
     func send(_ command: WebSocketCommand) async throws {
+        if let sendError {
+            throw sendError
+        }
         lock.withLock {
             sentCommands.append(command)
         }
@@ -127,6 +132,12 @@ struct CLIEndToEndMockTests {
 
     private func withMockEnvironment(
         wsEvents: [WebSocketEvent] = [],
+        wsSendError: Error? = nil,
+        processEnvironment: [String: String] = [:],
+        discoveredHosts: [DiscoveredAcidScopeHost] = [
+            DiscoveredAcidScopeHost(name: "Mock Mac", host: "192.168.1.99", port: 8765, serverId: "srv-mock")
+        ],
+        inputReader: @escaping @Sendable (String) -> String? = { _ in nil },
         _ body: (OutputCapture, CLIConfigStore, MockWebSocketTransport) async throws -> Void
     ) async throws {
         let tempDir = FileManager.default.temporaryDirectory
@@ -142,7 +153,7 @@ struct CLIEndToEndMockTests {
         try Data("mock-local-token\n".utf8).write(to: paths.localTokenFile)
         let store = CLIConfigStore(paths: paths)
         let capture = OutputCapture()
-        let wsConn = MockWebSocketConnection(events: wsEvents)
+        let wsConn = MockWebSocketConnection(events: wsEvents, sendError: wsSendError)
         let wsTransport = MockWebSocketTransport(connection: wsConn)
 
         let config = URLSessionConfiguration.ephemeral
@@ -154,16 +165,14 @@ struct CLIEndToEndMockTests {
 
         CLIRuntime.current = CLIEnvironment(
             configStore: store,
-            processEnvironment: [:],
+            processEnvironment: processEnvironment,
             apiClientFactory: { url, token in
                 AcidScopeAPIClient(baseURL: url, bearerToken: token, session: session)
             },
             webSocketTransport: wsTransport,
-            discoverer: MockDiscoverer(hosts: [
-                DiscoveredAcidScopeHost(name: "Mock Mac", host: "192.168.1.99", port: 8765, serverId: "srv-mock")
-            ]),
+            discoverer: MockDiscoverer(hosts: discoveredHosts),
             output: capture.writer,
-            inputReader: { _ in nil },
+            inputReader: inputReader,
             defaultClientName: { "Test CLI" }
         )
 
@@ -227,6 +236,140 @@ struct CLIEndToEndMockTests {
             var snapCmd = try AcidScopeCommand.parseAsRoot(["snapshot", "--host", "127.0.0.1:8765", "--width", "240", "-o", snapURL.path, "--json"]) as! any AsyncParsableCommand
             try await snapCmd.run()
             #expect(try Data(contentsOf: snapURL) == jpegBytes)
+
+            // 5. profile list/use/remove --json never leak plaintext tokens
+            for args in [
+                ["profile", "list", "--json"],
+                ["profile", "use", "mock", "--json"],
+                ["profile", "remove", "mock", "--json"]
+            ] {
+                capture.stdout = ""
+                var cmd = try AcidScopeCommand.parseAsRoot(args) as! any AsyncParsableCommand
+                try await cmd.run()
+                #expect(!capture.stdout.contains("paired-tok"), "\(args) leaked bearer token")
+            }
+        }
+    }
+
+    @Test func watchClosesConnectionWhenSubscribeSendFails() async throws {
+        try await withMockEnvironment(wsSendError: AcidScopeWebSocketError.unauthorized) { _, _, wsTransport in
+            var watchCmd = try AcidScopeCommand.parseAsRoot(["watch", "--host", "127.0.0.1:8765"]) as! any AsyncParsableCommand
+            do {
+                try await watchCmd.run()
+                Issue.record("Expected unauthorized error from send")
+            } catch let error as AcidScopeWebSocketError {
+                #expect(error == .unauthorized)
+            }
+            #expect(wsTransport.connection.closed == true)
+        }
+    }
+
+    @Test func pairHandlesIPv6URIServerMismatchEnvURLAndSingleMultiHostPrompt() async throws {
+        final class PromptCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            var prompts: [String] = []
+            func record(_ p: String) {
+                lock.withLock { prompts.append(p) }
+            }
+        }
+
+        // 1. Mismatched serverId in pairing URI throws without saving profile
+        try await withMockEnvironment { _, store, _ in
+            CLIMockURLProtocol.handler = { req in
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                let body = PairingResponse(clientId: "c1", token: "tok", serverId: "srv-other", serverName: "Other Mac")
+                return (resp, try self.encoder.encode(body))
+            }
+            var pairCmd = try AcidScopeCommand.parseAsRoot([
+                "pair", "--uri", "acidscope://pair?id=srv-expected&host=::1&port=8765&pin=123456", "--profile", "bad-id"
+            ]) as! any AsyncParsableCommand
+            do {
+                try await pairCmd.run()
+                Issue.record("Expected server ID mismatch error")
+            } catch {
+                #expect(error.localizedDescription.contains("Server ID mismatch"))
+            }
+            let saved = try store.loadConfig()
+            #expect(saved.profiles["bad-id"] == nil)
+        }
+
+        // 2. IPv6 pairing URI with matching serverId succeeds and targets [::1]:8765
+        try await withMockEnvironment { _, store, _ in
+            CLIMockURLProtocol.handler = { req in
+                #expect(req.url?.host == "::1" || req.url?.host == "[::1]")
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                let body = PairingResponse(clientId: "c1", token: "tok-v6", serverId: "srv-v6", serverName: "IPv6 Mac")
+                return (resp, try self.encoder.encode(body))
+            }
+            var pairCmd = try AcidScopeCommand.parseAsRoot([
+                "pair", "--uri", "acidscope://pair?id=srv-v6&host=::1&port=8765&pin=123456", "--profile", "v6", "--json"
+            ]) as! any AsyncParsableCommand
+            try await pairCmd.run()
+            #expect(try store.loadConfig().profiles["v6"]?.baseURL == "http://[::1]:8765")
+        }
+
+        // 3. ACIDSCOPE_URL is honored by pair when --host and --uri are omitted
+        try await withMockEnvironment(processEnvironment: ["ACIDSCOPE_URL": "http://10.0.0.42:9000"]) { _, store, _ in
+            CLIMockURLProtocol.handler = { req in
+                #expect(req.url?.host == "10.0.0.42")
+                #expect(req.url?.port == 9000)
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                let body = PairingResponse(clientId: "c1", token: "tok-env", serverId: "srv-env", serverName: "Env Mac")
+                return (resp, try self.encoder.encode(body))
+            }
+            var pairCmd = try AcidScopeCommand.parseAsRoot(["pair", "--pin", "654321", "--profile", "env-mac"]) as! any AsyncParsableCommand
+            try await pairCmd.run()
+            #expect(try store.loadConfig().profiles["env-mac"]?.baseURL == "http://10.0.0.42:9000")
+        }
+
+        // 4. Multi-host discovery prints hosts to stderr and empty Enter only prompts once (defaults to discovered[0])
+        let counter = PromptCounter()
+        try await withMockEnvironment(
+            discoveredHosts: [
+                DiscoveredAcidScopeHost(name: "Studio A", host: "192.168.1.10", port: 8765, serverId: "srv-a"),
+                DiscoveredAcidScopeHost(name: "Studio B", host: "192.168.1.11", port: 8765, serverId: "srv-b")
+            ],
+            inputReader: { prompt in
+                counter.record(prompt)
+                return ""
+            }
+        ) { capture, store, _ in
+            CLIMockURLProtocol.handler = { req in
+                #expect(req.url?.host == "192.168.1.10")
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                let body = PairingResponse(clientId: "c1", token: "tok-multi", serverId: "srv-a", serverName: "Studio A")
+                return (resp, try self.encoder.encode(body))
+            }
+            var pairCmd = try AcidScopeCommand.parseAsRoot(["pair", "--pin", "112233", "--profile", "multi"]) as! any AsyncParsableCommand
+            try await pairCmd.run()
+            #expect(counter.prompts.count == 1)
+            #expect(capture.stderr.contains("Studio A"))
+            #expect(capture.stderr.contains("Studio B"))
+            #expect(try store.loadConfig().profiles["multi"]?.baseURL == "http://192.168.1.10:8765")
+        }
+    }
+
+    @Test func rejectsInfiniteAndNaNNumericArguments() async throws {
+        try await withMockEnvironment { _, _, _ in
+            let cases: [[String]] = [
+                ["discover", "--timeout", "inf"],
+                ["discover", "--timeout", "nan"],
+                ["playback", "duration", "inf"],
+                ["playback", "duration", "nan"],
+                ["playback", "soft-cut", "inf"],
+                ["playback", "soft-cut", "nan"],
+                ["playback", "beat", "inf"],
+                ["playback", "beat", "nan"]
+            ]
+            for args in cases {
+                var cmd = try AcidScopeCommand.parseAsRoot(args) as! any AsyncParsableCommand
+                do {
+                    try await cmd.run()
+                    Issue.record("Expected ValidationError for \(args)")
+                } catch is ValidationError {
+                    // expected
+                }
+            }
         }
     }
 }
@@ -351,12 +494,40 @@ struct NIOWebSocketTransportTests {
                 #expect(error == .unauthorized)
             }
 
+            // 3. IPv6 Host header bracketing
+            #expect(NIOWebSocketTransport.makeHostHeader(host: "::1", port: 8765) == "[::1]:8765")
+            #expect(NIOWebSocketTransport.makeHostHeader(host: "[::1]", port: 8765) == "[::1]:8765")
+            #expect(NIOWebSocketTransport.makeHostHeader(host: "127.0.0.1", port: 8765) == "127.0.0.1:8765")
+            #expect(NIOWebSocketTransport.makeHostHeader(host: "::1", port: nil) == "[::1]")
+
             try? await serverChannel.close().get()
             try? await group.shutdownGracefully()
         } catch {
             try? await serverChannel.close().get()
             try? await group.shutdownGracefully()
             throw error
+        }
+    }
+
+    @Test func nioTransportConnectFailureDoesNotLeakPromise() async throws {
+        // Bind and immediately close to get an unused loopback port.
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        let server = try await ServerBootstrap(group: group).bind(host: "127.0.0.1", port: 0).get()
+        let closedPort = try #require(server.localAddress?.port)
+        try await server.close().get()
+        try await group.shutdownGracefully()
+
+        let transport = NIOWebSocketTransport()
+        let wsURL = URL(string: "ws://127.0.0.1:\(closedPort)/api/v1/ws")!
+        do {
+            _ = try await transport.connect(to: wsURL, bearerToken: "tok")
+            Issue.record("Expected connection failure")
+        } catch let error as AcidScopeWebSocketError {
+            if case .connectionFailed = error {
+                // expected
+            } else {
+                Issue.record("Expected .connectionFailed, got \(error)")
+            }
         }
     }
 }

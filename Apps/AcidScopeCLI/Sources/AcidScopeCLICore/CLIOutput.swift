@@ -34,8 +34,44 @@ public struct CLIOutputWriter: Sendable {
         stdoutHandler(text)
     }
 
+    public func writeError(_ text: String) {
+        stderrHandler(text)
+    }
+
     public func writeErrorLine(_ line: String) {
         stderrHandler(line + "\n")
+    }
+}
+
+public struct RedactedCLIProfile: Codable, Equatable, Sendable {
+    public let name: String
+    public let baseURL: String
+    public let serverId: String?
+    public let serverName: String?
+    public let clientId: String?
+    public let pairedAt: Date
+    public let hasToken: Bool
+
+    public init(from profile: CLIProfile) {
+        self.name = profile.name
+        self.baseURL = profile.baseURL
+        self.serverId = profile.serverId
+        self.serverName = profile.serverName
+        self.clientId = profile.clientId
+        self.pairedAt = profile.pairedAt
+        self.hasToken = !profile.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
+public struct RedactedCLIConfigOutput: Codable, Equatable, Sendable {
+    public let version: Int
+    public let defaultProfile: String?
+    public let profiles: [String: RedactedCLIProfile]
+
+    public init(from config: CLIConfigFile) {
+        self.version = config.version
+        self.defaultProfile = config.defaultProfile
+        self.profiles = config.profiles.mapValues { RedactedCLIProfile(from: $0) }
     }
 }
 

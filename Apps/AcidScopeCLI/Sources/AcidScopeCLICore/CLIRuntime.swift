@@ -22,7 +22,7 @@ public struct CLIEnvironment: Sendable {
         discoverer: any AcidScopeDiscovering = AcidScopeDiscoveryFactory.makeDefault(),
         output: CLIOutputWriter = .standard,
         inputReader: @escaping @Sendable (String) -> String? = { prompt in
-            CLIOutputWriter.standard.write(prompt)
+            CLIOutputWriter.standard.writeError(prompt)
             return Swift.readLine(strippingNewline: true)
         },
         defaultClientName: @escaping @Sendable () -> String = {

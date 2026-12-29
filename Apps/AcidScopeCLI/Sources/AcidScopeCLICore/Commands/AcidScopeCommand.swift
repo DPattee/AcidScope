@@ -65,6 +65,8 @@ public struct AcidScopeCommand: AsyncParsableCommand {
         ]
     )
 
+    @OptionGroup public var globals: GlobalOptions
+
     public init() {}
 }
 
@@ -85,8 +87,8 @@ public struct DiscoverCommand: AsyncParsableCommand {
 
     public mutating func run() async throws {
         let env = CLIRuntime.current
-        guard timeout > 0 else {
-            throw ValidationError("Timeout must be greater than 0.")
+        guard timeout.isFinite && timeout > 0 else {
+            throw ValidationError("Timeout must be a finite number greater than 0.")
         }
         let hosts = try await env.discoverer.discover(timeout: timeout)
         if globals.json {
@@ -129,10 +131,19 @@ public struct PairCommand: AsyncParsableCommand {
         }
 
         let targetURL: URL
-        if let parsedURI, let baseURL = parsedURI.baseURL {
+        let envHost = env.processEnvironment["ACIDSCOPE_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .nilIfEmpty
+            ?? env.processEnvironment["ACIDSCOPE_HOST"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .nilIfEmpty
+        if let parsedURI {
+            guard let baseURL = parsedURI.baseURL else {
+                throw ValidationError("Invalid host in pairing URI.")
+            }
             targetURL = baseURL
         } else if let hostFlag = globals.host, !hostFlag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             targetURL = try HostURLNormalizer.normalize(hostFlag)
+        } else if let envHost {
+            targetURL = try HostURLNormalizer.normalize(envHost)
         } else {
             // Try discovery first; fall back to prompting or localhost.
             let discovered = (try? await env.discoverer.discover(timeout: 1.5)) ?? []
@@ -141,10 +152,20 @@ public struct PairCommand: AsyncParsableCommand {
                 if !globals.json {
                     env.output.writeErrorLine("Discovered \(only.name) at \(url.absoluteString)")
                 }
-            } else if !discovered.isEmpty,
-                      let entered = env.inputReader("Enter host (e.g. \(discovered[0].host):\(discovered[0].port)): "),
-                      !entered.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                targetURL = try HostURLNormalizer.normalize(entered)
+            } else if !discovered.isEmpty {
+                if !globals.json {
+                    env.output.writeErrorLine("Discovered AcidScope instances:")
+                    for (index, host) in discovered.enumerated() {
+                        env.output.writeErrorLine("  \(index + 1). \(host.name) (\(host.host):\(host.port))")
+                    }
+                }
+                let defaultHost = "\(discovered[0].host):\(discovered[0].port)"
+                if let entered = env.inputReader("Enter host [\(defaultHost)]: ") {
+                    let trimmed = entered.trimmingCharacters(in: .whitespacesAndNewlines)
+                    targetURL = try HostURLNormalizer.normalize(trimmed.isEmpty ? defaultHost : trimmed)
+                } else {
+                    targetURL = try HostURLNormalizer.normalize(defaultHost)
+                }
             } else if let entered = env.inputReader("AcidScope host [http://127.0.0.1:8765]: ") {
                 let trimmed = entered.trimmingCharacters(in: .whitespacesAndNewlines)
                 targetURL = try HostURLNormalizer.normalize(trimmed.isEmpty ? "http://127.0.0.1:8765" : trimmed)
@@ -176,6 +197,12 @@ public struct PairCommand: AsyncParsableCommand {
             clientName: clientName,
             clientType: .cli
         ))
+
+        if let parsedURI, response.serverId != parsedURI.serverId {
+            throw CLIUsageError.message(
+                "Server ID mismatch: pairing URI expected '\(parsedURI.serverId)', but host responded with '\(response.serverId)'."
+            )
+        }
 
         let profileName = globals.profile.flatMap {
             let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -253,7 +280,7 @@ public struct ProfileListCommand: AsyncParsableCommand {
         let env = CLIRuntime.current
         let config = try env.configStore.loadConfig()
         if globals.json {
-            env.output.writeLine(try CLIFormatter.prettyJSON(config))
+            env.output.writeLine(try CLIFormatter.prettyJSON(RedactedCLIConfigOutput(from: config)))
         } else {
             env.output.writeLine(CLIFormatter.formatProfiles(config))
         }
@@ -276,7 +303,7 @@ public struct ProfileUseCommand: AsyncParsableCommand {
         config.defaultProfile = name
         try env.configStore.saveConfig(config)
         if globals.json {
-            env.output.writeLine(try CLIFormatter.prettyJSON(config))
+            env.output.writeLine(try CLIFormatter.prettyJSON(RedactedCLIConfigOutput(from: config)))
         } else {
             env.output.writeLine("Default profile set to '\(name)'.")
         }
@@ -301,7 +328,7 @@ public struct ProfileRemoveCommand: AsyncParsableCommand {
         }
         try env.configStore.saveConfig(config)
         if globals.json {
-            env.output.writeLine(try CLIFormatter.prettyJSON(config))
+            env.output.writeLine(try CLIFormatter.prettyJSON(RedactedCLIConfigOutput(from: config)))
         } else {
             env.output.writeLine("Removed profile '\(name)'.")
         }
@@ -750,8 +777,8 @@ public struct PlaybackDurationCommand: AsyncParsableCommand {
     public var seconds: Double
     public init() {}
     public mutating func run() async throws {
-        guard seconds > 0 else {
-            throw ValidationError("Duration must be greater than 0.")
+        guard seconds.isFinite && seconds > 0 else {
+            throw ValidationError("Duration must be a finite number greater than 0.")
         }
         try await PlaybackCommand.apply(PlaybackPatchRequest(presetDurationSec: seconds), globals: globals)
     }
@@ -764,8 +791,8 @@ public struct PlaybackSoftCutCommand: AsyncParsableCommand {
     public var seconds: Double
     public init() {}
     public mutating func run() async throws {
-        guard seconds >= 0 else {
-            throw ValidationError("Soft-cut duration must be 0 or greater.")
+        guard seconds.isFinite && seconds >= 0 else {
+            throw ValidationError("Soft-cut duration must be a finite number 0 or greater.")
         }
         try await PlaybackCommand.apply(PlaybackPatchRequest(softCutDurationSec: seconds), globals: globals)
     }
@@ -778,8 +805,8 @@ public struct PlaybackBeatCommand: AsyncParsableCommand {
     public var multiplier: Double
     public init() {}
     public mutating func run() async throws {
-        guard multiplier >= 0 else {
-            throw ValidationError("Beat sensitivity must be 0 or greater.")
+        guard multiplier.isFinite && multiplier >= 0 else {
+            throw ValidationError("Beat sensitivity must be a finite number 0 or greater.")
         }
         try await PlaybackCommand.apply(PlaybackPatchRequest(beatSensitivity: multiplier), globals: globals)
     }
@@ -864,13 +891,13 @@ public struct WatchCommand: AsyncParsableCommand {
         let wsURL = try client.webSocketURL()
         let connection = try await env.webSocketTransport.connect(to: wsURL, bearerToken: resolved.bearerToken)
 
-        var channels: [WebSocketChannel] = [.state]
-        if levels { channels.append(.audioLevels) }
-        if metrics { channels.append(.metrics) }
-        try await connection.send(.subscribe(channels: channels))
-
         var received = 0
         do {
+            var channels: [WebSocketChannel] = [.state]
+            if levels { channels.append(.audioLevels) }
+            if metrics { channels.append(.metrics) }
+            try await connection.send(.subscribe(channels: channels))
+
             for try await event in connection.events {
                 if globals.json {
                     env.output.writeLine(try CLIFormatter.compactJSON(event))
@@ -964,5 +991,11 @@ public struct CompletionsCommand: AsyncParsableCommand {
             script = PowerShellCompletions.generate(commandName: "acidscope")
         }
         env.output.write(script.hasSuffix("\n") ? script : script + "\n")
+    }
+}
+
+private extension String {
+    var nilIfEmpty: String? {
+        isEmpty ? nil : self
     }
 }
