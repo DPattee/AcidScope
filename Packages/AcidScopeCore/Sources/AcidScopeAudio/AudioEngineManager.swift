@@ -3,7 +3,8 @@ import Foundation
 import Synchronization
 
 /// Owns the lock-free audio ring buffer, `AudioRouter`, and active audio capture sources.
-/// Guarantees the previous source is torn down cleanly before starting a new source.
+/// Guarantees the previous source is torn down cleanly before starting a new source,
+/// and protects async source callbacks against stale transitions via a monotonic session token.
 public final class AudioEngineManager: @unchecked Sendable {
     public let ringBuffer: LockFreeAudioRingBuffer
     public let router: AudioRouter
@@ -19,11 +20,14 @@ public final class AudioEngineManager: @unchecked Sendable {
         var onNDIConnectionStateChanged: (@Sendable (NDIConnectionState) -> Void)?
     }
 
+    private struct ActiveSession: Sendable {
+        var token: UInt64 = 0
+        var source: ActiveAudioSource = .stopped
+    }
+
     private let lifecycleLock = Mutex<Void>(())
     private let callbacksBox = Mutex<Callbacks>(Callbacks())
-    private let activeSourceBox = Mutex<ActiveAudioSource>(
-        ActiveAudioSource(type: .inputDevice, displayName: "Stopped")
-    )
+    private let activeSessionBox = Mutex<ActiveSession>(ActiveSession())
 
     public var onInputDevicesChanged: (@Sendable ([AudioInputDevice]) -> Void)? {
         get { inputSource.onDevicesChanged }
@@ -81,98 +85,93 @@ public final class AudioEngineManager: @unchecked Sendable {
 
         provider.onTargetProcessExited = { [weak self] appName in
             guard let self else { return }
-            self.activeSourceBox.withLock {
-                $0 = ActiveAudioSource(type: .inputDevice, displayName: "Stopped")
+            let didStop = self.activeSessionBox.withLock { session -> Bool in
+                guard session.source.type == .appTap else { return false }
+                session.token &+= 1
+                session.source = .stopped
+                return true
             }
-            let callback = self.callbacksBox.withLock { $0.onTargetProcessExited }
-            callback?(appName)
+            if didStop {
+                let callback = self.callbacksBox.withLock { $0.onTargetProcessExited }
+                callback?(appName)
+            }
         }
 
         provider.onSampleRateChanged = { [weak self] newRate in
             guard let self else { return }
-            self.activeSourceBox.withLock { source in
-                guard source.type == .systemTap || source.type == .appTap else { return }
-                source = ActiveAudioSource(
-                    type: source.type,
-                    identifier: source.identifier,
-                    displayName: source.displayName,
-                    channelOffset: source.channelOffset,
-                    sampleRate: newRate,
-                    channels: source.channels,
-                    ndiConnectionState: source.ndiConnectionState
-                )
+            let updated = self.activeSessionBox.withLock { session -> Bool in
+                guard session.source.type == .systemTap || session.source.type == .appTap else { return false }
+                session.source.sampleRate = newRate
+                return true
             }
-            let callback = self.callbacksBox.withLock { $0.onSampleRateChanged }
-            callback?(newRate)
+            if updated {
+                let callback = self.callbacksBox.withLock { $0.onSampleRateChanged }
+                callback?(newRate)
+            }
         }
 
         self.inputSource.onSampleRateChanged = { [weak self] newRate in
             guard let self else { return }
-            self.activeSourceBox.withLock { source in
-                guard source.type == .inputDevice else { return }
-                source = ActiveAudioSource(
-                    type: source.type,
-                    identifier: source.identifier,
-                    displayName: source.displayName,
-                    channelOffset: source.channelOffset,
-                    sampleRate: newRate,
-                    channels: source.channels,
-                    ndiConnectionState: source.ndiConnectionState
-                )
+            let updated = self.activeSessionBox.withLock { session -> Bool in
+                guard session.source.type == .inputDevice else { return false }
+                session.source.sampleRate = newRate
+                return true
             }
-            let callback = self.callbacksBox.withLock { $0.onSampleRateChanged }
-            callback?(newRate)
+            if updated {
+                let callback = self.callbacksBox.withLock { $0.onSampleRateChanged }
+                callback?(newRate)
+            }
         }
 
         self.inputSource.onActiveDeviceDisconnected = { [weak self] deviceName in
             guard let self else { return }
-            self.activeSourceBox.withLock { source in
-                guard source.type == .inputDevice else { return }
-                source = ActiveAudioSource(type: .inputDevice, displayName: "Stopped")
+            let didStop = self.activeSessionBox.withLock { session -> Bool in
+                guard session.source.type == .inputDevice else { return false }
+                session.token &+= 1
+                session.source = .stopped
+                return true
             }
-            let callback = self.callbacksBox.withLock { $0.onActiveInputDeviceDisconnected }
-            callback?(deviceName)
+            if didStop {
+                let callback = self.callbacksBox.withLock { $0.onActiveInputDeviceDisconnected }
+                callback?(deviceName)
+            }
         }
 
         self.ndiAudioSource.onConnectionStateChanged = { [weak self] state in
             guard let self else { return }
-            self.activeSourceBox.withLock { source in
-                guard source.type == .ndi else { return }
-                source = ActiveAudioSource(
-                    type: source.type,
-                    identifier: source.identifier,
-                    displayName: source.displayName,
-                    channelOffset: source.channelOffset,
-                    sampleRate: source.sampleRate,
-                    channels: source.channels,
-                    ndiConnectionState: state
-                )
+            let updated = self.activeSessionBox.withLock { session -> Bool in
+                guard session.source.type == .ndi else { return false }
+                session.source.ndiConnectionState = state
+                return true
             }
-            let callback = self.callbacksBox.withLock { $0.onNDIConnectionStateChanged }
-            callback?(state)
+            if updated {
+                let callback = self.callbacksBox.withLock { $0.onNDIConnectionStateChanged }
+                callback?(state)
+            }
         }
 
         self.ndiAudioSource.onFormatChanged = { [weak self] newRate, newChannels in
             guard let self else { return }
-            self.activeSourceBox.withLock { source in
-                guard source.type == .ndi else { return }
-                source = ActiveAudioSource(
-                    type: source.type,
-                    identifier: source.identifier,
-                    displayName: source.displayName,
-                    channelOffset: source.channelOffset,
-                    sampleRate: newRate,
-                    channels: newChannels,
-                    ndiConnectionState: source.ndiConnectionState
-                )
+            let updated = self.activeSessionBox.withLock { session -> Bool in
+                guard session.source.type == .ndi else { return false }
+                session.source.sampleRate = newRate
+                session.source.channels = newChannels
+                return true
             }
-            let callback = self.callbacksBox.withLock { $0.onSampleRateChanged }
-            callback?(newRate)
+            if updated {
+                let callback = self.callbacksBox.withLock { $0.onSampleRateChanged }
+                callback?(newRate)
+            }
         }
     }
 
+    deinit {
+        stopAll()
+        stopNDIDiscovery()
+    }
+
     public var activeSource: ActiveAudioSource {
-        activeSourceBox.withLock { $0 }
+        activeSessionBox.withLock { $0.source }
     }
 
     public var permissionStatus: AudioPermissionStatus {
@@ -207,23 +206,73 @@ public final class AudioEngineManager: @unchecked Sendable {
         ndiDiscovery.updateConfiguration(groups: groups, extraIPs: extraIPs)
     }
 
+    /// Updates the stereo channel pair offset live without tearing down the active input device or NDI stream.
+    @discardableResult
+    public func updateChannelOffset(_ channelOffset: Int) -> ActiveAudioSource {
+        let clamped = max(0, channelOffset)
+        return lifecycleLock.withLock { _ in
+            activeSessionBox.withLock { session -> ActiveAudioSource in
+                switch session.source.type {
+                case .inputDevice where inputSource.isRunning:
+                    inputSource.setChannelOffset(clamped)
+                    session.source.channelOffset = clamped
+                case .ndi where ndiAudioSource.isRunning:
+                    ndiAudioSource.setChannelOffset(clamped)
+                    session.source.channelOffset = clamped
+                default:
+                    break
+                }
+                return session.source
+            }
+        }
+    }
+
     public func selectNDISource(name: String, urlAddress: String? = nil, channelOffset: Int = 0) throws -> ActiveAudioSource {
-        try lifecycleLock.withLock { _ in
+        let clampedOffset = max(0, channelOffset)
+        return try lifecycleLock.withLock { _ in
+            // Fast path: live channel-offset switch on the already-running NDI source.
+            if ndiAudioSource.isRunning,
+               activeSessionBox.withLock({ $0.source.type == .ndi && $0.source.identifier == name }) {
+                ndiAudioSource.setChannelOffset(clampedOffset)
+                return activeSessionBox.withLock { session in
+                    session.source.channelOffset = clampedOffset
+                    return session.source
+                }
+            }
+
             stopAllLocked()
             ringBuffer.requestReset()
+            router.resetDSPState()
+
             let resolvedURL = urlAddress ?? availableNDISources().first(where: { $0.name == name })?.urlAddress
-            try ndiAudioSource.start(sourceName: name, urlAddress: resolvedURL, channelOffset: channelOffset)
-            let source = ActiveAudioSource(
-                type: .ndi,
-                identifier: name,
-                displayName: name,
-                channelOffset: channelOffset,
-                sampleRate: ndiAudioSource.activeSampleRate,
-                channels: ndiAudioSource.activeChannels,
-                ndiConnectionState: .connecting
-            )
-            activeSourceBox.withLock { $0 = source }
-            return source
+            // Publish provisional `.ndi` session BEFORE starting so immediate `.connecting`/`.connected`/format callbacks are never dropped or overwritten.
+            let provisionalToken = activeSessionBox.withLock { session -> UInt64 in
+                session.token &+= 1
+                session.source = ActiveAudioSource(
+                    type: .ndi,
+                    identifier: name,
+                    displayName: name,
+                    channelOffset: clampedOffset,
+                    sampleRate: nil,
+                    channels: nil,
+                    ndiConnectionState: .connecting
+                )
+                return session.token
+            }
+
+            do {
+                try ndiAudioSource.start(sourceName: name, urlAddress: resolvedURL, channelOffset: clampedOffset)
+            } catch {
+                activeSessionBox.withLock { session in
+                    if session.token == provisionalToken {
+                        session.token &+= 1
+                        session.source = .stopped
+                    }
+                }
+                throw error
+            }
+
+            return activeSessionBox.withLock { $0.source }
         }
     }
 
@@ -231,17 +280,40 @@ public final class AudioEngineManager: @unchecked Sendable {
         try lifecycleLock.withLock { _ in
             stopAllLocked()
             ringBuffer.requestReset()
-            try systemAudioProvider.startSystemTapSync()
-            let source = ActiveAudioSource(
-                type: .systemTap,
-                identifier: nil,
-                displayName: "System Audio",
-                channelOffset: 0,
-                sampleRate: systemAudioProvider.activeSampleRate,
-                channels: 2
-            )
-            activeSourceBox.withLock { $0 = source }
-            return source
+            router.resetDSPState()
+
+            let provisionalToken = activeSessionBox.withLock { session -> UInt64 in
+                session.token &+= 1
+                session.source = ActiveAudioSource(
+                    type: .systemTap,
+                    identifier: nil,
+                    displayName: "System Audio",
+                    channelOffset: 0,
+                    sampleRate: 48_000.0,
+                    channels: 2
+                )
+                return session.token
+            }
+
+            do {
+                try systemAudioProvider.startSystemTapSync()
+            } catch {
+                activeSessionBox.withLock { session in
+                    if session.token == provisionalToken {
+                        session.token &+= 1
+                        session.source = .stopped
+                    }
+                }
+                throw error
+            }
+
+            let actualRate = systemAudioProvider.activeSampleRate
+            return activeSessionBox.withLock { session in
+                if session.token == provisionalToken {
+                    session.source.sampleRate = actualRate
+                }
+                return session.source
+            }
         }
     }
 
@@ -249,41 +321,110 @@ public final class AudioEngineManager: @unchecked Sendable {
         try lifecycleLock.withLock { _ in
             stopAllLocked()
             ringBuffer.requestReset()
-            try systemAudioProvider.startAppTapSync(bundleIdOrPid: bundleIdOrPid)
+            router.resetDSPState()
+
             let resolvedName = displayName
                 ?? availableRunningApps().first(where: { $0.bundleId == bundleIdOrPid || String($0.pid) == bundleIdOrPid })?.name
                 ?? bundleIdOrPid
-            let source = ActiveAudioSource(
-                type: .appTap,
-                identifier: bundleIdOrPid,
-                displayName: resolvedName,
-                channelOffset: 0,
-                sampleRate: systemAudioProvider.activeSampleRate,
-                channels: 2
-            )
-            activeSourceBox.withLock { $0 = source }
-            return source
+
+            let provisionalToken = activeSessionBox.withLock { session -> UInt64 in
+                session.token &+= 1
+                session.source = ActiveAudioSource(
+                    type: .appTap,
+                    identifier: bundleIdOrPid,
+                    displayName: resolvedName,
+                    channelOffset: 0,
+                    sampleRate: 48_000.0,
+                    channels: 2
+                )
+                return session.token
+            }
+
+            do {
+                try systemAudioProvider.startAppTapSync(bundleIdOrPid: bundleIdOrPid)
+            } catch {
+                activeSessionBox.withLock { session in
+                    if session.token == provisionalToken {
+                        session.token &+= 1
+                        session.source = .stopped
+                    }
+                }
+                throw error
+            }
+
+            let actualRate = systemAudioProvider.activeSampleRate
+            return activeSessionBox.withLock { session in
+                if session.token == provisionalToken {
+                    session.source.sampleRate = actualRate
+                }
+                return session.source
+            }
         }
     }
 
     public func selectInputDevice(uid: String?, channelOffset: Int = 0) throws -> ActiveAudioSource {
-        try lifecycleLock.withLock { _ in
+        let clampedOffset = max(0, channelOffset)
+        return try lifecycleLock.withLock { _ in
+            // Fast path: live channel-offset switch on the already-running input device.
+            if inputSource.isRunning,
+               let currentUID = inputSource.activeDeviceUID,
+               let uid, !uid.isEmpty,
+               currentUID == uid,
+               activeSessionBox.withLock({ $0.source.type == .inputDevice }) {
+                inputSource.setChannelOffset(clampedOffset)
+                return activeSessionBox.withLock { session in
+                    session.source.channelOffset = clampedOffset
+                    return session.source
+                }
+            }
+
             stopAllLocked()
             ringBuffer.requestReset()
-            try inputSource.start(deviceUID: uid, channelOffset: channelOffset)
+            router.resetDSPState()
 
-            let devices = availableInputDevices()
-            let matched = devices.first { $0.uid == uid } ?? devices.first { $0.isDefault }
-            let source = ActiveAudioSource(
-                type: .inputDevice,
-                identifier: matched?.uid ?? uid,
-                displayName: matched?.name ?? "Default Input",
-                channelOffset: channelOffset,
-                sampleRate: inputSource.activeSampleRate,
-                channels: 2
-            )
-            activeSourceBox.withLock { $0 = source }
-            return source
+            let provisionalToken = activeSessionBox.withLock { session -> UInt64 in
+                session.token &+= 1
+                session.source = ActiveAudioSource(
+                    type: .inputDevice,
+                    identifier: uid,
+                    displayName: "Audio Input",
+                    channelOffset: clampedOffset,
+                    sampleRate: 48_000.0,
+                    channels: 2
+                )
+                return session.token
+            }
+
+            do {
+                try inputSource.start(deviceUID: uid, channelOffset: clampedOffset)
+            } catch {
+                activeSessionBox.withLock { session in
+                    if session.token == provisionalToken {
+                        session.token &+= 1
+                        session.source = .stopped
+                    }
+                }
+                throw error
+            }
+
+            let resolvedUID = inputSource.activeDeviceUID ?? uid
+            let resolvedName = inputSource.activeDeviceName.isEmpty ? "Default Input" : inputSource.activeDeviceName
+            let resolvedRate = inputSource.activeSampleRate
+            let resolvedChannels = inputSource.activeChannelCount
+
+            return activeSessionBox.withLock { session in
+                if session.token == provisionalToken {
+                    session.source = ActiveAudioSource(
+                        type: .inputDevice,
+                        identifier: resolvedUID,
+                        displayName: resolvedName,
+                        channelOffset: clampedOffset,
+                        sampleRate: resolvedRate,
+                        channels: resolvedChannels
+                    )
+                }
+                return session.source
+            }
         }
     }
 
@@ -298,11 +439,14 @@ public final class AudioEngineManager: @unchecked Sendable {
     }
 
     private func stopAllLocked() {
+        activeSessionBox.withLock { session in
+            session.token &+= 1
+            session.source = .stopped
+        }
         inputSource.stop()
         systemAudioProvider.stopSync()
         ndiAudioSource.stop()
-        activeSourceBox.withLock {
-            $0 = ActiveAudioSource(type: .inputDevice, displayName: "Stopped")
-        }
+        ringBuffer.requestReset()
+        router.resetDSPState()
     }
 }

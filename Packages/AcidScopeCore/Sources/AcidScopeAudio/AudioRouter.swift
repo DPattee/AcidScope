@@ -2,11 +2,40 @@ import AcidScopeProtocol
 import Foundation
 import Synchronization
 
-/// Conditions incoming stereo PCM (gain, AGC, mute) and computes RMS, Peak, and 3-band energy meters.
-/// Designed to run on the Render Thread with zero heap allocations.
+/// Conditions incoming stereo PCM (gain, AGC, mute, 3-band reactivity) and computes RMS, Peak,
+/// and 3-band energy meters. Designed to run on the Render Thread with zero heap allocations.
 public final class AudioRouter: @unchecked Sendable {
-    private let settingsBox: Mutex<AudioSettings>
+    private struct CompiledSettings: Sendable {
+        let settings: AudioSettings
+        let linearGain: Float
+        let bassSens: Float
+        let midSens: Float
+        let trebSens: Float
+        let isUnityBands: Bool
+
+        init(_ raw: AudioSettings) {
+            let safe = AudioSettings(
+                gainDb: raw.gainDb.isFinite ? raw.gainDb : 0.0,
+                agcEnabled: raw.agcEnabled,
+                isMuted: raw.isMuted,
+                bassSensitivity: raw.bassSensitivity.isFinite ? raw.bassSensitivity : 1.0,
+                midSensitivity: raw.midSensitivity.isFinite ? raw.midSensitivity : 1.0,
+                trebleSensitivity: raw.trebleSensitivity.isFinite ? raw.trebleSensitivity : 1.0
+            ).clamped()
+            self.settings = safe
+            self.linearGain = Float(pow(10.0, safe.gainDb / 20.0))
+            self.bassSens = Float(safe.bassSensitivity)
+            self.midSens = Float(safe.midSensitivity)
+            self.trebSens = Float(safe.trebleSensitivity)
+            self.isUnityBands = abs(self.bassSens - 1.0) < 0.0001
+                && abs(self.midSens - 1.0) < 0.0001
+                && abs(self.trebSens - 1.0) < 0.0001
+        }
+    }
+
+    private let settingsBox: Mutex<CompiledSettings>
     private let lastEmitTimeNanos = Atomic<UInt64>(0)
+    private let pendingDSPReset = Atomic<Bool>(false)
 
     // AGC envelope state (render-thread owned)
     private var agcGain: Float = 1.0
@@ -14,38 +43,34 @@ public final class AudioRouter: @unchecked Sendable {
     private let agcMinGain: Float = 0.25
     private let agcMaxGain: Float = 8.0
     private let agcNoiseFloor: Float = 0.001 // -60 dBFS
+    private let agcAttackTauSec: Double = 0.06
+    private let agcReleaseTauSec: Double = 0.40
 
     // Lightweight 1-pole stereo crossover state (render-thread owned)
+    private var cachedSampleRate: Double = 0.0
+    private var alphaBass: Float = 0.0
+    private var alphaMid: Float = 0.0
     private var lpBassL: Float = 0.0
     private var lpMidL: Float = 0.0
     private var lpBassR: Float = 0.0
     private var lpMidR: Float = 0.0
 
     public init(initialSettings: AudioSettings = AudioSettings()) {
-        self.settingsBox = Mutex(Self.clamped(initialSettings))
+        self.settingsBox = Mutex(CompiledSettings(initialSettings))
     }
 
     public var settings: AudioSettings {
-        get { settingsBox.withLock { $0 } }
+        get { settingsBox.withLock { $0.settings } }
         set {
-            let clamped = Self.clamped(newValue)
-            settingsBox.withLock { $0 = clamped }
+            let compiled = CompiledSettings(newValue)
+            settingsBox.withLock { $0 = compiled }
         }
     }
 
-    private static func clamped(_ value: AudioSettings) -> AudioSettings {
-        let gain = value.gainDb.isFinite ? min(max(value.gainDb, -24.0), 24.0) : 0.0
-        let bass = value.bassSensitivity.isFinite ? min(max(value.bassSensitivity, 0.0), 3.0) : 1.0
-        let mid = value.midSensitivity.isFinite ? min(max(value.midSensitivity, 0.0), 3.0) : 1.0
-        let treble = value.trebleSensitivity.isFinite ? min(max(value.trebleSensitivity, 0.0), 3.0) : 1.0
-        return AudioSettings(
-            gainDb: gain,
-            agcEnabled: value.agcEnabled,
-            isMuted: value.isMuted,
-            bassSensitivity: bass,
-            midSensitivity: mid,
-            trebleSensitivity: treble
-        )
+    /// Requests that the render thread clear IIR filter & AGC envelope state on the next `process()` call.
+    /// Thread-safe to call from any thread (e.g., on source switch).
+    public func resetDSPState() {
+        pendingDSPReset.store(true, ordering: .releasing)
     }
 
     /// Processes interleaved stereo Float32 samples in place and returns normalized `[0, 1]` meter telemetry.
@@ -54,30 +79,43 @@ public final class AudioRouter: @unchecked Sendable {
         frameCount: Int,
         sampleRate: Double = 48_000.0
     ) -> AudioLevels {
-        guard frameCount > 0 else {
-            return AudioLevels(rmsL: 0, rmsR: 0, peakL: 0, peakR: 0, bass: 0, mid: 0, treble: 0, isSilent: true)
+        if pendingDSPReset.exchange(false, ordering: .acquiring) {
+            agcGain = 1.0
+            lpBassL = 0
+            lpMidL = 0
+            lpBassR = 0
+            lpMidR = 0
         }
 
-        let current = settingsBox.withLock { $0 }
+        guard frameCount > 0 else {
+            return .silent
+        }
+
+        let compiled = settingsBox.withLock { $0 }
+        let current = compiled.settings
         if current.isMuted {
             samples.update(repeating: 0, count: frameCount * 2)
-            return AudioLevels(rmsL: 0, rmsR: 0, peakL: 0, peakR: 0, bass: 0, mid: 0, treble: 0, isSilent: true)
+            return .silent
         }
 
-        let linearGain = Float(pow(10.0, current.gainDb / 20.0))
         let sr = max(8_000.0, sampleRate)
-        let alphaBass = Float(1.0 - exp(-2.0 * Double.pi * 250.0 / sr))
-        let alphaMid = Float(1.0 - exp(-2.0 * Double.pi * 2_500.0 / sr))
+        if sr != cachedSampleRate {
+            cachedSampleRate = sr
+            alphaBass = Float(1.0 - exp(-2.0 * Double.pi * 250.0 / sr))
+            alphaMid = Float(1.0 - exp(-2.0 * Double.pi * 2_500.0 / sr))
+        }
 
-        let bassSens = Float(current.bassSensitivity)
-        let midSens = Float(current.midSensitivity)
-        let trebSens = Float(current.trebleSensitivity)
-        let isUnityBands = abs(bassSens - 1.0) < 0.0001
-            && abs(midSens - 1.0) < 0.0001
-            && abs(trebSens - 1.0) < 0.0001
+        let linearGain = compiled.linearGain
+        let bassSens = compiled.bassSens
+        let midSens = compiled.midSens
+        let trebSens = compiled.trebSens
+        let isUnityBands = compiled.isUnityBands
+        let aBass = alphaBass
+        let aMid = alphaMid
+        let activeGain = linearGain * (current.agcEnabled ? agcGain : 1.0)
 
-        var sumSqPreL: Float = 0
-        var sumSqPreR: Float = 0
+        var sumSqInputL: Float = 0
+        var sumSqInputR: Float = 0
         var sumSqL: Float = 0
         var sumSqR: Float = 0
         var peakL: Float = 0
@@ -86,27 +124,37 @@ public final class AudioRouter: @unchecked Sendable {
         var sumSqMid: Float = 0
         var sumSqTreb: Float = 0
 
-        let activeGain = linearGain * (current.agcEnabled ? agcGain : 1.0)
+        var bL = lpBassL
+        var mL = lpMidL
+        var bR = lpBassR
+        var mR = lpMidR
 
         for i in 0..<frameCount {
-            // Soft clamp to [-1, 1] to keep MilkDrop waveforms clean under high gain
-            let preL = min(max(samples[i * 2] * activeGain, -1.0), 1.0)
-            let preR = min(max(samples[i * 2 + 1] * activeGain, -1.0), 1.0)
-            sumSqPreL += preL * preL
-            sumSqPreR += preR * preR
+            let rawL = samples[i * 2]
+            let rawR = samples[i * 2 + 1]
 
-            lpBassL += alphaBass * (preL - lpBassL)
-            lpMidL += alphaMid * (preL - lpMidL)
-            lpBassR += alphaBass * (preR - lpBassR)
-            lpMidR += alphaMid * (preR - lpMidR)
+            // Measure pre-AGC, unclamped input energy so AGC accurately attenuates clipping signals.
+            let inL = rawL * linearGain
+            let inR = rawR * linearGain
+            sumSqInputL += inL * inL
+            sumSqInputR += inR * inR
 
-            let bassL = lpBassL * bassSens
-            let midL = (lpMidL - lpBassL) * midSens
-            let trebL = (preL - lpMidL) * trebSens
+            // Clamp to [-1, 1] to keep MilkDrop waveforms clean under high gain.
+            let preL = min(max(rawL * activeGain, -1.0), 1.0)
+            let preR = min(max(rawR * activeGain, -1.0), 1.0)
 
-            let bassR = lpBassR * bassSens
-            let midR = (lpMidR - lpBassR) * midSens
-            let trebR = (preR - lpMidR) * trebSens
+            bL += aBass * (preL - bL)
+            mL += aMid * (preL - mL)
+            bR += aBass * (preR - bR)
+            mR += aMid * (preR - mR)
+
+            let bassL = bL * bassSens
+            let midL = (mL - bL) * midSens
+            let trebL = (preL - mL) * trebSens
+
+            let bassR = bR * bassSens
+            let midR = (mR - bR) * midSens
+            let trebR = (preR - mR) * trebSens
 
             let l: Float
             let r: Float
@@ -136,18 +184,24 @@ public final class AudioRouter: @unchecked Sendable {
             sumSqTreb += monoTreb * monoTreb
         }
 
+        // Flush denormals in IIR state to avoid subnormal slowdowns during prolonged silence.
+        lpBassL = abs(bL) < 1e-20 ? 0 : bL
+        lpMidL = abs(mL) < 1e-20 ? 0 : mL
+        lpBassR = abs(bR) < 1e-20 ? 0 : bR
+        lpMidR = abs(mR) < 1e-20 ? 0 : mR
+
         let invN = 1.0 / Float(frameCount)
         let rmsL = sqrt(sumSqL * invN)
         let rmsR = sqrt(sumSqR * invN)
-        let preCombinedRMS = 0.5 * (sqrt(sumSqPreL * invN) + sqrt(sumSqPreR * invN))
 
-        // Update AGC envelope follower using pre-AGC, pre-band level estimate
+        // Chunk-size and sample-rate invariant AGC envelope follower on unclamped pre-AGC input RMS.
         if current.agcEnabled {
-            let inputRMS = (agcGain > 0.0001) ? (preCombinedRMS / agcGain) : preCombinedRMS
+            let inputRMS = 0.5 * (sqrt(sumSqInputL * invN) + sqrt(sumSqInputR * invN))
             if inputRMS > agcNoiseFloor {
                 let desired = min(max(agcTargetRMS / inputRMS, agcMinGain), agcMaxGain)
-                // Faster attack (attenuation) than release (boost)
-                let coeff: Float = (desired < agcGain) ? 0.25 : 0.04
+                let dt = Double(frameCount) / sr
+                let tau = (desired < agcGain) ? agcAttackTauSec : agcReleaseTauSec
+                let coeff = Float(1.0 - exp(-dt / tau))
                 agcGain += (desired - agcGain) * coeff
             }
         } else {
@@ -168,7 +222,10 @@ public final class AudioRouter: @unchecked Sendable {
     }
 
     /// Returns true at most once per ~66ms (15 Hz) to throttle meter broadcasts.
-    public func shouldEmitLevels(nowNanos: UInt64 = DispatchTime.now().uptimeNanoseconds, minIntervalNanos: UInt64 = 66_666_667) -> Bool {
+    public func shouldEmitLevels(
+        nowNanos: UInt64 = DispatchTime.now().uptimeNanoseconds,
+        minIntervalNanos: UInt64 = 66_666_667
+    ) -> Bool {
         let last = lastEmitTimeNanos.load(ordering: .relaxed)
         if nowNanos >= last &+ minIntervalNanos || nowNanos < last {
             lastEmitTimeNanos.store(nowNanos, ordering: .relaxed)

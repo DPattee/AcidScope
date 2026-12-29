@@ -5,7 +5,8 @@ import Synchronization
 /// Real-time-safe silence watchdog detecting silent Core Audio Process Tap streams
 /// (which macOS returns with `noErr` when System Audio Recording permission is denied).
 ///
-/// The audio IOProc only executes atomic stores — zero locks, zero allocations.
+/// The audio IOProc only executes atomic stores — zero locks, zero allocations, and zero clock
+/// syscalls when buffers are silent.
 public final class SilenceWatchdog: @unchecked Sendable {
     public let silenceThreshold: Float
     public let triggerDurationNanos: UInt64
@@ -18,7 +19,6 @@ public final class SilenceWatchdog: @unchecked Sendable {
     }
 
     private let lastNonSilentNanos = Atomic<UInt64>(0)
-    private let activeSinceNanos = Atomic<UInt64>(0)
     private let hasSeenNonZero = Atomic<Bool>(false)
     private let callbackCount = Atomic<UInt64>(0)
     private let evalBox = Mutex<EvalState>(EvalState())
@@ -33,9 +33,9 @@ public final class SilenceWatchdog: @unchecked Sendable {
         self.revocationDurationNanos = UInt64(max(0.1, revocationDurationSeconds) * 1_000_000_000.0)
     }
 
-    /// Resets state when starting or stopping a tap.
+    /// Resets state when starting or restarting a tap.
     public func reset(nowNanos: UInt64 = DispatchTime.now().uptimeNanoseconds) {
-        activeSinceNanos.store(nowNanos, ordering: .releasing)
+        _ = nowNanos
         lastNonSilentNanos.store(0, ordering: .releasing)
         hasSeenNonZero.store(false, ordering: .releasing)
         callbackCount.store(0, ordering: .releasing)
@@ -43,11 +43,13 @@ public final class SilenceWatchdog: @unchecked Sendable {
     }
 
     /// Called from the real-time audio IOProc. Strictly lock-free and allocation-free.
+    /// Avoids querying Mach uptime unless `maxAbsSample >= silenceThreshold`.
     @inline(__always)
-    public func recordBuffer(maxAbsSample: Float, nowNanos: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+    public func recordBuffer(maxAbsSample: Float, nowNanos: UInt64? = nil) {
         callbackCount.wrappingAdd(1, ordering: .relaxed)
         if maxAbsSample >= silenceThreshold {
-            lastNonSilentNanos.store(nowNanos, ordering: .releasing)
+            let ts = nowNanos ?? DispatchTime.now().uptimeNanoseconds
+            lastNonSilentNanos.store(ts, ordering: .releasing)
             hasSeenNonZero.store(true, ordering: .releasing)
         }
     }

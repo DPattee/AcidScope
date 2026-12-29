@@ -5,15 +5,31 @@ import Synchronization
 /// Lock-free, allocation-free Single-Producer Single-Consumer (SPSC) ring buffer
 /// storing interleaved Float32 stereo PCM frames (`LRLRLR...`).
 ///
+/// Producer-owned (`writeIndex`) and consumer-owned (`readIndex`) atomics are isolated
+/// onto separate 128-byte cache lines (Apple Silicon L1/L2 line size) to eliminate false sharing.
+///
 /// Strict TSan ownership rules:
 /// - **Producer** exclusively writes `writeIndex` (`.releasing`) and reads `readIndex` (`.acquiring`).
 /// - **Consumer** exclusively writes `readIndex` (`.releasing`) and reads `writeIndex` (`.acquiring`).
 public final class LockFreeAudioRingBuffer: @unchecked Sendable {
+    private struct CacheLineAlignedAtomicUInt64: ~Copyable {
+        let value: Atomic<UInt64>
+        // Pad out to 128 bytes so adjacent producer/consumer atomics never share a cache line.
+        private let pad0: (UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0)
+        private let pad1: (UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0)
+        private let pad2: (UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0)
+        private let pad3: (UInt64, UInt64, UInt64) = (0, 0, 0)
+
+        init(_ initialValue: UInt64) {
+            self.value = Atomic<UInt64>(initialValue)
+        }
+    }
+
     public let capacityFrames: Int
     private let mask: UInt64
     private let storage: UnsafeMutableBufferPointer<Float>
-    private let writeIndex = Atomic<UInt64>(0)
-    private let readIndex = Atomic<UInt64>(0)
+    private let producerWrite = CacheLineAlignedAtomicUInt64(0)
+    private let consumerRead = CacheLineAlignedAtomicUInt64(0)
     private let droppedFrames = Atomic<UInt64>(0)
     private let pendingReset = Atomic<Bool>(false)
 
@@ -36,20 +52,23 @@ public final class LockFreeAudioRingBuffer: @unchecked Sendable {
         storage.baseAddress?.deallocate()
     }
 
+    /// Approximate number of unread stereo frames currently buffered.
+    /// Loads `readIndex` before `writeIndex` and guards against monotonic skew to avoid unsigned underflow.
     public var availableFrames: Int {
-        let w = writeIndex.load(ordering: .acquiring)
-        let r = readIndex.load(ordering: .acquiring)
-        return Int(w &- r)
+        let r = consumerRead.value.load(ordering: .acquiring)
+        let w = producerWrite.value.load(ordering: .acquiring)
+        guard w >= r else { return 0 }
+        return Int(min(w &- r, UInt64(capacityFrames)))
     }
 
     public var droppedFrameCount: UInt64 {
         droppedFrames.load(ordering: .acquiring)
     }
 
-    /// Resets the buffer by advancing `readIndex` to `writeIndex` (consumer-safe; call while stopped or from consumer).
+    /// Resets the buffer by advancing `readIndex` to `writeIndex` (consumer-only or while stopped).
     public func reset() {
-        let w = writeIndex.load(ordering: .acquiring)
-        readIndex.store(w, ordering: .releasing)
+        let w = producerWrite.value.load(ordering: .acquiring)
+        consumerRead.value.store(w, ordering: .releasing)
         droppedFrames.store(0, ordering: .releasing)
     }
 
@@ -62,19 +81,26 @@ public final class LockFreeAudioRingBuffer: @unchecked Sendable {
     // MARK: - Producer API (Real-Time Safe, Lock-Free, Allocation-Free)
 
     @inline(__always)
+    private func reserveWriteFrames(_ requestedFrames: Int) -> (writeCursor: UInt64, count: Int) {
+        let w = producerWrite.value.load(ordering: .relaxed)
+        let r = consumerRead.value.load(ordering: .acquiring)
+        let used = w >= r ? (w &- r) : 0
+        let cap = UInt64(capacityFrames)
+        let free = cap &- min(used, cap)
+        let req = UInt64(requestedFrames)
+        let toWrite = min(req, free)
+        if toWrite < req {
+            droppedFrames.wrappingAdd(req &- toWrite, ordering: .relaxed)
+        }
+        return (w, Int(toWrite))
+    }
+
+    @inline(__always)
     public func writeInterleavedStereo(_ samples: UnsafePointer<Float>, frameCount: Int) {
         guard frameCount > 0, let base = storage.baseAddress else { return }
-        let w = writeIndex.load(ordering: .relaxed)
-        let r = readIndex.load(ordering: .acquiring)
-        let used = w &- r
-        let free = UInt64(capacityFrames) &- min(used, UInt64(capacityFrames))
-        let toWrite = min(UInt64(frameCount), free)
-        if toWrite < UInt64(frameCount) {
-            droppedFrames.wrappingAdd(UInt64(frameCount) &- toWrite, ordering: .relaxed)
-        }
-        guard toWrite > 0 else { return }
+        let (w, count) = reserveWriteFrames(frameCount)
+        guard count > 0 else { return }
 
-        let count = Int(toWrite)
         let startSlot = Int(w & mask)
         let firstPart = min(count, capacityFrames - startSlot)
         let secondPart = count - firstPart
@@ -83,57 +109,67 @@ public final class LockFreeAudioRingBuffer: @unchecked Sendable {
         if secondPart > 0 {
             base.update(from: samples + firstPart * 2, count: secondPart * 2)
         }
-        writeIndex.store(w &+ toWrite, ordering: .releasing)
+        producerWrite.value.store(w &+ UInt64(count), ordering: .releasing)
     }
 
     @inline(__always)
     public func writePlanarStereo(left: UnsafePointer<Float>, right: UnsafePointer<Float>, frameCount: Int) {
         guard frameCount > 0, let base = storage.baseAddress else { return }
-        let w = writeIndex.load(ordering: .relaxed)
-        let r = readIndex.load(ordering: .acquiring)
-        let used = w &- r
-        let free = UInt64(capacityFrames) &- min(used, UInt64(capacityFrames))
-        let toWrite = min(UInt64(frameCount), free)
-        if toWrite < UInt64(frameCount) {
-            droppedFrames.wrappingAdd(UInt64(frameCount) &- toWrite, ordering: .relaxed)
-        }
-        guard toWrite > 0 else { return }
+        let (w, count) = reserveWriteFrames(frameCount)
+        guard count > 0 else { return }
 
-        let count = Int(toWrite)
-        for i in 0..<count {
-            let slot = Int((w &+ UInt64(i)) & mask)
-            base[slot * 2] = left[i]
-            base[slot * 2 + 1] = right[i]
+        let startSlot = Int(w & mask)
+        let firstPart = min(count, capacityFrames - startSlot)
+        let secondPart = count - firstPart
+
+        var dst = base + startSlot * 2
+        for i in 0..<firstPart {
+            dst[i * 2] = left[i]
+            dst[i * 2 + 1] = right[i]
         }
-        writeIndex.store(w &+ toWrite, ordering: .releasing)
+        if secondPart > 0 {
+            dst = base
+            let l2 = left + firstPart
+            let r2 = right + firstPart
+            for i in 0..<secondPart {
+                dst[i * 2] = l2[i]
+                dst[i * 2 + 1] = r2[i]
+            }
+        }
+        producerWrite.value.store(w &+ UInt64(count), ordering: .releasing)
     }
 
     @inline(__always)
     public func writeMono(_ samples: UnsafePointer<Float>, frameCount: Int) {
         guard frameCount > 0, let base = storage.baseAddress else { return }
-        let w = writeIndex.load(ordering: .relaxed)
-        let r = readIndex.load(ordering: .acquiring)
-        let used = w &- r
-        let free = UInt64(capacityFrames) &- min(used, UInt64(capacityFrames))
-        let toWrite = min(UInt64(frameCount), free)
-        if toWrite < UInt64(frameCount) {
-            droppedFrames.wrappingAdd(UInt64(frameCount) &- toWrite, ordering: .relaxed)
-        }
-        guard toWrite > 0 else { return }
+        let (w, count) = reserveWriteFrames(frameCount)
+        guard count > 0 else { return }
 
-        let count = Int(toWrite)
-        for i in 0..<count {
-            let slot = Int((w &+ UInt64(i)) & mask)
+        let startSlot = Int(w & mask)
+        let firstPart = min(count, capacityFrames - startSlot)
+        let secondPart = count - firstPart
+
+        var dst = base + startSlot * 2
+        for i in 0..<firstPart {
             let s = samples[i]
-            base[slot * 2] = s
-            base[slot * 2 + 1] = s
+            dst[i * 2] = s
+            dst[i * 2 + 1] = s
         }
-        writeIndex.store(w &+ toWrite, ordering: .releasing)
+        if secondPart > 0 {
+            dst = base
+            let src2 = samples + firstPart
+            for i in 0..<secondPart {
+                let s = src2[i]
+                dst[i * 2] = s
+                dst[i * 2 + 1] = s
+            }
+        }
+        producerWrite.value.store(w &+ UInt64(count), ordering: .releasing)
     }
 
     /// Writes interleaved or non-interleaved Float32 samples from a Core Audio `AudioBufferList`
-    /// with zero allocations and zero locks.
-    /// - Returns: The peak absolute sample value observed in the incoming buffer (useful for silence watchdogs).
+    /// with zero allocations, zero locks, and single-pass peak measurement (including when full).
+    /// - Returns: The peak absolute sample value observed across all incoming frames.
     @discardableResult
     @inline(__always)
     public func writeAudioBufferList(
@@ -141,7 +177,7 @@ public final class LockFreeAudioRingBuffer: @unchecked Sendable {
         frameCount: Int,
         channelOffset: Int = 0
     ) -> Float {
-        guard frameCount > 0 else { return 0 }
+        guard frameCount > 0, let base = storage.baseAddress else { return 0 }
         let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: bufferList))
         guard abl.count > 0 else { return 0 }
 
@@ -157,46 +193,97 @@ public final class LockFreeAudioRingBuffer: @unchecked Sendable {
             let frames = min(frameCount, maxFramesInBuf)
             guard frames > 0 else { return 0 }
 
+            let (w, count) = reserveWriteFrames(frames)
+
             if channels == 1 {
-                for i in 0..<frames {
-                    let v = abs(floatPtr[i])
-                    if v > maxAbs { maxAbs = v }
+                if count > 0 {
+                    let startSlot = Int(w & mask)
+                    let firstPart = min(count, capacityFrames - startSlot)
+                    let secondPart = count - firstPart
+                    var dst = base + startSlot * 2
+                    for i in 0..<firstPart {
+                        let s = floatPtr[i]
+                        let a = abs(s)
+                        if a > maxAbs { maxAbs = a }
+                        dst[i * 2] = s
+                        dst[i * 2 + 1] = s
+                    }
+                    if secondPart > 0 {
+                        dst = base
+                        let src2 = floatPtr + firstPart
+                        for i in 0..<secondPart {
+                            let s = src2[i]
+                            let a = abs(s)
+                            if a > maxAbs { maxAbs = a }
+                            dst[i * 2] = s
+                            dst[i * 2 + 1] = s
+                        }
+                    }
+                    producerWrite.value.store(w &+ UInt64(count), ordering: .releasing)
                 }
-                writeMono(floatPtr, frameCount: frames)
+                if count < frames {
+                    for i in count..<frames {
+                        let a = abs(floatPtr[i])
+                        if a > maxAbs { maxAbs = a }
+                    }
+                }
             } else if channels == 2 && channelOffset == 0 {
+                if count > 0 {
+                    let startSlot = Int(w & mask)
+                    let firstPart = min(count, capacityFrames - startSlot)
+                    let secondPart = count - firstPart
+                    (base + startSlot * 2).update(from: floatPtr, count: firstPart * 2)
+                    if secondPart > 0 {
+                        base.update(from: floatPtr + firstPart * 2, count: secondPart * 2)
+                    }
+                    producerWrite.value.store(w &+ UInt64(count), ordering: .releasing)
+                }
                 let sampleCount = frames * 2
                 for i in 0..<sampleCount {
-                    let v = abs(floatPtr[i])
-                    if v > maxAbs { maxAbs = v }
+                    let a = abs(floatPtr[i])
+                    if a > maxAbs { maxAbs = a }
                 }
-                writeInterleavedStereo(floatPtr, frameCount: frames)
             } else {
-                // Multi-channel interleaved extraction without heap allocation
-                guard let base = storage.baseAddress else { return 0 }
-                let w = writeIndex.load(ordering: .relaxed)
-                let r = readIndex.load(ordering: .acquiring)
-                let used = w &- r
-                let free = UInt64(capacityFrames) &- min(used, UInt64(capacityFrames))
-                let toWrite = min(UInt64(frames), free)
-                if toWrite < UInt64(frames) {
-                    droppedFrames.wrappingAdd(UInt64(frames) &- toWrite, ordering: .relaxed)
-                }
                 let chL = min(max(0, channelOffset), channels - 1)
                 let chR = (chL + 1 < channels) ? (chL + 1) : chL
-                let count = Int(toWrite)
-                for i in 0..<count {
-                    let l = floatPtr[i * channels + chL]
-                    let right = floatPtr[i * channels + chR]
-                    let al = abs(l)
-                    let ar = abs(right)
-                    if al > maxAbs { maxAbs = al }
-                    if ar > maxAbs { maxAbs = ar }
-                    let slot = Int((w &+ UInt64(i)) & mask)
-                    base[slot * 2] = l
-                    base[slot * 2 + 1] = right
+                if count > 0 {
+                    let startSlot = Int(w & mask)
+                    let firstPart = min(count, capacityFrames - startSlot)
+                    let secondPart = count - firstPart
+                    var dst = base + startSlot * 2
+                    for i in 0..<firstPart {
+                        let l = floatPtr[i * channels + chL]
+                        let r = floatPtr[i * channels + chR]
+                        let al = abs(l)
+                        let ar = abs(r)
+                        if al > maxAbs { maxAbs = al }
+                        if ar > maxAbs { maxAbs = ar }
+                        dst[i * 2] = l
+                        dst[i * 2 + 1] = r
+                    }
+                    if secondPart > 0 {
+                        dst = base
+                        for i in 0..<secondPart {
+                            let idx = (firstPart + i) * channels
+                            let l = floatPtr[idx + chL]
+                            let r = floatPtr[idx + chR]
+                            let al = abs(l)
+                            let ar = abs(r)
+                            if al > maxAbs { maxAbs = al }
+                            if ar > maxAbs { maxAbs = ar }
+                            dst[i * 2] = l
+                            dst[i * 2 + 1] = r
+                        }
+                    }
+                    producerWrite.value.store(w &+ UInt64(count), ordering: .releasing)
                 }
-                if toWrite > 0 {
-                    writeIndex.store(w &+ toWrite, ordering: .releasing)
+                if count < frames {
+                    for i in count..<frames {
+                        let al = abs(floatPtr[i * channels + chL])
+                        let ar = abs(floatPtr[i * channels + chR])
+                        if al > maxAbs { maxAbs = al }
+                        if ar > maxAbs { maxAbs = ar }
+                    }
                 }
             }
         } else {
@@ -248,42 +335,75 @@ public final class LockFreeAudioRingBuffer: @unchecked Sendable {
             let frames = min(frameCount, min(maxL, maxR))
             guard frames > 0 else { return 0 }
 
-            if strideL == 1 && strideR == 1 {
-                for i in 0..<frames {
-                    let al = abs(ptrL[i])
-                    let ar = abs(ptrR[i])
-                    if al > maxAbs { maxAbs = al }
-                    if ar > maxAbs { maxAbs = ar }
-                }
-                if chL == chR {
-                    writeMono(ptrL, frameCount: frames)
+            let (w, count) = reserveWriteFrames(frames)
+
+            if count > 0 {
+                let startSlot = Int(w & mask)
+                let firstPart = min(count, capacityFrames - startSlot)
+                let secondPart = count - firstPart
+
+                if strideL == 1 && strideR == 1 {
+                    var dst = base + startSlot * 2
+                    for i in 0..<firstPart {
+                        let l = ptrL[i]
+                        let r = ptrR[i]
+                        let al = abs(l)
+                        let ar = abs(r)
+                        if al > maxAbs { maxAbs = al }
+                        if ar > maxAbs { maxAbs = ar }
+                        dst[i * 2] = l
+                        dst[i * 2 + 1] = r
+                    }
+                    if secondPart > 0 {
+                        dst = base
+                        let l2 = ptrL + firstPart
+                        let r2 = ptrR + firstPart
+                        for i in 0..<secondPart {
+                            let l = l2[i]
+                            let r = r2[i]
+                            let al = abs(l)
+                            let ar = abs(r)
+                            if al > maxAbs { maxAbs = al }
+                            if ar > maxAbs { maxAbs = ar }
+                            dst[i * 2] = l
+                            dst[i * 2 + 1] = r
+                        }
+                    }
                 } else {
-                    writePlanarStereo(left: ptrL, right: ptrR, frameCount: frames)
+                    var dst = base + startSlot * 2
+                    for i in 0..<firstPart {
+                        let l = ptrL[i * strideL + subL]
+                        let r = ptrR[i * strideR + subR]
+                        let al = abs(l)
+                        let ar = abs(r)
+                        if al > maxAbs { maxAbs = al }
+                        if ar > maxAbs { maxAbs = ar }
+                        dst[i * 2] = l
+                        dst[i * 2 + 1] = r
+                    }
+                    if secondPart > 0 {
+                        dst = base
+                        for i in 0..<secondPart {
+                            let idx = firstPart + i
+                            let l = ptrL[idx * strideL + subL]
+                            let r = ptrR[idx * strideR + subR]
+                            let al = abs(l)
+                            let ar = abs(r)
+                            if al > maxAbs { maxAbs = al }
+                            if ar > maxAbs { maxAbs = ar }
+                            dst[i * 2] = l
+                            dst[i * 2 + 1] = r
+                        }
+                    }
                 }
-            } else {
-                guard let base = storage.baseAddress else { return 0 }
-                let w = writeIndex.load(ordering: .relaxed)
-                let r = readIndex.load(ordering: .acquiring)
-                let used = w &- r
-                let free = UInt64(capacityFrames) &- min(used, UInt64(capacityFrames))
-                let toWrite = min(UInt64(frames), free)
-                if toWrite < UInt64(frames) {
-                    droppedFrames.wrappingAdd(UInt64(frames) &- toWrite, ordering: .relaxed)
-                }
-                let count = Int(toWrite)
-                for i in 0..<count {
-                    let l = ptrL[i * strideL + subL]
-                    let right = ptrR[i * strideR + subR]
-                    let al = abs(l)
-                    let ar = abs(right)
+                producerWrite.value.store(w &+ UInt64(count), ordering: .releasing)
+            }
+            if count < frames {
+                for i in count..<frames {
+                    let al = abs(ptrL[i * strideL + subL])
+                    let ar = abs(ptrR[i * strideR + subR])
                     if al > maxAbs { maxAbs = al }
                     if ar > maxAbs { maxAbs = ar }
-                    let slot = Int((w &+ UInt64(i)) & mask)
-                    base[slot * 2] = l
-                    base[slot * 2 + 1] = right
-                }
-                if toWrite > 0 {
-                    writeIndex.store(w &+ toWrite, ordering: .releasing)
                 }
             }
         }
@@ -302,15 +422,15 @@ public final class LockFreeAudioRingBuffer: @unchecked Sendable {
         maxLatencyFrames: Int = 4_096
     ) -> Int {
         if pendingReset.exchange(false, ordering: .acquiring) {
-            let wNow = writeIndex.load(ordering: .acquiring)
-            readIndex.store(wNow, ordering: .releasing)
+            let wNow = producerWrite.value.load(ordering: .acquiring)
+            consumerRead.value.store(wNow, ordering: .releasing)
             droppedFrames.store(0, ordering: .releasing)
             return 0
         }
         guard maxFrames > 0, let base = storage.baseAddress else { return 0 }
-        let w = writeIndex.load(ordering: .acquiring)
-        var r = readIndex.load(ordering: .relaxed)
-        var avail = w &- r
+        let w = producerWrite.value.load(ordering: .acquiring)
+        var r = consumerRead.value.load(ordering: .relaxed)
+        var avail = w >= r ? (w &- r) : 0
 
         if maxLatencyFrames > 0 && avail > UInt64(maxLatencyFrames) {
             let skip = avail &- UInt64(maxLatencyFrames)
@@ -321,8 +441,8 @@ public final class LockFreeAudioRingBuffer: @unchecked Sendable {
 
         let toRead = min(UInt64(maxFrames), avail)
         if toRead == 0 {
-            if r != readIndex.load(ordering: .relaxed) {
-                readIndex.store(r, ordering: .releasing)
+            if r != consumerRead.value.load(ordering: .relaxed) {
+                consumerRead.value.store(r, ordering: .releasing)
             }
             return 0
         }
@@ -336,7 +456,7 @@ public final class LockFreeAudioRingBuffer: @unchecked Sendable {
         if secondPart > 0 {
             (destination + firstPart * 2).update(from: base, count: secondPart * 2)
         }
-        readIndex.store(r &+ toRead, ordering: .releasing)
+        consumerRead.value.store(r &+ toRead, ordering: .releasing)
         return count
     }
 }

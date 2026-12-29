@@ -22,12 +22,26 @@ public final class CoreAudioInputSource: @unchecked Sendable {
         var onActiveDeviceDisconnected: (@Sendable (String) -> Void)?
     }
 
+    private struct CaptureState: @unchecked Sendable {
+        var deviceID: AudioDeviceID = kAudioObjectUnknown
+        var deviceUID: String?
+        var deviceName: String = ""
+        var channelCount: Int = 2
+        var ioProcID: AudioDeviceIOProcID?
+        var sampleRate: Double = 48_000.0
+        var isRunning: Bool = false
+        var sampleRateListener: ListenerBlockBox?
+        var isAliveListener: ListenerBlockBox?
+        var devicesListener: ListenerBlockBox?
+    }
+
     private let ringBuffer: LockFreeAudioRingBuffer
     private let stateLock = Mutex<CaptureState>(CaptureState())
     private let lifecycleLock = Mutex<Void>(())
     private let callbacksBox = Mutex<Callbacks>(Callbacks())
+    private let channelOffsetAtomic = Atomic<Int>(0)
     private let listenerQueue = DispatchQueue(label: "com.acidscope.audio.input.listener")
-    private var devicesListenerBlock: AudioObjectPropertyListenerBlock?
+    private let disconnectQueue = DispatchQueue(label: "com.acidscope.audio.input.disconnect", qos: .userInitiated)
 
     public var onDevicesChanged: (@Sendable ([AudioInputDevice]) -> Void)? {
         get { callbacksBox.withLock { $0.onDevicesChanged } }
@@ -42,18 +56,6 @@ public final class CoreAudioInputSource: @unchecked Sendable {
     public var onActiveDeviceDisconnected: (@Sendable (String) -> Void)? {
         get { callbacksBox.withLock { $0.onActiveDeviceDisconnected } }
         set { callbacksBox.withLock { $0.onActiveDeviceDisconnected = newValue } }
-    }
-
-    private struct CaptureState: @unchecked Sendable {
-        var deviceID: AudioDeviceID = kAudioObjectUnknown
-        var deviceUID: String?
-        var deviceName: String = ""
-        var ioProcID: AudioDeviceIOProcID?
-        var sampleRate: Double = 48_000.0
-        var channelOffset: Int = 0
-        var isRunning: Bool = false
-        var sampleRateListener: ListenerBlockBox?
-        var isAliveListener: ListenerBlockBox?
     }
 
     public init(ringBuffer: LockFreeAudioRingBuffer) {
@@ -74,37 +76,42 @@ public final class CoreAudioInputSource: @unchecked Sendable {
         stateLock.withLock { $0.sampleRate }
     }
 
+    public var activeDeviceUID: String? {
+        stateLock.withLock { $0.deviceUID }
+    }
+
+    public var activeDeviceName: String {
+        stateLock.withLock { $0.deviceName }
+    }
+
+    public var activeChannelCount: Int {
+        stateLock.withLock { $0.channelCount }
+    }
+
+    /// Updates the stereo channel pair offset live on the real-time IOProc without restarting HAL.
+    public func setChannelOffset(_ offset: Int) {
+        channelOffsetAtomic.store(max(0, offset), ordering: .releasing)
+    }
+
     // MARK: - Device Enumeration
 
     public static func enumerateInputDevices() -> [AudioInputDevice] {
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDevices,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size) == noErr,
-              size > 0 else {
-            return []
-        }
-
-        let count = Int(size) / MemoryLayout<AudioDeviceID>.size
-        var deviceIDs = [AudioDeviceID](repeating: kAudioObjectUnknown, count: count)
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &deviceIDs) == noErr else {
-            return []
-        }
+        let deviceIDs = CoreAudioUtilities.allDeviceIDs()
+        guard !deviceIDs.isEmpty else { return [] }
 
         let defaultInputID = defaultInputDeviceID()
         var results: [AudioInputDevice] = []
+        results.reserveCapacity(deviceIDs.count)
+
         for id in deviceIDs where id != kAudioObjectUnknown {
-            let channels = inputChannelCount(for: id)
+            let channels = CoreAudioUtilities.inputChannelCount(for: id)
             guard channels > 0 else { continue }
-            guard let uid = stringProperty(id, selector: kAudioDevicePropertyDeviceUID),
-                  !uid.hasPrefix("com.acidscope.tap.aggregate.") else {
+            guard let uid = CoreAudioUtilities.stringProperty(id, selector: kAudioDevicePropertyDeviceUID),
+                  !uid.hasPrefix(ProcessTapSource.aggregateUIDPrefix) else {
                 continue
             }
-            let name = stringProperty(id, selector: kAudioObjectPropertyName) ?? uid
-            let sampleRate = nominalSampleRate(for: id) ?? 48_000.0
+            let name = CoreAudioUtilities.stringProperty(id, selector: kAudioObjectPropertyName) ?? uid
+            let sampleRate = CoreAudioUtilities.nominalSampleRate(for: id) ?? 48_000.0
             results.append(
                 AudioInputDevice(
                     uid: uid,
@@ -153,10 +160,12 @@ public final class CoreAudioInputSource: @unchecked Sendable {
                 resolvedID = defID
             }
 
-            let sr = Self.nominalSampleRate(for: resolvedID) ?? 48_000.0
-            let uid = Self.stringProperty(resolvedID, selector: kAudioDevicePropertyDeviceUID)
-            let deviceName = Self.stringProperty(resolvedID, selector: kAudioObjectPropertyName) ?? uid ?? "Audio Input"
-            if let asbd = Self.inputStreamFormat(for: resolvedID) {
+            let sr = CoreAudioUtilities.nominalSampleRate(for: resolvedID) ?? 48_000.0
+            let uid = CoreAudioUtilities.stringProperty(resolvedID, selector: kAudioDevicePropertyDeviceUID)
+            let deviceName = CoreAudioUtilities.stringProperty(resolvedID, selector: kAudioObjectPropertyName) ?? uid ?? "Audio Input"
+            let channels = max(1, CoreAudioUtilities.inputChannelCount(for: resolvedID))
+
+            if let asbd = CoreAudioUtilities.inputStreamFormat(for: resolvedID) {
                 let isFloat32PCM = asbd.mFormatID == kAudioFormatLinearPCM
                     && (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
                     && asbd.mBitsPerChannel == 32
@@ -166,14 +175,18 @@ public final class CoreAudioInputSource: @unchecked Sendable {
                     )
                 }
             }
+
+            channelOffsetAtomic.store(max(0, channelOffset), ordering: .releasing)
             let ring = self.ringBuffer
-            let offset = max(0, channelOffset)
 
             var ioProcID: AudioDeviceIOProcID?
-            let createStatus = AudioDeviceCreateIOProcIDWithBlock(&ioProcID, resolvedID, nil) { _, inInputData, _, _, _ in
+            let createStatus = AudioDeviceCreateIOProcIDWithBlock(&ioProcID, resolvedID, nil) { [weak self] _, inInputData, _, _, _ in
                 let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inInputData))
-                guard let firstValid = abl.first(where: { $0.mNumberChannels > 0 && $0.mDataByteSize > 0 }) else { return }
+                guard let firstValid = abl.first(where: { $0.mData != nil && $0.mNumberChannels > 0 && $0.mDataByteSize > 0 }) else {
+                    return
+                }
                 let frameCount = Int(firstValid.mDataByteSize) / (MemoryLayout<Float>.size * Int(firstValid.mNumberChannels))
+                let offset = self?.channelOffsetAtomic.load(ordering: .acquiring) ?? 0
                 ring.writeAudioBufferList(inInputData, frameCount: frameCount, channelOffset: offset)
             }
             guard createStatus == noErr, let createdProc = ioProcID else {
@@ -187,7 +200,7 @@ public final class CoreAudioInputSource: @unchecked Sendable {
             }
 
             let srListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-                guard let self, let newRate = Self.nominalSampleRate(for: resolvedID) else { return }
+                guard let self, let newRate = CoreAudioUtilities.nominalSampleRate(for: resolvedID) else { return }
                 let changed = self.stateLock.withLock { state -> Bool in
                     guard state.deviceID == resolvedID, state.sampleRate != newRate else { return false }
                     state.sampleRate = newRate
@@ -208,15 +221,21 @@ public final class CoreAudioInputSource: @unchecked Sendable {
 
             let aliveListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
                 guard let self else { return }
-                guard !Self.isDeviceAlive(resolvedID) else { return }
+                guard !CoreAudioUtilities.isDeviceAlive(resolvedID) else { return }
                 let disconnectedName = self.stateLock.withLock { state -> String? in
                     guard state.deviceID == resolvedID, state.isRunning else { return nil }
                     return state.deviceName
                 }
                 if let disconnectedName {
-                    self.stop()
-                    let cb = self.callbacksBox.withLock { $0.onActiveDeviceDisconnected }
-                    cb?(disconnectedName)
+                    // Dispatch off `listenerQueue` to prevent AB-BA deadlocks with HAL listener removal.
+                    self.disconnectQueue.async { [weak self] in
+                        guard let self else { return }
+                        let stillSame = self.stateLock.withLock { $0.deviceID == resolvedID && $0.isRunning }
+                        guard stillSame else { return }
+                        self.stop()
+                        let cb = self.callbacksBox.withLock { $0.onActiveDeviceDisconnected }
+                        cb?(disconnectedName)
+                    }
                 }
             }
             var aliveAddress = AudioObjectPropertyAddress(
@@ -231,9 +250,9 @@ public final class CoreAudioInputSource: @unchecked Sendable {
                 state.deviceID = resolvedID
                 state.deviceUID = uid
                 state.deviceName = deviceName
+                state.channelCount = channels
                 state.ioProcID = createdProc
                 state.sampleRate = sr
-                state.channelOffset = offset
                 state.isRunning = true
                 state.sampleRateListener = installedSRListener
                 state.isAliveListener = installedAliveListener
@@ -256,6 +275,7 @@ public final class CoreAudioInputSource: @unchecked Sendable {
             state.deviceID = kAudioObjectUnknown
             state.deviceUID = nil
             state.deviceName = ""
+            state.channelCount = 2
             state.ioProcID = nil
             state.isRunning = false
             state.sampleRateListener = nil
@@ -305,27 +325,36 @@ public final class CoreAudioInputSource: @unchecked Sendable {
             }
             if let (uid, deviceName) = activeCheck,
                !devices.contains(where: { $0.uid == uid }) {
-                self.stop()
-                let disconnectCallback = self.callbacksBox.withLock { $0.onActiveDeviceDisconnected }
-                disconnectCallback?(deviceName)
+                self.disconnectQueue.async { [weak self] in
+                    guard let self else { return }
+                    let stillMissing = self.stateLock.withLock { $0.isRunning && $0.deviceUID == uid }
+                    guard stillMissing else { return }
+                    self.stop()
+                    let disconnectCallback = self.callbacksBox.withLock { $0.onActiveDeviceDisconnected }
+                    disconnectCallback?(deviceName)
+                }
             }
         }
-        self.devicesListenerBlock = block
+        stateLock.withLock { $0.devicesListener = ListenerBlockBox(block: block) }
         AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, listenerQueue, block)
     }
 
     private func removeHotPlugListener() {
-        guard let block = devicesListenerBlock else { return }
+        let listener = stateLock.withLock { state -> ListenerBlockBox? in
+            let current = state.devicesListener
+            state.devicesListener = nil
+            return current
+        }
+        guard let listener else { return }
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, listenerQueue, block)
-        devicesListenerBlock = nil
+        AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, listenerQueue, listener.block)
     }
 
-    // MARK: - Property Helpers
+    // MARK: - Device Translation
 
     private static func deviceID(forUID uid: String) throws -> AudioDeviceID {
         var address = AudioObjectPropertyAddress(
@@ -337,85 +366,18 @@ public final class CoreAudioInputSource: @unchecked Sendable {
         var deviceID: AudioDeviceID = kAudioObjectUnknown
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
         let status = withUnsafeMutablePointer(to: &cfUID) { ptr in
-            AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, UInt32(MemoryLayout<CFString>.size), ptr, &size, &deviceID)
+            AudioObjectGetPropertyData(
+                AudioObjectID(kAudioObjectSystemObject),
+                &address,
+                UInt32(MemoryLayout<CFString>.size),
+                ptr,
+                &size,
+                &deviceID
+            )
         }
         guard status == noErr, deviceID != kAudioObjectUnknown else {
             throw CoreAudioInputError.deviceNotFound(uid)
         }
         return deviceID
-    }
-
-    private static func inputChannelCount(for deviceID: AudioDeviceID) -> Int {
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyStreamConfiguration,
-            mScope: kAudioDevicePropertyScopeInput,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(deviceID, &address, 0, nil, &size) == noErr, size > 0 else {
-            return 0
-        }
-        let raw = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
-        defer { raw.deallocate() }
-        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, raw) == noErr else {
-            return 0
-        }
-        let abl = UnsafeMutableAudioBufferListPointer(raw.assumingMemoryBound(to: AudioBufferList.self))
-        return abl.reduce(0) { $0 + Int($1.mNumberChannels) }
-    }
-
-    private static func isDeviceAlive(_ deviceID: AudioDeviceID) -> Bool {
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyDeviceIsAlive,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var alive: UInt32 = 0
-        var size = UInt32(MemoryLayout<UInt32>.size)
-        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &alive) == noErr else {
-            return false
-        }
-        return alive != 0
-    }
-
-    private static func inputStreamFormat(for deviceID: AudioDeviceID) -> AudioStreamBasicDescription? {
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyStreamFormat,
-            mScope: kAudioDevicePropertyScopeInput,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var asbd = AudioStreamBasicDescription()
-        var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
-        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &asbd) == noErr else {
-            return nil
-        }
-        return asbd
-    }
-
-    private static func nominalSampleRate(for deviceID: AudioDeviceID) -> Double? {
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyNominalSampleRate,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var rate: Float64 = 0
-        var size = UInt32(MemoryLayout<Float64>.size)
-        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &rate) == noErr, rate > 0 else {
-            return nil
-        }
-        return rate
-    }
-
-    private static func stringProperty(_ objectID: AudioObjectID, selector: AudioObjectPropertySelector) -> String? {
-        var address = AudioObjectPropertyAddress(
-            mSelector: selector,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var cfStr: Unmanaged<CFString>?
-        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-        let status = AudioObjectGetPropertyData(objectID, &address, 0, nil, &size, &cfStr)
-        guard status == noErr, let cfStr else { return nil }
-        return cfStr.takeRetainedValue() as String
     }
 }

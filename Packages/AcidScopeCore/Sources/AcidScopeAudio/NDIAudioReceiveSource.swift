@@ -9,17 +9,21 @@ public enum NDIAudioReceiveError: Error, Sendable {
 }
 
 /// Receives audio-only NDI streams (`NDIlib_recv_bandwidth_audio_only`) on a dedicated thread
-/// and writes normalized stereo Float32 PCM into `LockFreeAudioRingBuffer` with zero allocations per frame.
+/// and writes normalized stereo Float32 PCM into `LockFreeAudioRingBuffer` with zero locks and
+/// zero allocations per audio packet.
 public final class NDIAudioReceiveSource: @unchecked Sendable {
+    private struct RunHandle: @unchecked Sendable {
+        let thread: Thread
+        let exitSemaphore: DispatchSemaphore
+        let stopSignal: DispatchSemaphore
+    }
+
     private struct State: @unchecked Sendable {
-        var thread: Thread?
+        var runHandle: RunHandle?
         var isRunning: Bool = false
         var connectionState: NDIConnectionState = .disconnected
         var sampleRate: Double?
         var channels: Int?
-        var sourceName: String = ""
-        var sourceURL: String?
-        var channelOffset: Int = 0
         var onConnectionStateChanged: (@Sendable (NDIConnectionState) -> Void)?
         var onFormatChanged: (@Sendable (Double, Int) -> Void)?
     }
@@ -28,7 +32,7 @@ public final class NDIAudioReceiveSource: @unchecked Sendable {
     private let lifecycleLock = Mutex<Void>(())
     private let stateBox = Mutex<State>(State())
     private let stopRequestedAtomic = Atomic<Bool>(false)
-    private let exitSemaphore = DispatchSemaphore(value: 0)
+    private let channelOffsetAtomic = Atomic<Int>(0)
 
     public var isRunning: Bool {
         stateBox.withLock { $0.isRunning }
@@ -64,64 +68,104 @@ public final class NDIAudioReceiveSource: @unchecked Sendable {
         stop()
     }
 
+    /// Updates the stereo channel pair offset live on the NDI receive thread without reconnecting.
+    public func setChannelOffset(_ offset: Int) {
+        channelOffsetAtomic.store(max(0, offset), ordering: .releasing)
+    }
+
     public func start(sourceName: String, urlAddress: String? = nil, channelOffset: Int = 0) throws {
         let trimmed = sourceName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw NDIAudioReceiveError.invalidSourceName
         }
 
+        let normalizedURL = (urlAddress?.isEmpty == true) ? nil : urlAddress
+        var pendingStateCallbacks: [(@Sendable (NDIConnectionState) -> Void, NDIConnectionState)] = []
+
         try lifecycleLock.withLock { _ in
-            stopLocked()
+            if let cb = stopLocked() {
+                pendingStateCallbacks.append(cb)
+            }
 
             guard acidscope_ndi_initialize() else {
                 throw NDIAudioReceiveError.runtimeUnavailable
             }
 
             stopRequestedAtomic.store(false, ordering: .releasing)
-            stateBox.withLock { state in
-                state.isRunning = true
-                state.sourceName = trimmed
-                state.sourceURL = urlAddress?.isEmpty == true ? nil : urlAddress
-                state.channelOffset = max(0, channelOffset)
-                state.sampleRate = nil
-                state.channels = nil
-            }
-            updateConnectionState(.connecting)
+            channelOffsetAtomic.store(max(0, channelOffset), ordering: .releasing)
+
+            let exitSem = DispatchSemaphore(value: 0)
+            let stopSig = DispatchSemaphore(value: 0)
 
             let thread = Thread { [weak self] in
-                self?.receiveLoop(sourceName: trimmed, urlAddress: urlAddress?.isEmpty == true ? nil : urlAddress, channelOffset: max(0, channelOffset))
+                // Always signal exitSem even if `self` deallocated before thread entry (prevents deinit deadlock).
+                defer { exitSem.signal() }
+                self?.receiveLoop(
+                    sourceName: trimmed,
+                    urlAddress: normalizedURL,
+                    stopSignal: stopSig
+                )
             }
             thread.name = "com.acidscope.audio.ndi.recv"
             thread.qualityOfService = .userInteractive
-            stateBox.withLock { $0.thread = thread }
+
+            let handle = RunHandle(thread: thread, exitSemaphore: exitSem, stopSignal: stopSig)
+            let connectingCb = stateBox.withLock { state -> (@Sendable (NDIConnectionState) -> Void)? in
+                state.isRunning = true
+                state.runHandle = handle
+                state.sampleRate = nil
+                state.channels = nil
+                guard state.connectionState != .connecting else { return nil }
+                state.connectionState = .connecting
+                return state.onConnectionStateChanged
+            }
+            if let connectingCb {
+                pendingStateCallbacks.append((connectingCb, .connecting))
+            }
+
             thread.start()
+        }
+
+        // Fire callbacks strictly outside `lifecycleLock` so observers can never re-entrantly deadlock.
+        for (cb, state) in pendingStateCallbacks {
+            cb(state)
         }
     }
 
     public func stop() {
-        lifecycleLock.withLock { _ in
+        let pending = lifecycleLock.withLock { _ in
             stopLocked()
+        }
+        if let (cb, state) = pending {
+            cb(state)
         }
     }
 
-    private func stopLocked() {
-        let shouldWait = stateBox.withLock { state -> Bool in
-            guard state.isRunning else { return false }
-            return true
+    private func stopLocked() -> ((@Sendable (NDIConnectionState) -> Void), NDIConnectionState)? {
+        let activeHandle = stateBox.withLock { state -> RunHandle? in
+            guard state.isRunning else { return nil }
+            return state.runHandle
         }
-        if shouldWait {
+        if let handle = activeHandle {
             stopRequestedAtomic.store(true, ordering: .releasing)
-            exitSemaphore.wait()
+            handle.stopSignal.signal()
+            handle.exitSemaphore.wait()
             stopRequestedAtomic.store(false, ordering: .releasing)
             stateBox.withLock { state in
-                state.thread = nil
+                state.runHandle = nil
                 state.isRunning = false
                 state.sampleRate = nil
                 state.channels = nil
             }
             acidscope_ndi_destroy()
         }
-        updateConnectionState(.disconnected)
+
+        let cb = stateBox.withLock { state -> (@Sendable (NDIConnectionState) -> Void)? in
+            guard state.connectionState != .disconnected else { return nil }
+            state.connectionState = .disconnected
+            return state.onConnectionStateChanged
+        }
+        return cb.map { ($0, .disconnected) }
     }
 
     private func updateConnectionState(_ next: NDIConnectionState) {
@@ -143,16 +187,11 @@ public final class NDIAudioReceiveSource: @unchecked Sendable {
         cb?(sampleRate, channels)
     }
 
-    private func sleepInterruptible(milliseconds: Int) -> Bool {
-        var remaining = milliseconds
-        while remaining > 0 {
-            if stopRequestedAtomic.load(ordering: .acquiring) {
-                return false
-            }
-            let slice = min(remaining, 100)
-            Thread.sleep(forTimeInterval: Double(slice) / 1000.0)
-            remaining -= slice
+    private func sleepInterruptible(milliseconds: Int, stopSignal: DispatchSemaphore) -> Bool {
+        if stopRequestedAtomic.load(ordering: .acquiring) {
+            return false
         }
+        _ = stopSignal.wait(timeout: .now() + .milliseconds(milliseconds))
         return !stopRequestedAtomic.load(ordering: .acquiring)
     }
 
@@ -183,9 +222,7 @@ public final class NDIAudioReceiveSource: @unchecked Sendable {
         }
     }
 
-    private func receiveLoop(sourceName: String, urlAddress: String?, channelOffset: Int) {
-        defer { exitSemaphore.signal() }
-
+    private func receiveLoop(sourceName: String, urlAddress: String?, stopSignal: DispatchSemaphore) {
         let backoffScheduleMs = [500, 1_000, 2_000, 3_000]
         var backoffIndex = 0
         var receiver: acidscope_ndi_receiver_t?
@@ -211,7 +248,7 @@ public final class NDIAudioReceiveSource: @unchecked Sendable {
                     }
                     let delay = backoffScheduleMs[min(backoffIndex, backoffScheduleMs.count - 1)]
                     backoffIndex = min(backoffIndex + 1, backoffScheduleMs.count - 1)
-                    if !sleepInterruptible(milliseconds: delay) {
+                    if !sleepInterruptible(milliseconds: delay, stopSignal: stopSignal) {
                         break
                     }
                     continue
@@ -230,9 +267,11 @@ public final class NDIAudioReceiveSource: @unchecked Sendable {
                 let strideBytes = Int(frame.channel_stride_bytes)
                 let sampleRate = Double(frame.sample_rate)
 
-                if let planarBase = frame.planar_data, channels > 0, sampleCount > 0, strideBytes >= sampleCount * MemoryLayout<Float>.size {
+                if let planarBase = frame.planar_data, channels > 0, sampleCount > 0,
+                   strideBytes >= sampleCount * MemoryLayout<Float>.size {
                     let rawBytes = UnsafeRawPointer(planarBase)
-                    let chL = min(max(0, channelOffset), channels - 1)
+                    let offset = channelOffsetAtomic.load(ordering: .acquiring)
+                    let chL = min(max(0, offset), channels - 1)
                     let chR = (chL + 1 < channels) ? (chL + 1) : chL
                     let leftPtr = rawBytes.advanced(by: chL * strideBytes).assumingMemoryBound(to: Float.self)
                     if channels == 1 || chL == chR {
@@ -264,7 +303,7 @@ public final class NDIAudioReceiveSource: @unchecked Sendable {
                 receiver = nil
                 let delay = backoffScheduleMs[min(backoffIndex, backoffScheduleMs.count - 1)]
                 backoffIndex = min(backoffIndex + 1, backoffScheduleMs.count - 1)
-                if !sleepInterruptible(milliseconds: delay) {
+                if !sleepInterruptible(milliseconds: delay, stopSignal: stopSignal) {
                     return
                 }
 
@@ -279,7 +318,7 @@ public final class NDIAudioReceiveSource: @unchecked Sendable {
                     let delay = backoffScheduleMs[min(backoffIndex, backoffScheduleMs.count - 1)]
                     backoffIndex = min(backoffIndex + 1, backoffScheduleMs.count - 1)
                     lastAudioNanos = DispatchTime.now().uptimeNanoseconds
-                    if !sleepInterruptible(milliseconds: delay) {
+                    if !sleepInterruptible(milliseconds: delay, stopSignal: stopSignal) {
                         return
                     }
                 }
