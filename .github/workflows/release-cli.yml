@@ -28,6 +28,12 @@ jobs:
             echo "version=1.0.0" >> "${GITHUB_OUTPUT}"
           fi
 
+      - name: Stamp CLI version
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          printf 'import Foundation\n\npublic enum CLIVersion: Sendable {\n    public static let current = "%s"\n}\n' "${VERSION}" > Apps/AcidScopeCLI/Sources/AcidScopeCLICore/CLIVersion.swift
+
       - name: Test AcidScopeProtocol
         run: swift test --package-path Packages/AcidScopeProtocol
 
@@ -87,6 +93,12 @@ jobs:
             echo "version=1.0.0" >> "${GITHUB_OUTPUT}"
           fi
 
+      - name: Stamp CLI version
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          printf 'import Foundation\n\npublic enum CLIVersion: Sendable {\n    public static let current = "%s"\n}\n' "${VERSION}" > Apps/AcidScopeCLI/Sources/AcidScopeCLICore/CLIVersion.swift
+
       - name: Test AcidScopeProtocol
         run: swift test --package-path Packages/AcidScopeProtocol
 
@@ -143,6 +155,19 @@ jobs:
             "version=1.0.0" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           }
 
+      - name: Stamp CLI version
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          @"
+          import Foundation
+
+          public enum CLIVersion: Sendable {
+              public static let current = "$($env:VERSION)"
+          }
+          "@ | Set-Content -Path "Apps/AcidScopeCLI/Sources/AcidScopeCLICore/CLIVersion.swift" -Encoding utf8
+
       - name: Test AcidScopeProtocol
         run: swift test --package-path Packages/AcidScopeProtocol
 
@@ -160,6 +185,25 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist/Completions | Out-Null
           $bin = "Apps/AcidScopeCLI/.build/release/acidscope.exe"
           Copy-Item $bin "dist/acidscope.exe"
+          Get-ChildItem -Path "Apps/AcidScopeCLI/.build/release" -Filter "*.dll" -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item $_.FullName "dist/" -Force
+          }
+          $swiftCore = Get-Command "swiftCore.dll" -ErrorAction SilentlyContinue
+          if ($swiftCore) {
+            $runtimeDir = Split-Path -Parent $swiftCore.Source
+          } else {
+            $fallback = Get-ChildItem -Path "C:\Program Files\Swift\Runtimes\*\usr\bin\swiftCore.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($fallback) {
+              $runtimeDir = $fallback.DirectoryName
+            } else {
+              throw "Could not locate Swift runtime directory containing swiftCore.dll"
+            }
+          }
+          Write-Host "Bundling Swift runtime DLLs from $runtimeDir"
+          Copy-Item (Join-Path $runtimeDir "*.dll") "dist/" -Force
+          if (-not (Test-Path "dist/swiftCore.dll")) {
+            throw "Expected dist/swiftCore.dll to be present in Windows archive"
+          }
           & "dist/acidscope.exe" --version
           & "dist/acidscope.exe" --help | Out-Null
           & "dist/acidscope.exe" completions powershell | Out-File -FilePath "dist/Completions/acidscope.ps1" -Encoding utf8

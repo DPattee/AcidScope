@@ -56,13 +56,13 @@ build_cli_arch() {
   echo "${scratch_dir}/${arch}-apple-macosx/${SWIFT_CONFIG}/acidscope"
 }
 
-BUILT_BINARIES=()
-COMPLETION_RUNNER=""
-for arch in ${REQUESTED_ARCHS}; do
+resolve_cli_arch() {
+  local arch="$1"
+  local bin_path
   bin_path="$(build_cli_arch "${arch}")"
   if [[ ! -x "${bin_path}" ]]; then
     # Fallback to SwiftPM default product path layout if triple path differs.
-    alt_path="${SCRATCH_BASE}/${arch}/${SWIFT_CONFIG}/acidscope"
+    local alt_path="${SCRATCH_BASE}/${arch}/${SWIFT_CONFIG}/acidscope"
     if [[ -x "${alt_path}" ]]; then
       bin_path="${alt_path}"
     else
@@ -70,6 +70,13 @@ for arch in ${REQUESTED_ARCHS}; do
       exit 1
     fi
   fi
+  echo "${bin_path}"
+}
+
+BUILT_BINARIES=()
+COMPLETION_RUNNER=""
+for arch in ${REQUESTED_ARCHS}; do
+  bin_path="$(resolve_cli_arch "${arch}")"
   BUILT_BINARIES+=("${bin_path}")
   if [[ "${arch}" == "${HOST_ARCH}" ]]; then
     COMPLETION_RUNNER="${bin_path}"
@@ -84,14 +91,18 @@ fi
 chmod 0755 "${DEST_CLI}"
 
 if [[ "${CODE_SIGNING_ALLOWED:-YES}" == "YES" && -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" && "${EXPANDED_CODE_SIGN_IDENTITY}" != "-" ]]; then
-  /usr/bin/codesign --force --options runtime --sign "${EXPANDED_CODE_SIGN_IDENTITY}" --timestamp=none "${DEST_CLI}"
+  TIMESTAMP_FLAG="--timestamp"
+  if [[ "${ACIDSCOPE_CODESIGN_NO_TIMESTAMP:-0}" == "1" ]]; then
+    TIMESTAMP_FLAG="--timestamp=none"
+  fi
+  /usr/bin/codesign --force --options runtime --sign "${EXPANDED_CODE_SIGN_IDENTITY}" "${TIMESTAMP_FLAG}" "${DEST_CLI}"
 else
   /usr/bin/codesign --force --sign - "${DEST_CLI}"
 fi
 
 # Generate shell completions using a host-runnable binary.
 if [[ -z "${COMPLETION_RUNNER}" ]]; then
-  COMPLETION_RUNNER="$(build_cli_arch "${HOST_ARCH}")"
+  COMPLETION_RUNNER="$(resolve_cli_arch "${HOST_ARCH}")"
 fi
 
 "${COMPLETION_RUNNER}" completions zsh > "${DEST_COMPLETIONS_DIR}/_acidscope"

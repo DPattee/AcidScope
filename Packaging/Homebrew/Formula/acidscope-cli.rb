@@ -20,6 +20,9 @@ class AcidscopeCli < Formula
 
   def install
     cd "Apps/AcidScopeCLI" do
+      inreplace "Sources/AcidScopeCLICore/CLIVersion.swift",
+                /public static let current = ".*"/,
+                "public static let current = \"#{version}\""
       args = ["--disable-sandbox", "-c", "release"]
       args << "--static-swift-stdlib" if OS.linux?
       system "swift", "build", *args
