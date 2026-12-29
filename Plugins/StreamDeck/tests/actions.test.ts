@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import type { JsonObject } from "@elgato/utils";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BeatSensitivityDialAction } from "../src/actions/beat-sensitivity-dial.js";
@@ -289,5 +291,193 @@ describe("AcidScope Stream Deck Actions", () => {
     } as any);
     expect(patchSpy).toHaveBeenLastCalledWith({ presetDurationSec: 40 });
     expect(decodeURIComponent(durKey._images.at(-1) ?? "")).toContain("40s");
+  });
+
+  it("now-playing polling is not starved by 1 Hz metrics, handles multi-instance & toggle, and guards 503 after disappear", async () => {
+    vi.useFakeTimers();
+    const conn = makeFakeConnection(makeSnapshot());
+    const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+    let resolveDeferred503: (() => void) | null = null;
+    const snapSpy = vi.spyOn(conn.client, "fetchSnapshotJPEG").mockResolvedValue(fakeJpeg);
+
+    const nowAct = new NowPlayingAction(conn, { sendToPI: () => {}, logError: () => {} });
+    const keyA = createMockAction("k-now-a");
+    const keyB = createMockAction("k-now-b");
+
+    await nowAct.onWillAppear({
+      action: keyA,
+      payload: { settings: { showThumbnail: true, refreshIntervalMs: 2000 } },
+    } as any);
+    await nowAct.onWillAppear({
+      action: keyB,
+      payload: { settings: { showThumbnail: true, refreshIntervalMs: 2000 } },
+    } as any);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(snapSpy).toHaveBeenCalledTimes(2);
+
+    // Simulate 1 Hz metrics.updated events; the 2000ms polling timer must still fire.
+    const emitMetrics = () => {
+      (conn as unknown as { notify: (reason: string) => void }).notify("metrics");
+    };
+    await vi.advanceTimersByTimeAsync(1000);
+    emitMetrics();
+    await vi.advanceTimersByTimeAsync(1000);
+    emitMetrics();
+    await vi.advanceTimersByTimeAsync(20);
+    expect(snapSpy).toHaveBeenCalledTimes(4);
+
+    // Multi-instance preset change delivered via "snapshot" should schedule fetch for BOTH keys.
+    const nextSnap = makeSnapshot();
+    nextSnap.currentPreset = { ...nextSnap.currentPreset!, id: "preset-xyz", title: "Neon Drift" };
+    conn.applySnapshot(nextSnap);
+    await vi.advanceTimersByTimeAsync(400);
+    expect(snapSpy).toHaveBeenCalledTimes(6);
+
+    // Disabling then re-enabling showThumbnail re-fetches immediately.
+    await nowAct.onDidReceiveSettings({
+      action: keyA,
+      payload: { settings: { showThumbnail: false, refreshIntervalMs: 2000 } },
+    } as any);
+    await nowAct.onDidReceiveSettings({
+      action: keyA,
+      payload: { settings: { showThumbnail: true, refreshIntervalMs: 2000 } },
+    } as any);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(snapSpy).toHaveBeenCalledTimes(7);
+
+    // 503 returning after onWillDisappear must not call setImage again.
+    const keyC = createMockAction("k-now-c");
+    snapSpy.mockReset();
+    snapSpy.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          resolveDeferred503 = () => reject(new AcidScopeApiError(503, "No frame"));
+        }),
+    );
+    await nowAct.onWillAppear({
+      action: keyC,
+      payload: { settings: { showThumbnail: true, refreshIntervalMs: 0 } },
+    } as any);
+    const imagesBeforeDisappear = keyC._images.length;
+    await nowAct.onWillDisappear({ action: keyC, payload: { settings: {} } } as any);
+    resolveDeferred503!();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(keyC._images.length).toBe(imagesBeforeDisappear);
+  });
+
+  it("pushes live status updates to open Property Inspector and stops after disappear", async () => {
+    const conn = makeFakeConnection(makeSnapshot());
+    const piMessages: Array<Record<string, unknown>> = [];
+    const nextAction = new NextPresetAction(conn, {
+      sendToPI: (payload) => {
+        piMessages.push(payload as Record<string, unknown>);
+      },
+      logError: () => {},
+    });
+
+    const piKey = createMockAction("pi-1");
+    await nextAction.onPropertyInspectorDidAppear({ action: piKey } as any);
+    expect(piMessages.at(-1)).toMatchObject({ event: "status", status: "connected" });
+
+    (conn as unknown as { status: string; notify: (reason: string) => void }).status = "unauthorized";
+    (conn as unknown as { notify: (reason: string) => void }).notify("status");
+    await new Promise((r) => setTimeout(r, 10));
+    expect(piMessages.at(-1)).toMatchObject({ event: "status", status: "unauthorized" });
+
+    const countBeforeDisappear = piMessages.length;
+    await nextAction.onPropertyInspectorDidDisappear({ action: piKey } as any);
+    (conn as unknown as { status: string; notify: (reason: string) => void }).status = "connected";
+    (conn as unknown as { notify: (reason: string) => void }).notify("status");
+    await new Promise((r) => setTimeout(r, 10));
+    expect(piMessages.length).toBe(countBeforeDisappear);
+  });
+
+  it("dial actions clear optimisticValue on failure and serialize keypad overrides ahead of pending flushes", async () => {
+    vi.useFakeTimers();
+    const conn = makeFakeConnection(makeSnapshot());
+    const patchSpy = vi.spyOn(conn.client, "patchPlayback");
+
+    const beatAct = new BeatSensitivityDialAction(conn, {
+      sendToPI: () => {},
+      logError: () => {},
+      flushDebounceMs: 60,
+    });
+    const beatDial = createMockAction("d-beat-fail", "dial");
+    await beatAct.onWillAppear({ action: beatDial, payload: { settings: { step: 0.5 } } } as any);
+
+    // Failed dial reset clears optimisticValue so subsequent WS update takes effect.
+    patchSpy.mockRejectedValueOnce(new Error("Offline"));
+    await beatAct.onDialRotate({ action: beatDial, payload: { ticks: 2, settings: { step: 0.5 } } } as any);
+    expect(beatDial._feedbacks.at(-1)).toMatchObject({ value: "2.0x" });
+    await beatAct.onDialDown({ action: beatDial, payload: { settings: {} } } as any);
+    expect(beatDial._alerts.length).toBe(1);
+    expect(beatDial._feedbacks.at(-1)).toMatchObject({ value: "1.0x" });
+
+    // Server sends 2.4x — dial must reflect it instead of staying stuck on optimistic value.
+    conn.applyPlayback({ ...conn.state.snapshot!.playback, beatSensitivity: 2.4 });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(beatDial._feedbacks.at(-1)).toMatchObject({ value: "2.4x" });
+
+    // Dial rotation queued, then keypad override fires before debounce; stale dial value must not overwrite.
+    patchSpy.mockImplementation(async (patch) => ({
+      ...conn.state.snapshot!.playback,
+      ...patch,
+    }));
+    const durAct = new PresetDurationDialAction(conn, {
+      sendToPI: () => {},
+      logError: () => {},
+      flushDebounceMs: 60,
+    });
+    const durDial = createMockAction("d-dur", "dial");
+    const durKey = createMockAction("k-dur-override", "key");
+    await durAct.onWillAppear({ action: durDial, payload: { settings: { step: 10 } } } as any);
+    await durAct.onWillAppear({ action: durKey, payload: { settings: { step: 5, keypadMode: "reset" } } } as any);
+
+    await durAct.onDialRotate({ action: durDial, payload: { ticks: 3, settings: { step: 10 } } } as any);
+    await durAct.onKeyDown({ action: durKey, payload: { settings: { keypadMode: "reset" } } } as any);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(patchSpy).toHaveBeenLastCalledWith({ presetDurationSec: 30 });
+
+    // Failed touch reset clears optimisticValue on PresetDurationDialAction.
+    patchSpy.mockRejectedValueOnce(new Error("Timeout"));
+    await durAct.onTouchTap({ action: durDial, payload: { settings: {} } } as any);
+    conn.applyPlayback({ ...conn.state.snapshot!.playback, presetDurationSec: 55 });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(durDial._feedbacks.at(-1)).toMatchObject({ value: "55s" });
+  });
+
+  it("manifest disables automatic states on preset-select and SelectPresetAction clears hidden/empty titles", async () => {
+    const manifestPath = path.resolve(
+      __dirname,
+      "..",
+      "com.acidscope.streamdeck.sdPlugin",
+      "manifest.json",
+    );
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+      Actions: Array<{ UUID: string; DisableAutomaticStates?: boolean }>;
+    };
+    const selectManifest = manifest.Actions.find((a) => a.UUID === "com.acidscope.streamdeck.preset-select");
+    expect(selectManifest?.DisableAutomaticStates).toBe(true);
+
+    const conn = makeFakeConnection(makeSnapshot());
+    const selectAction = new SelectPresetAction(conn, { sendToPI: () => {}, logError: () => {} });
+    const selectKey = createMockAction("k-sel-title");
+    await selectAction.onWillAppear({
+      action: selectKey,
+      payload: { settings: { presetId: "acid-plasma-vortex", presetTitle: "Acid Plasma Vortex", showTitle: true } },
+    } as any);
+    expect(selectKey._titles.at(-1)).toContain("Acid");
+
+    await selectAction.onDidReceiveSettings({
+      action: selectKey,
+      payload: { settings: { presetId: "acid-plasma-vortex", presetTitle: "Acid Plasma Vortex", showTitle: false } },
+    } as any);
+    expect(selectKey._titles.at(-1)).toBe("");
+
+    await selectAction.onDidReceiveSettings({
+      action: selectKey,
+      payload: { settings: { presetId: "", presetTitle: "", showTitle: true } },
+    } as any);
+    expect(selectKey._titles.at(-1)).toBe("");
   });
 });

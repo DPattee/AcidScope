@@ -4,6 +4,7 @@ import {
   type DialRotateEvent,
   type KeyDownEvent,
   type TouchTapEvent,
+  type WillDisappearEvent,
 } from "@elgato/streamdeck";
 import type { ConnectionManager, ConnectionState } from "../api/connection-manager.js";
 import { ACTION_UUIDS, type DialSettings } from "../settings.js";
@@ -21,8 +22,10 @@ const FLUSH_DEBOUNCE_MS = 60;
 export class BeatSensitivityDialAction extends AcidScopeAction<DialSettings> {
   private optimisticValue: number | null = null;
   private pendingValue: number | null = null;
+  private pendingAction: ActionInstance<DialSettings> | null = null;
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private flushInFlight = false;
+  private flushPromise: Promise<void> | null = null;
   private readonly flushDebounceMs: number;
 
   constructor(
@@ -31,6 +34,16 @@ export class BeatSensitivityDialAction extends AcidScopeAction<DialSettings> {
   ) {
     super(connection, options);
     this.flushDebounceMs = options.flushDebounceMs ?? FLUSH_DEBOUNCE_MS;
+  }
+
+  override async onWillDisappear(ev: WillDisappearEvent<DialSettings>): Promise<void> {
+    await super.onWillDisappear(ev);
+    if (this.instances.size === 0) {
+      this.cancelScheduledFlush();
+      if (!this.flushInFlight) {
+        this.optimisticValue = null;
+      }
+    }
   }
 
   override async onDialRotate(ev: DialRotateEvent<DialSettings>): Promise<void> {
@@ -45,26 +58,16 @@ export class BeatSensitivityDialAction extends AcidScopeAction<DialSettings> {
 
   override async onDialDown(ev: DialDownEvent<DialSettings>): Promise<void> {
     this.optimisticValue = DEFAULT_VALUE;
-    this.cancelScheduledFlush();
     await this.renderAll();
-    await this.runCommand(ev.action, async () => {
-      const playback = await this.connection.client.patchPlayback({ beatSensitivity: DEFAULT_VALUE });
-      this.optimisticValue = null;
-      this.connection.applyPlayback(playback);
-    });
+    await this.enqueueImmediateFlush(ev.action, DEFAULT_VALUE);
   }
 
   override async onTouchTap(ev: TouchTapEvent<DialSettings>): Promise<void> {
     const settings = this.getSettingsFor(ev.action.id, ev.payload.settings);
     if (settings.touchAction === "reset") {
       this.optimisticValue = DEFAULT_VALUE;
-      this.cancelScheduledFlush();
       await this.renderAll();
-      await this.runCommand(ev.action, async () => {
-        const playback = await this.connection.client.patchPlayback({ beatSensitivity: DEFAULT_VALUE });
-        this.optimisticValue = null;
-        this.connection.applyPlayback(playback);
-      });
+      await this.enqueueImmediateFlush(ev.action, DEFAULT_VALUE);
       return;
     }
 
@@ -85,11 +88,7 @@ export class BeatSensitivityDialAction extends AcidScopeAction<DialSettings> {
 
     this.optimisticValue = next;
     await this.renderAll();
-    await this.runCommand(ev.action, async () => {
-      const playback = await this.connection.client.patchPlayback({ beatSensitivity: next });
-      this.optimisticValue = null;
-      this.connection.applyPlayback(playback);
-    });
+    await this.enqueueImmediateFlush(ev.action, next);
   }
 
   protected override async syncInstance(
@@ -144,17 +143,29 @@ export class BeatSensitivityDialAction extends AcidScopeAction<DialSettings> {
 
   private scheduleFlush(action: ActionInstance<DialSettings>, value: number): void {
     this.pendingValue = value;
+    this.pendingAction = action;
     if (this.flushTimer) {
       return;
     }
     this.flushTimer = setTimeout(() => {
       this.flushTimer = null;
-      void this.flushPending(action);
+      void this.flushPending(this.pendingAction ?? action);
     }, this.flushDebounceMs);
+  }
+
+  private async enqueueImmediateFlush(action: ActionInstance<DialSettings>, value: number): Promise<void> {
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    this.pendingValue = value;
+    this.pendingAction = action;
+    await this.flushPending(action);
   }
 
   private cancelScheduledFlush(): void {
     this.pendingValue = null;
+    this.pendingAction = null;
     if (this.flushTimer) {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
@@ -162,29 +173,42 @@ export class BeatSensitivityDialAction extends AcidScopeAction<DialSettings> {
   }
 
   private async flushPending(action: ActionInstance<DialSettings>): Promise<void> {
-    if (this.flushInFlight || this.pendingValue === null) {
+    if (this.flushInFlight) {
+      await this.flushPromise;
+      if (this.pendingValue !== null && !this.flushInFlight) {
+        await this.flushPending(this.pendingAction ?? action);
+      }
       return;
     }
-    const valueToSend = this.pendingValue;
-    this.pendingValue = null;
-    this.flushInFlight = true;
-    try {
-      const ok = await this.runCommand(action, async () => {
-        const playback = await this.connection.client.patchPlayback({ beatSensitivity: valueToSend });
-        if (this.pendingValue === null) {
-          this.optimisticValue = null;
-        }
-        this.connection.applyPlayback(playback);
-      });
-      if (!ok && this.pendingValue === null) {
-        this.optimisticValue = null;
-        await this.renderAll();
-      }
-    } finally {
-      this.flushInFlight = false;
-      if (this.pendingValue !== null) {
-        void this.flushPending(action);
-      }
+    if (this.pendingValue === null) {
+      return;
     }
+    this.flushInFlight = true;
+    const run = (async () => {
+      try {
+        while (this.pendingValue !== null) {
+          const valueToSend = this.pendingValue;
+          const targetAction = this.pendingAction ?? action;
+          this.pendingValue = null;
+          this.pendingAction = null;
+          const ok = await this.runCommand(targetAction, async () => {
+            const playback = await this.connection.client.patchPlayback({ beatSensitivity: valueToSend });
+            if (this.pendingValue === null) {
+              this.optimisticValue = null;
+            }
+            this.connection.applyPlayback(playback);
+          });
+          if (!ok && this.pendingValue === null) {
+            this.optimisticValue = null;
+            await this.renderAll();
+          }
+        }
+      } finally {
+        this.flushInFlight = false;
+        this.flushPromise = null;
+      }
+    })();
+    this.flushPromise = run;
+    await run;
   }
 }

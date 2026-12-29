@@ -35,6 +35,16 @@ describe("ConnectionManager", () => {
       const chunks: Buffer[] = [];
       req.on("data", (c: Buffer) => chunks.push(c));
       req.on("end", () => {
+        if (req.method === "GET" && req.url === "/api/v1/state") {
+          if (req.headers.authorization === `Bearer ${options.localToken}` || req.headers.authorization === `Bearer ${options.pairedToken}`) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify(makeSnapshot()));
+            return;
+          }
+          res.writeHead(401, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "Unauthorized" }));
+          return;
+        }
         if (req.method === "POST" && req.url === "/api/v1/auth/pair") {
           const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { pin: string };
           if (body.pin === options.pin) {
@@ -156,5 +166,85 @@ describe("ConnectionManager", () => {
 
     await waitFor(() => manager.state.status === "connected" && manager.state.authSource === "paired");
     expect(manager.state.serverName).toBe("Studio Mac — AcidScope");
+  });
+
+  it("retries missing local.token on loopback and connects automatically once created", async () => {
+    const mock = await startMockServer({
+      localToken: "delayed-local-token",
+      pairedToken: "paired-token",
+      pin: "123456",
+    });
+
+    let token: string | null = null;
+    const manager = new ConnectionManager({
+      saveGlobalSettings: async () => {},
+      readLocalTokenFn: async () => token,
+      localTokenRetryIntervalMs: 30,
+      wsOptions: { pingIntervalMs: 0, initialReconnectDelayMs: 25, maxReconnectDelayMs: 50, jitterRatio: 0 },
+    });
+    cleanups.push(() => manager.disconnect());
+
+    await manager.initialize({ host: mock.hostUrl });
+    expect(manager.state.status).toBe("unauthorized");
+
+    token = "delayed-local-token";
+    await waitFor(() => manager.state.status === "connected" && manager.state.authSource === "local-file");
+    expect(manager.state.snapshot).not.toBeNull();
+  });
+
+  it("starts WebSocket when lazy REST getToken discovers a local token while disconnected", async () => {
+    const mock = await startMockServer({
+      localToken: "lazy-local-token",
+      pairedToken: "paired-token",
+      pin: "123456",
+    });
+
+    let token: string | null = null;
+    const manager = new ConnectionManager({
+      saveGlobalSettings: async () => {},
+      readLocalTokenFn: async () => token,
+      localTokenRetryIntervalMs: 0,
+      wsOptions: { pingIntervalMs: 0, initialReconnectDelayMs: 25, maxReconnectDelayMs: 50, jitterRatio: 0 },
+    });
+    cleanups.push(() => manager.disconnect());
+
+    await manager.initialize({ host: mock.hostUrl });
+    expect(manager.state.status).toBe("unauthorized");
+
+    token = "lazy-local-token";
+    const snapshot = await manager.client.getState();
+    expect(snapshot.serverId).toBe("server-123");
+
+    await waitFor(() => manager.state.status === "connected" && manager.state.authSource === "local-file");
+  });
+
+  it("clears stale serverName and serverId when switching to a different host", async () => {
+    const mock = await startMockServer({
+      localToken: "local-token",
+      pairedToken: "paired-token",
+      pin: "123456",
+    });
+
+    const manager = new ConnectionManager({
+      saveGlobalSettings: async () => {},
+      readLocalTokenFn: async () => null,
+      localTokenRetryIntervalMs: 0,
+      wsOptions: { pingIntervalMs: 0 },
+    });
+    cleanups.push(() => manager.disconnect());
+
+    await manager.initialize({
+      host: mock.hostUrl,
+      token: "paired-token",
+      serverId: "old-server-id",
+      serverName: "Old Studio Mac",
+    });
+    expect(manager.state.serverName).toBe("Old Studio Mac");
+    expect(manager.state.serverId).toBe("old-server-id");
+
+    await manager.saveConnectionSettings("http://192.168.1.99:8765");
+    expect(manager.state.serverName).toBeUndefined();
+    expect(manager.state.serverId).toBeUndefined();
+    expect(manager.state.snapshot).toBeNull();
   });
 });

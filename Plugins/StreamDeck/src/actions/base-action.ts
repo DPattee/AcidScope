@@ -2,6 +2,8 @@ import streamDeck, {
   type DialAction,
   type DidReceiveSettingsEvent,
   type KeyAction,
+  type PropertyInspectorDidAppearEvent,
+  type PropertyInspectorDidDisappearEvent,
   type SendToPluginEvent,
   SingletonAction,
   type WillAppearEvent,
@@ -39,6 +41,7 @@ export abstract class AcidScopeAction<
 
   protected readonly instances = new Map<string, ActionInstance<TSettings>>();
   protected readonly instanceSettings = new Map<string, TSettings>();
+  private readonly activePIContexts = new Set<string>();
   private unsubscribeConnection: (() => void) | null = null;
 
   constructor(connection: ConnectionManager, options: BaseActionOptions = {}) {
@@ -58,10 +61,7 @@ export abstract class AcidScopeAction<
   override async onWillDisappear(ev: WillDisappearEvent<TSettings>): Promise<void> {
     this.instances.delete(ev.action.id);
     this.instanceSettings.delete(ev.action.id);
-    if (this.instances.size === 0 && this.unsubscribeConnection) {
-      this.unsubscribeConnection();
-      this.unsubscribeConnection = null;
-    }
+    this.maybeUnsubscribe();
   }
 
   override async onDidReceiveSettings(ev: DidReceiveSettingsEvent<TSettings>): Promise<void> {
@@ -70,11 +70,26 @@ export abstract class AcidScopeAction<
     await this.syncInstance(ev.action, this.connection.state, "settings");
   }
 
-  override async onPropertyInspectorDidAppear(): Promise<void> {
+  override async onPropertyInspectorDidAppear(ev: PropertyInspectorDidAppearEvent<TSettings>): Promise<void> {
+    if (ev?.action?.id) {
+      this.activePIContexts.add(ev.action.id);
+    }
+    this.ensureSubscribed();
     await this.sendStatusToPI();
   }
 
+  override async onPropertyInspectorDidDisappear(ev: PropertyInspectorDidDisappearEvent<TSettings>): Promise<void> {
+    if (ev?.action?.id) {
+      this.activePIContexts.delete(ev.action.id);
+    }
+    this.maybeUnsubscribe();
+  }
+
   override async onSendToPlugin(ev: SendToPluginEvent<JsonValue, TSettings>): Promise<void> {
+    if (ev?.action?.id) {
+      this.activePIContexts.add(ev.action.id);
+      this.ensureSubscribed();
+    }
     const payload = ev.payload;
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
       return;
@@ -126,6 +141,10 @@ export abstract class AcidScopeAction<
     return this.instanceSettings.get(actionId) ?? fallback ?? ({} as TSettings);
   }
 
+  protected handlesReason(reason: StateChangeReason): boolean {
+    return reason !== "metrics" && reason !== "playlists";
+  }
+
   protected abstract syncInstance(
     action: ActionInstance<TSettings>,
     state: ConnectionState,
@@ -137,14 +156,33 @@ export abstract class AcidScopeAction<
     reason: StateChangeReason,
   ): Promise<void> {
     const tasks: Promise<void>[] = [];
-    for (const action of this.instances.values()) {
+    if (
+      this.activePIContexts.size > 0 &&
+      (reason === "status" || reason === "snapshot" || reason === "preset" || reason === "video" || reason === "settings")
+    ) {
       tasks.push(
-        this.syncInstance(action, state, reason).catch((error) => {
-          this.logError(`Sync failed: ${error instanceof Error ? error.message : String(error)}`);
+        this.sendStatusToPI().catch((error) => {
+          this.logError(`PI status push failed: ${error instanceof Error ? error.message : String(error)}`);
         }),
       );
     }
+    if (this.handlesReason(reason)) {
+      for (const action of this.instances.values()) {
+        tasks.push(
+          this.syncInstance(action, state, reason).catch((error) => {
+            this.logError(`Sync failed: ${error instanceof Error ? error.message : String(error)}`);
+          }),
+        );
+      }
+    }
     await Promise.all(tasks);
+  }
+
+  private maybeUnsubscribe(): void {
+    if (this.instances.size === 0 && this.activePIContexts.size === 0 && this.unsubscribeConnection) {
+      this.unsubscribeConnection();
+      this.unsubscribeConnection = null;
+    }
   }
 
   private ensureSubscribed(): void {
@@ -226,7 +264,6 @@ export abstract class AcidScopeAction<
         ok: true,
         message: `Paired with ${result.serverName}.`,
       });
-      await this.handleFetchLibrary();
     } catch (error) {
       await this.sendToPI({
         event: "pairResult",

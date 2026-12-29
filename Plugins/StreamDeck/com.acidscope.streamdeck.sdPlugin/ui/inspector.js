@@ -11,6 +11,9 @@
   let actionSettings = {};
   let globalSettings = {};
   let library = { presets: [], playlists: [], tags: [] };
+  let lastConnectionStatus = "";
+  let libraryLoaded = false;
+  let presetSearchQuery = "";
 
   const el = (id) => document.getElementById(id);
 
@@ -202,6 +205,7 @@
       const filterInput = document.createElement("input");
       filterInput.type = "text";
       filterInput.placeholder = "Filter presets…";
+      filterInput.value = presetSearchQuery;
 
       const presetSelect = document.createElement("select");
       const manualInput = document.createElement("input");
@@ -232,8 +236,11 @@
         }
       }
 
-      populatePresets("");
-      filterInput.addEventListener("input", () => populatePresets(filterInput.value));
+      populatePresets(presetSearchQuery);
+      filterInput.addEventListener("input", () => {
+        presetSearchQuery = filterInput.value;
+        populatePresets(filterInput.value);
+      });
       presetSelect.addEventListener("change", () => {
         const selected = presetSelect.selectedOptions[0];
         const id = presetSelect.value;
@@ -242,7 +249,10 @@
         saveActionSettings({ presetId: id, presetTitle: title });
       });
       manualInput.addEventListener("change", () => {
-        saveActionSettings({ presetId: manualInput.value.trim() });
+        const value = manualInput.value.trim();
+        const matched = library.presets.find((p) => p.id === value || p.slug === value);
+        presetSelect.value = matched ? matched.id : "";
+        saveActionSettings({ presetId: value, presetTitle: matched ? matched.title : "" });
       });
 
       container.appendChild(makeField("Search Presets", filterInput));
@@ -409,12 +419,18 @@
   function handlePluginMessage(payload) {
     if (!payload || typeof payload !== "object") return;
     switch (payload.event) {
-      case "status":
+      case "status": {
+        const prevStatus = lastConnectionStatus;
+        lastConnectionStatus = payload.status || "disconnected";
         updateConnectionUI(payload);
-        if (payload.status === "connected" && needsLibrary()) {
+        if (lastConnectionStatus !== "connected") {
+          libraryLoaded = false;
+        } else if (needsLibrary() && (!libraryLoaded || prevStatus !== "connected")) {
+          libraryLoaded = true;
           sendToPlugin({ cmd: "fetchLibrary" });
         }
         break;
+      }
       case "notice":
         showNotice(payload.message, payload.level || "info");
         break;
@@ -433,6 +449,7 @@
         renderActionFields();
         break;
       case "libraryError":
+        libraryLoaded = false;
         showNotice(payload.message, "error");
         break;
       default:
@@ -475,9 +492,6 @@
       websocket.send(JSON.stringify({ event: inRegisterEvent, uuid: inPropertyInspectorUUID }));
       sendToSD("getGlobalSettings", {});
       sendToPlugin({ cmd: "getStatus" });
-      if (needsLibrary()) {
-        sendToPlugin({ cmd: "fetchLibrary" });
-      }
     });
 
     websocket.addEventListener("message", (evt) => {

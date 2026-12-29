@@ -82,14 +82,7 @@ export class AcidScopeWebSocketClient {
     const ws = this.socket;
     this.socket = null;
     if (ws) {
-      ws.removeAllListeners();
-      try {
-        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
-          ws.close(1000, "Client disconnecting");
-        }
-      } catch {
-        // Ignore close races on torn-down sockets.
-      }
+      this.disposeSocket(ws, "close");
     }
     this.emitStatus("disconnected");
   }
@@ -111,12 +104,7 @@ export class AcidScopeWebSocketClient {
     if (this.socket) {
       const old = this.socket;
       this.socket = null;
-      old.removeAllListeners();
-      try {
-        old.terminate();
-      } catch {
-        // Ignore.
-      }
+      this.disposeSocket(old, "terminate");
     }
 
     let wsUrl: string;
@@ -174,7 +162,7 @@ export class AcidScopeWebSocketClient {
       res.resume();
       this.stopHeartbeat();
       this.socket = null;
-      ws.removeAllListeners();
+      this.disposeSocket(ws, "terminate");
 
       if (status === 401 || status === 403) {
         sawUnexpectedAuthError = true;
@@ -272,6 +260,21 @@ export class AcidScopeWebSocketClient {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
+    }
+  }
+
+  private disposeSocket(ws: WebSocket, mode: "close" | "terminate"): void {
+    ws.removeAllListeners();
+    // `ws` emits 'error' on nextTick via abortHandshake() when closing/terminating a CONNECTING socket.
+    ws.on("error", () => {});
+    try {
+      if (mode === "terminate") {
+        ws.terminate();
+      } else if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+        ws.close(1000, "Client disconnecting");
+      }
+    } catch {
+      // Ignore close/terminate races on torn-down sockets.
     }
   }
 

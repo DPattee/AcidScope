@@ -17,10 +17,12 @@ const PRESET_CHANGE_FETCH_DELAY_MS = 350;
 @action({ UUID: ACTION_UUIDS.nowPlaying })
 export class NowPlayingAction extends AcidScopeAction<NowPlayingSettings> {
   private readonly timers = new Map<string, ReturnType<typeof setInterval>>();
+  private readonly timerIntervals = new Map<string, number>();
   private readonly delayTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly lastThumbnails = new Map<string, string | null>();
+  private readonly lastPresetIds = new Map<string, string | null>();
+  private readonly lastOutputActive = new Map<string, boolean>();
   private readonly inFlightFetches = new Set<string>();
-  private lastPresetId: string | null = null;
 
   constructor(connection: ConnectionManager, options: BaseActionOptions = {}) {
     super(connection, options);
@@ -29,7 +31,20 @@ export class NowPlayingAction extends AcidScopeAction<NowPlayingSettings> {
   override async onWillDisappear(ev: WillDisappearEvent<NowPlayingSettings>): Promise<void> {
     this.stopTimers(ev.action.id);
     this.lastThumbnails.delete(ev.action.id);
+    this.lastPresetIds.delete(ev.action.id);
+    this.lastOutputActive.delete(ev.action.id);
     await super.onWillDisappear(ev);
+  }
+
+  protected override handlesReason(reason: StateChangeReason): boolean {
+    return (
+      reason === "status" ||
+      reason === "snapshot" ||
+      reason === "preset" ||
+      reason === "playback" ||
+      reason === "video" ||
+      reason === "settings"
+    );
   }
 
   override async onKeyDown(ev: KeyDownEvent<NowPlayingSettings>): Promise<void> {
@@ -68,18 +83,34 @@ export class NowPlayingAction extends AcidScopeAction<NowPlayingSettings> {
     const showThumbnail = settings.showThumbnail !== false;
     const connected = state.status === "connected" && state.snapshot !== null;
     const presetId = state.snapshot?.currentPreset?.id ?? null;
+    const prevPresetId = this.lastPresetIds.get(action.id) ?? null;
+    const outputActive = Boolean(
+      state.snapshot && (state.snapshot.video.local.enabled || state.snapshot.video.ndi.enabled),
+    );
+    const hadOutputState = this.lastOutputActive.has(action.id);
+    const prevOutputActive = this.lastOutputActive.get(action.id) ?? false;
 
-    if (showThumbnail && connected) {
-      if (reason === "preset" || (this.lastPresetId !== null && presetId && presetId !== this.lastPresetId)) {
+    if (!showThumbnail) {
+      this.lastThumbnails.delete(action.id);
+      const delay = this.delayTimers.get(action.id);
+      if (delay) {
+        clearTimeout(delay);
+        this.delayTimers.delete(action.id);
+      }
+    } else if (connected) {
+      const presetChanged =
+        reason === "preset" || (prevPresetId !== null && presetId !== null && presetId !== prevPresetId);
+      const outputJustStarted = hadOutputState && outputActive && !prevOutputActive;
+      const hasThumbnail = Boolean(this.lastThumbnails.get(action.id));
+      if (presetChanged || (outputJustStarted && !hasThumbnail)) {
         this.scheduleDelayedFetch(action);
-      } else if (!this.lastThumbnails.has(action.id)) {
+      } else if (!hasThumbnail && (outputActive || !this.lastThumbnails.has(action.id))) {
         void this.fetchThumbnail(action);
       }
-    } else if (!showThumbnail) {
-      this.lastThumbnails.set(action.id, null);
     }
 
-    this.lastPresetId = presetId;
+    this.lastPresetIds.set(action.id, presetId);
+    this.lastOutputActive.set(action.id, outputActive);
     this.configurePollingTimer(action, state, settings);
     await this.renderKey(action, state, showThumbnail ? this.lastThumbnails.get(action.id) : null);
   }
@@ -89,8 +120,6 @@ export class NowPlayingAction extends AcidScopeAction<NowPlayingSettings> {
     state: ConnectionState,
     settings: NowPlayingSettings,
   ): void {
-    this.stopInterval(action.id);
-
     const rawInterval = settings.refreshIntervalMs;
     const intervalMs = rawInterval === 0
       ? 0
@@ -107,13 +136,20 @@ export class NowPlayingAction extends AcidScopeAction<NowPlayingSettings> {
       !snap.playback.isPaused;
 
     if (!shouldPoll) {
+      this.stopInterval(action.id);
       return;
     }
 
+    if (this.timers.has(action.id) && this.timerIntervals.get(action.id) === intervalMs) {
+      return;
+    }
+
+    this.stopInterval(action.id);
     const timer = setInterval(() => {
       void this.fetchThumbnail(action);
     }, intervalMs);
     this.timers.set(action.id, timer);
+    this.timerIntervals.set(action.id, intervalMs);
   }
 
   private scheduleDelayedFetch(action: ActionInstance<NowPlayingSettings>): void {
@@ -151,6 +187,9 @@ export class NowPlayingAction extends AcidScopeAction<NowPlayingSettings> {
       await this.renderKey(action, this.connection.state, base64);
     } catch (error) {
       if (error instanceof AcidScopeApiError && error.isNoFrame) {
+        if (!this.instances.has(action.id)) {
+          return;
+        }
         this.lastThumbnails.set(action.id, null);
         await this.renderKey(action, this.connection.state, null);
       }
@@ -199,6 +238,7 @@ export class NowPlayingAction extends AcidScopeAction<NowPlayingSettings> {
       clearInterval(existing);
       this.timers.delete(actionId);
     }
+    this.timerIntervals.delete(actionId);
   }
 
   private stopTimers(actionId: string): void {

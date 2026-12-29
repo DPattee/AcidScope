@@ -82,6 +82,7 @@
       "Controllers": [
         "Keypad"
       ],
+      "DisableAutomaticStates": true,
       "States": [
         {
           "Image": "imgs/actions/preset-select/off",

@@ -1,6 +1,6 @@
 import { action, type KeyDownEvent } from "@elgato/streamdeck";
 import type { JsonObject } from "@elgato/utils";
-import type { ConnectionState } from "../api/connection-manager.js";
+import type { ConnectionState, StateChangeReason } from "../api/connection-manager.js";
 import { ACTION_UUIDS } from "../settings.js";
 import { renderNdiBadgeSvg } from "../utils/svg-renderer.js";
 import { AcidScopeAction, type ActionInstance } from "./base-action.js";
@@ -15,6 +15,16 @@ export class ToggleNdiOutputAction extends AcidScopeAction<JsonObject> {
         : await this.connection.client.startVisualizer({ ndi: true });
       this.connection.applySnapshot(next);
     });
+  }
+
+  protected override handlesReason(reason: StateChangeReason): boolean {
+    return (
+      reason === "status" ||
+      reason === "snapshot" ||
+      reason === "video" ||
+      reason === "metrics" ||
+      reason === "settings"
+    );
   }
 
   protected override async syncInstance(

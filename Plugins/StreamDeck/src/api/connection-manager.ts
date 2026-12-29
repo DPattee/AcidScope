@@ -49,6 +49,7 @@ export type StateListener = (state: ConnectionState, reason: StateChangeReason) 
 export interface ConnectionManagerOptions {
   saveGlobalSettings: (settings: GlobalSettings) => Promise<void>;
   readLocalTokenFn?: () => Promise<string | null>;
+  localTokenRetryIntervalMs?: number;
   fetchImpl?: typeof fetch;
   logger?: {
     debug(msg: string): void;
@@ -68,6 +69,7 @@ export interface ConnectionManagerOptions {
 export class ConnectionManager {
   private readonly saveGlobalSettings: (settings: GlobalSettings) => Promise<void>;
   private readonly readLocalTokenFn: () => Promise<string | null>;
+  private readonly localTokenRetryIntervalMs: number;
   private readonly fetchImpl?: typeof fetch;
   private readonly logger?: ConnectionManagerOptions["logger"];
   private readonly wsOptions: NonNullable<ConnectionManagerOptions["wsOptions"]>;
@@ -77,6 +79,7 @@ export class ConnectionManager {
   private authSource: AuthSource = "none";
   private retriedLocalTokenOn401 = false;
   private started = false;
+  private localTokenRetryTimer: ReturnType<typeof setTimeout> | null = null;
 
   private wsClient: AcidScopeWebSocketClient | null = null;
   private restClient: AcidScopeRestClient;
@@ -94,6 +97,7 @@ export class ConnectionManager {
   constructor(options: ConnectionManagerOptions) {
     this.saveGlobalSettings = options.saveGlobalSettings;
     this.readLocalTokenFn = options.readLocalTokenFn ?? (() => readLocalToken());
+    this.localTokenRetryIntervalMs = options.localTokenRetryIntervalMs ?? 2000;
     this.fetchImpl = options.fetchImpl;
     this.logger = options.logger;
     this.wsOptions = options.wsOptions ?? {};
@@ -153,10 +157,16 @@ export class ConnectionManager {
 
     const nextHost = this.host;
     const nextToken = this.globalSettings.token ?? "";
-    this.serverName = this.globalSettings.serverName ?? this.serverName;
-    this.serverId = this.globalSettings.serverId ?? this.serverId;
+    const hostChanged = prevHost !== nextHost;
+    if (hostChanged) {
+      this.serverName = this.globalSettings.serverName;
+      this.serverId = this.globalSettings.serverId;
+    } else {
+      this.serverName = this.globalSettings.serverName ?? this.serverName;
+      this.serverId = this.globalSettings.serverId ?? this.serverId;
+    }
 
-    const changed = prevHost !== nextHost || prevToken !== nextToken;
+    const changed = hostChanged || prevToken !== nextToken;
     if (changed || !this.restClient) {
       this.restClient = this.createRestClient(nextHost);
     }
@@ -250,6 +260,7 @@ export class ConnectionManager {
 
   async reconnect(): Promise<void> {
     const gen = ++this.generation;
+    this.clearLocalTokenRetryTimer();
     this.teardownSocket();
     this.retriedLocalTokenOn401 = false;
 
@@ -265,11 +276,15 @@ export class ConnectionManager {
     this.authSource = source;
 
     if (!token) {
+      const loopback = isLoopbackHost(host);
       this.status = "unauthorized";
-      this.lastError = isLoopbackHost(host)
+      this.lastError = loopback
         ? "No local token found. Start AcidScope or pair with a 6-digit PIN."
         : "Not paired. Enter the 6-digit PIN shown in AcidScope.";
       this.notify("status");
+      if (loopback && this.started && this.localTokenRetryIntervalMs > 0) {
+        this.scheduleLocalTokenRetry(gen);
+      }
       return;
     }
 
@@ -299,6 +314,7 @@ export class ConnectionManager {
   disconnect(): void {
     this.generation += 1;
     this.started = false;
+    this.clearLocalTokenRetryTimer();
     this.teardownSocket();
     this.status = "disconnected";
     this.notify("status");
@@ -336,17 +352,22 @@ export class ConnectionManager {
     wsStatus: WSConnectionStatus,
     detail?: string,
   ): Promise<void> {
-    if (wsStatus === "unauthorized" && this.authSource === "local-file" && !this.retriedLocalTokenOn401) {
-      this.retriedLocalTokenOn401 = true;
-      const freshToken = await this.readLocalTokenFn();
-      if (gen !== this.generation) {
-        return;
+    if (wsStatus === "unauthorized" && this.authSource === "local-file") {
+      if (!this.retriedLocalTokenOn401) {
+        this.retriedLocalTokenOn401 = true;
+        const freshToken = await this.readLocalTokenFn();
+        if (gen !== this.generation) {
+          return;
+        }
+        if (freshToken && freshToken !== this.resolvedToken) {
+          this.logger?.info("Reloaded rotated local AcidScope auth token.");
+          this.resolvedToken = freshToken;
+          this.wsClient?.updateConfig(this.host, freshToken);
+          return;
+        }
       }
-      if (freshToken && freshToken !== this.resolvedToken) {
-        this.logger?.info("Reloaded rotated local AcidScope auth token.");
-        this.resolvedToken = freshToken;
-        this.wsClient?.updateConfig(this.host, freshToken);
-        return;
+      if (this.started && this.localTokenRetryIntervalMs > 0) {
+        this.scheduleLocalTokenRetry(gen);
       }
     }
 
@@ -461,12 +482,62 @@ export class ConnectionManager {
         const resolved = await this.resolveToken(this.host);
         this.resolvedToken = resolved.token;
         this.authSource = resolved.source;
+        if (resolved.token && this.started && !this.wsClient) {
+          void this.reconnect();
+        }
         return resolved.token;
       },
     });
   }
 
+  private scheduleLocalTokenRetry(gen: number): void {
+    if (!this.started || gen !== this.generation || this.localTokenRetryIntervalMs <= 0) {
+      return;
+    }
+    this.clearLocalTokenRetryTimer();
+    this.localTokenRetryTimer = setTimeout(() => {
+      this.localTokenRetryTimer = null;
+      void this.pollForLocalToken(gen);
+    }, this.localTokenRetryIntervalMs);
+  }
+
+  private async pollForLocalToken(gen: number): Promise<void> {
+    if (!this.started || gen !== this.generation) {
+      return;
+    }
+    if (!isLoopbackHost(this.host) || this.globalSettings.token?.trim()) {
+      return;
+    }
+    if (this.wsClient && this.wsClient.status !== "unauthorized") {
+      return;
+    }
+    const freshToken = await this.readLocalTokenFn();
+    if (!this.started || gen !== this.generation) {
+      return;
+    }
+    if (!isLoopbackHost(this.host) || this.globalSettings.token?.trim()) {
+      return;
+    }
+    if (this.wsClient && this.wsClient.status !== "unauthorized") {
+      return;
+    }
+    if (freshToken && freshToken !== this.resolvedToken) {
+      this.logger?.info("Detected local AcidScope auth token; connecting.");
+      await this.reconnect();
+      return;
+    }
+    this.scheduleLocalTokenRetry(gen);
+  }
+
+  private clearLocalTokenRetryTimer(): void {
+    if (this.localTokenRetryTimer) {
+      clearTimeout(this.localTokenRetryTimer);
+      this.localTokenRetryTimer = null;
+    }
+  }
+
   private teardownSocket(): void {
+    this.clearLocalTokenRetryTimer();
     if (this.wsClient) {
       const ws = this.wsClient;
       this.wsClient = null;

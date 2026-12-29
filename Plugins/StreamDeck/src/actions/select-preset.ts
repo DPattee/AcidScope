@@ -35,6 +35,8 @@ export class SelectPresetAction extends AcidScopeAction<SelectPresetSettings> {
 
     if (settings.showTitle !== false && (settings.presetTitle || target)) {
       await action.setTitle(wrapKeyTitle(settings.presetTitle || target || "", 10, 2));
+    } else {
+      await action.setTitle("");
     }
   }
 }

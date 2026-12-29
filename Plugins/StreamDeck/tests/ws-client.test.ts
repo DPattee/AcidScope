@@ -170,4 +170,88 @@ describe("AcidScopeWebSocketClient", () => {
     await waitFor(() => connectedCount >= 2);
     expect(mock.getUpgradeAttempts()).toBeGreaterThanOrEqual(2);
   });
+
+  it("does not throw unhandled error when disconnecting or updating config while CONNECTING", async () => {
+    const server = http.createServer();
+    const wss = new WebSocketServer({ noServer: true });
+    // Intentionally stall upgrade handshake so client stays CONNECTING.
+    server.on("upgrade", () => {});
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const { port } = server.address() as AddressInfo;
+    cleanups.push(async () => {
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+
+    const uncaught: unknown[] = [];
+    const onUncaught = (err: unknown) => uncaught.push(err);
+    process.on("uncaughtException", onUncaught);
+    cleanups.push(() => {
+      process.off("uncaughtException", onUncaught);
+    });
+
+    const client = new AcidScopeWebSocketClient({
+      hostUrl: `http://127.0.0.1:${port}`,
+      token: "t1",
+      pingIntervalMs: 0,
+      initialReconnectDelayMs: 50,
+      maxReconnectDelayMs: 100,
+      jitterRatio: 0,
+    });
+    cleanups.push(() => client.disconnect());
+
+    client.connect();
+    expect(client.status).toBe("connecting");
+    client.updateConfig(`http://127.0.0.1:${port}`, "t2");
+    client.disconnect();
+    await new Promise((r) => setTimeout(r, 80));
+
+    expect(uncaught).toHaveLength(0);
+    expect(client.status).toBe("disconnected");
+  });
+
+  it("cleanly terminates socket on unexpected-response (401/500) without unhandled error", async () => {
+    const server = http.createServer();
+    let responseStatus = 401;
+    server.on("upgrade", (_req, socket) => {
+      socket.write(`HTTP/1.1 ${responseStatus} Error\r\nConnection: close\r\n\r\n`);
+      socket.end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const { port } = server.address() as AddressInfo;
+    cleanups.push(async () => {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+
+    const uncaught: unknown[] = [];
+    const onUncaught = (err: unknown) => uncaught.push(err);
+    process.on("uncaughtException", onUncaught);
+    cleanups.push(() => {
+      process.off("uncaughtException", onUncaught);
+    });
+
+    const statuses: WSConnectionStatus[] = [];
+    const client = new AcidScopeWebSocketClient({
+      hostUrl: `http://127.0.0.1:${port}`,
+      token: "bad",
+      pingIntervalMs: 0,
+      initialReconnectDelayMs: 25,
+      maxReconnectDelayMs: 50,
+      jitterRatio: 0,
+      onStatusChange: (status) => statuses.push(status),
+    });
+    cleanups.push(() => client.disconnect());
+
+    client.connect();
+    await waitFor(() => statuses.includes("unauthorized"));
+    responseStatus = 500;
+    client.reconnect();
+    await waitFor(() => statuses.includes("error"));
+    client.disconnect();
+    await new Promise((r) => setTimeout(r, 80));
+
+    expect(uncaught).toHaveLength(0);
+  });
 });
