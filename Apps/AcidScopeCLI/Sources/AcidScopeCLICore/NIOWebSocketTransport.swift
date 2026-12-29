@@ -74,14 +74,16 @@ public struct NIOWebSocketTransport: AcidScopeWebSocketTransport {
         do {
             channel = try await bootstrap.connect(host: host, port: port).get()
         } catch {
+            let wsError = AcidScopeWebSocketError.connectionFailed(String(describing: error))
+            upgradePromise.fail(wsError)
             capturedContinuation.finish()
             try? await group.shutdownGracefully()
-            throw AcidScopeWebSocketError.connectionFailed(String(describing: error))
+            throw wsError
         }
 
         do {
             var headers = HTTPHeaders()
-            headers.add(name: "Host", value: url.port.map { "\(host):\($0)" } ?? host)
+            headers.add(name: "Host", value: Self.makeHostHeader(host: host, port: url.port))
             if let bearerToken, !bearerToken.isEmpty {
                 headers.add(name: "Authorization", value: "Bearer \(bearerToken)")
             }
@@ -93,8 +95,14 @@ public struct NIOWebSocketTransport: AcidScopeWebSocketTransport {
             )
             channel.write(HTTPClientRequestPart.head(httpHead), promise: nil)
             try await channel.writeAndFlush(HTTPClientRequestPart.end(nil)).get()
+
+            let timeoutTask = channel.eventLoop.scheduleTask(in: .seconds(5)) {
+                upgradePromise.fail(AcidScopeWebSocketError.connectionFailed("WebSocket upgrade handshake timed out."))
+            }
+            defer { timeoutTask.cancel() }
             try await upgradePromise.futureResult.get()
         } catch {
+            upgradePromise.fail(error)
             try? await channel.close().get()
             capturedContinuation.finish()
             try? await group.shutdownGracefully()
@@ -104,12 +112,35 @@ public struct NIOWebSocketTransport: AcidScopeWebSocketTransport {
             throw AcidScopeWebSocketError.connectionFailed(String(describing: error))
         }
 
-        return NIOWebSocketConnection(
-            events: stream,
+        let closeState = NIOCloseState(
             channel: channel,
             group: group,
             continuation: capturedContinuation
         )
+        capturedContinuation.onTermination = { _ in
+            Task {
+                await closeState.close()
+            }
+        }
+
+        return NIOWebSocketConnection(
+            events: stream,
+            channel: channel,
+            closeState: closeState
+        )
+    }
+
+    static func makeHostHeader(host: String, port: Int?) -> String {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedHost: String
+        if trimmed.hasPrefix("["), trimmed.hasSuffix("]") {
+            normalizedHost = trimmed
+        } else if trimmed.contains(":") {
+            normalizedHost = "[\(trimmed)]"
+        } else {
+            normalizedHost = trimmed
+        }
+        return port.map { "\(normalizedHost):\($0)" } ?? normalizedHost
     }
 
     private static func makeWebSocketKey() -> String {
@@ -121,40 +152,21 @@ public struct NIOWebSocketTransport: AcidScopeWebSocketTransport {
     }
 }
 
-private final class NIOWebSocketConnection: AcidScopeWebSocketConnection, @unchecked Sendable {
-    let events: AsyncThrowingStream<WebSocketEvent, Error>
-
+private final class NIOCloseState: @unchecked Sendable {
     private let channel: Channel
     private let group: MultiThreadedEventLoopGroup
     private let continuation: AsyncThrowingStream<WebSocketEvent, Error>.Continuation
-    private let encoder = AcidScopeJSONCodec.makeEncoder()
     private let lock = NSLock()
     private var isClosed = false
 
     init(
-        events: AsyncThrowingStream<WebSocketEvent, Error>,
         channel: Channel,
         group: MultiThreadedEventLoopGroup,
         continuation: AsyncThrowingStream<WebSocketEvent, Error>.Continuation
     ) {
-        self.events = events
         self.channel = channel
         self.group = group
         self.continuation = continuation
-    }
-
-    func send(_ command: WebSocketCommand) async throws {
-        let data: Data
-        do {
-            data = try encoder.encode(command)
-        } catch {
-            throw AcidScopeWebSocketError.encodingFailed(String(describing: error))
-        }
-        var buffer = channel.allocator.buffer(capacity: data.count)
-        buffer.writeBytes(data)
-        let maskKey = WebSocketMaskingKey.random()
-        let frame = WebSocketFrame(fin: true, opcode: .text, maskKey: maskKey, data: buffer)
-        try await channel.writeAndFlush(frame).get()
     }
 
     func close() async {
@@ -179,6 +191,42 @@ private final class NIOWebSocketConnection: AcidScopeWebSocketConnection, @unche
         }
         continuation.finish()
         try? await group.shutdownGracefully()
+    }
+}
+
+private final class NIOWebSocketConnection: AcidScopeWebSocketConnection, @unchecked Sendable {
+    let events: AsyncThrowingStream<WebSocketEvent, Error>
+
+    private let channel: Channel
+    private let closeState: NIOCloseState
+    private let encoder = AcidScopeJSONCodec.makeEncoder()
+
+    init(
+        events: AsyncThrowingStream<WebSocketEvent, Error>,
+        channel: Channel,
+        closeState: NIOCloseState
+    ) {
+        self.events = events
+        self.channel = channel
+        self.closeState = closeState
+    }
+
+    func send(_ command: WebSocketCommand) async throws {
+        let data: Data
+        do {
+            data = try encoder.encode(command)
+        } catch {
+            throw AcidScopeWebSocketError.encodingFailed(String(describing: error))
+        }
+        var buffer = channel.allocator.buffer(capacity: data.count)
+        buffer.writeBytes(data)
+        let maskKey = WebSocketMaskingKey.random()
+        let frame = WebSocketFrame(fin: true, opcode: .text, maskKey: maskKey, data: buffer)
+        try await channel.writeAndFlush(frame).get()
+    }
+
+    func close() async {
+        await closeState.close()
     }
 }
 

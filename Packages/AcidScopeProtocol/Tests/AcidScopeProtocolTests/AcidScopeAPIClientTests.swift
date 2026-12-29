@@ -208,6 +208,17 @@ struct AcidScopeAPIClientTests {
         #expect(ipv6Host.baseURL?.absoluteString == "http://[::1]:9000")
     }
 
+    @Test func pairingURLBaseURLSupportsIPv6() throws {
+        let ipv6Pairing = AcidScopePairingURL(serverId: "srv-v6", host: "::1", port: 8765, pin: "123456")
+        #expect(ipv6Pairing.baseURL?.absoluteString == "http://[::1]:8765")
+
+        let bracketed = AcidScopePairingURL(serverId: "srv-v6", host: "[fe80::1]", port: 9000, pin: "123456")
+        #expect(bracketed.baseURL?.absoluteString == "http://[fe80::1]:9000")
+
+        let ipv4 = AcidScopePairingURL(serverId: "srv-v4", host: "192.168.1.10", port: 8765, pin: "123456")
+        #expect(ipv4.baseURL?.absoluteString == "http://192.168.1.10:8765")
+    }
+
     #if canImport(Darwin)
     @Test func webSocketTaskUsesWSAndBearerHeader() throws {
         let client = makeClient(token: "ws-token")
@@ -216,6 +227,52 @@ struct AcidScopeAPIClientTests {
         #expect(task.originalRequest?.url?.scheme == "ws")
         #expect(task.originalRequest?.url?.path == "/api/v1/ws")
         #expect(task.originalRequest?.value(forHTTPHeaderField: "Authorization") == "Bearer ws-token")
+    }
+
+    @Test func webSocketTerminationMappingHandlesCloseCodesAnd401() {
+        let dummyError = URLError(.networkConnectionLost)
+
+        let normal = URLSessionAcidScopeWebSocketConnection.mapTermination(
+            closeCode: .normalClosure,
+            closeReason: nil,
+            response: nil,
+            error: dummyError
+        )
+        #expect(normal == nil)
+
+        let goingAway = URLSessionAcidScopeWebSocketConnection.mapTermination(
+            closeCode: .goingAway,
+            closeReason: Data("bye".utf8),
+            response: nil,
+            error: dummyError
+        ) as? AcidScopeWebSocketError
+        #expect(goingAway == .connectionClosed(code: 1001, reason: "bye"))
+
+        let unauthResponse = HTTPURLResponse(
+            url: URL(string: "ws://127.0.0.1:8765/api/v1/ws")!,
+            statusCode: 401,
+            httpVersion: "HTTP/1.1",
+            headerFields: nil
+        )
+        let unauth = URLSessionAcidScopeWebSocketConnection.mapTermination(
+            closeCode: .invalid,
+            closeReason: nil,
+            response: unauthResponse,
+            error: dummyError
+        ) as? AcidScopeWebSocketError
+        #expect(unauth == .unauthorized)
+
+        let failed = URLSessionAcidScopeWebSocketConnection.mapTermination(
+            closeCode: .invalid,
+            closeReason: nil,
+            response: nil,
+            error: dummyError
+        ) as? AcidScopeWebSocketError
+        if case .connectionFailed = failed {
+            // expected
+        } else {
+            Issue.record("Expected .connectionFailed, got \(String(describing: failed))")
+        }
     }
     #endif
 

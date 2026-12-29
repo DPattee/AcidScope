@@ -45,9 +45,18 @@ public struct AcidScopePairingURL: Equatable, Sendable {
     }
 
     public var baseURL: URL? {
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedHost.isEmpty, port > 0 else { return nil }
+        var normalizedHost = trimmedHost
+        if normalizedHost.hasPrefix("["), normalizedHost.hasSuffix("]") {
+            normalizedHost = String(normalizedHost.dropFirst().dropLast())
+        }
+        if normalizedHost.contains(":") {
+            return URL(string: "http://[\(normalizedHost)]:\(port)")
+        }
         var components = URLComponents()
         components.scheme = "http"
-        components.host = host
+        components.host = normalizedHost
         components.port = Int(port)
         return components.url
     }

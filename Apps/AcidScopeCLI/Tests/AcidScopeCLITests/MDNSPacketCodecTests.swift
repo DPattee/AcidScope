@@ -142,4 +142,80 @@ struct MDNSPacketCodecTests {
 
         #expect(MDNSPacketCodec.decodeMessage(from: packet) == nil)
     }
+
+    @Test func handlesDottedInstanceNamesLinkLocalFilteringAndUnresolvedHosts() throws {
+        var packet = Data()
+        // Header: id=0, flags=0x8400, qd=0, an=1, ns=0, ar=3
+        appendUInt16(0, to: &packet)
+        appendUInt16(0x8400, to: &packet)
+        appendUInt16(0, to: &packet)
+        appendUInt16(1, to: &packet)
+        appendUInt16(0, to: &packet)
+        appendUInt16(3, to: &packet)
+
+        // PTR -> "Studio 2.0"._acidscope._tcp.local (single label with literal dot)
+        let serviceOffset = packet.count
+        appendName("_acidscope._tcp.local", to: &packet)
+        appendUInt16(MDNSRecord.RecordType.ptr.rawValue, to: &packet)
+        appendUInt16(0x0001, to: &packet)
+        appendUInt32(120, to: &packet)
+        let instanceLabel = "Studio 2.0"
+        let instanceOffset = packet.count + 2
+        var ptrRdata = Data()
+        ptrRdata.append(UInt8(instanceLabel.utf8.count))
+        ptrRdata.append(contentsOf: instanceLabel.utf8)
+        appendUInt16(0xC000 | UInt16(serviceOffset), to: &ptrRdata)
+        appendUInt16(UInt16(ptrRdata.count), to: &packet)
+        packet.append(ptrRdata)
+
+        // SRV -> studio2.local:8765
+        appendUInt16(0xC000 | UInt16(instanceOffset), to: &packet)
+        appendUInt16(MDNSRecord.RecordType.srv.rawValue, to: &packet)
+        appendUInt16(0x8001, to: &packet)
+        appendUInt32(120, to: &packet)
+        let targetOffset = packet.count + 2 + 6
+        var srvRdata = Data()
+        appendUInt16(0, to: &srvRdata)
+        appendUInt16(0, to: &srvRdata)
+        appendUInt16(8765, to: &srvRdata)
+        appendName("studio2.local", to: &srvRdata)
+        appendUInt16(UInt16(srvRdata.count), to: &packet)
+        packet.append(srvRdata)
+
+        // Link-local A (169.254.1.2) — must be ignored
+        appendUInt16(0xC000 | UInt16(targetOffset), to: &packet)
+        appendUInt16(MDNSRecord.RecordType.a.rawValue, to: &packet)
+        appendUInt16(0x8001, to: &packet)
+        appendUInt32(120, to: &packet)
+        appendUInt16(4, to: &packet)
+        packet.append(contentsOf: [169, 254, 1, 2])
+
+        // Link-local AAAA (fe80::1) — must be ignored
+        appendUInt16(0xC000 | UInt16(targetOffset), to: &packet)
+        appendUInt16(MDNSRecord.RecordType.aaaa.rawValue, to: &packet)
+        appendUInt16(0x8001, to: &packet)
+        appendUInt32(120, to: &packet)
+        appendUInt16(16, to: &packet)
+        packet.append(contentsOf: [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+
+        let message = try #require(MDNSPacketCodec.decodeMessage(from: packet))
+        // Follow-up query must encode "Studio 2.0" as a single label (escaped dot preserved).
+        let unresolved = MDNSPacketCodec.unresolvedInstances(from: [])
+        #expect(unresolved.isEmpty)
+        let followUpQuery = MDNSPacketCodec.encodeQuery(
+            serviceName: "Studio 2\\.0._acidscope._tcp.local.",
+            recordType: MDNSRecord.RecordType.srv.rawValue
+        )
+        let decodedQueryBytes = Array(followUpQuery)
+        // After 12-byte header, first label length must equal "Studio 2.0".utf8.count (10)
+        #expect(decodedQueryBytes[12] == UInt8("Studio 2.0".utf8.count))
+
+        // Link-local addresses must be excluded, leaving host falling back to hostname and listed in unresolvedHosts.
+        let hosts = MDNSPacketCodec.extractHosts(from: [message])
+        #expect(hosts.count == 1)
+        #expect(hosts[0].name == "Studio 2.0")
+        #expect(hosts[0].addresses.isEmpty)
+        #expect(hosts[0].host == "studio2.local")
+        #expect(MDNSPacketCodec.unresolvedHosts(from: [message]) == ["studio2.local"])
+    }
 }

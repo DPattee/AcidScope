@@ -179,12 +179,17 @@ final class URLSessionAcidScopeWebSocketConnection: AcidScopeWebSocketConnection
                     return false
                 }
                 if !closedAlready {
-                    if let http = task.response as? HTTPURLResponse, http.statusCode == 401 {
-                        continuation.finish(throwing: AcidScopeWebSocketError.unauthorized)
-                    } else if Task.isCancelled {
+                    if Task.isCancelled {
                         continuation.finish()
+                    } else if let mapped = Self.mapTermination(
+                        closeCode: task.closeCode,
+                        closeReason: task.closeReason,
+                        response: task.response,
+                        error: error
+                    ) {
+                        continuation.finish(throwing: mapped)
                     } else {
-                        continuation.finish(throwing: mapError(error))
+                        continuation.finish()
                     }
                 }
                 return
@@ -193,14 +198,38 @@ final class URLSessionAcidScopeWebSocketConnection: AcidScopeWebSocketConnection
         continuation.finish()
     }
 
-    private func mapError(_ error: Error) -> Error {
+    static func mapTermination(
+        closeCode: URLSessionWebSocketTask.CloseCode,
+        closeReason: Data?,
+        response: URLResponse?,
+        error: Error
+    ) -> Error? {
+        if closeCode == .normalClosure {
+            return nil
+        }
+        if closeCode != .invalid {
+            let reason = closeReason.flatMap { data in
+                let text = String(data: data, encoding: .utf8)
+                return text?.isEmpty == false ? text : nil
+            }
+            return AcidScopeWebSocketError.connectionClosed(code: closeCode.rawValue, reason: reason)
+        }
+        if let http = response as? HTTPURLResponse, http.statusCode == 401 {
+            return AcidScopeWebSocketError.unauthorized
+        }
         if let wsError = error as? AcidScopeWebSocketError {
             return wsError
         }
-        if let http = task.response as? HTTPURLResponse, http.statusCode == 401 {
-            return AcidScopeWebSocketError.unauthorized
-        }
         return AcidScopeWebSocketError.connectionFailed(error.localizedDescription)
+    }
+
+    private func mapError(_ error: Error) -> Error {
+        Self.mapTermination(
+            closeCode: task.closeCode,
+            closeReason: task.closeReason,
+            response: task.response,
+            error: error
+        ) ?? AcidScopeWebSocketError.connectionClosed(code: URLSessionWebSocketTask.CloseCode.normalClosure.rawValue, reason: nil)
     }
 }
 

@@ -247,6 +247,7 @@ public final class BonjourAcidScopeDiscoverer: AcidScopeDiscovering, @unchecked 
         final class AddrBox: @unchecked Sendable {
             let lock = NSLock()
             var finished = false
+            var graceScheduled = false
             var addresses: [String] = []
             var continuation: CheckedContinuation<[String], Never>?
             var serviceRef: DNSServiceRef?
@@ -257,6 +258,33 @@ public final class BonjourAcidScopeDiscoverer: AcidScopeDiscovering, @unchecked 
                     addresses.append(ip)
                 }
                 lock.unlock()
+            }
+
+            func hasIPv4() -> Bool {
+                lock.lock()
+                let found = addresses.contains { !$0.contains(":") }
+                lock.unlock()
+                return found
+            }
+
+            func hasAnyAddress() -> Bool {
+                lock.lock()
+                let found = !addresses.isEmpty
+                lock.unlock()
+                return found
+            }
+
+            func scheduleGraceIfNeeded(on queue: DispatchQueue, delay: TimeInterval) {
+                lock.lock()
+                if finished || graceScheduled {
+                    lock.unlock()
+                    return
+                }
+                graceScheduled = true
+                lock.unlock()
+                queue.asyncAfter(deadline: .now() + delay) {
+                    self.finish()
+                }
             }
 
             func finish() {
@@ -279,15 +307,28 @@ public final class BonjourAcidScopeDiscoverer: AcidScopeDiscovering, @unchecked 
             }
         }
 
+        final class AddrContext: @unchecked Sendable {
+            let box: AddrBox
+            let queue: DispatchQueue
+            let graceDelay: TimeInterval
+
+            init(box: AddrBox, queue: DispatchQueue, graceDelay: TimeInterval) {
+                self.box = box
+                self.queue = queue
+                self.graceDelay = graceDelay
+            }
+        }
+
         let box = AddrBox()
         let queue = DispatchQueue(label: "com.acidscope.cli.bonjour-addr")
+        let addrContext = AddrContext(box: box, queue: queue, graceDelay: min(timeout, 0.25))
 
         return await withCheckedContinuation { continuation in
             box.lock.lock()
             box.continuation = continuation
             box.lock.unlock()
 
-            let context = Unmanaged.passUnretained(box).toOpaque()
+            let context = Unmanaged.passUnretained(addrContext).toOpaque()
             var ref: DNSServiceRef?
             let err = DNSServiceGetAddrInfo(
                 &ref,
@@ -297,19 +338,32 @@ public final class BonjourAcidScopeDiscoverer: AcidScopeDiscovering, @unchecked 
                 hostname,
                 { _, flags, _, errorCode, _, address, _, context in
                     guard let context else { return }
-                    let addrBox = Unmanaged<AddrBox>.fromOpaque(context).takeUnretainedValue()
-                    if errorCode == kDNSServiceErr_NoError, let address {
+                    let ctx = Unmanaged<AddrContext>.fromOpaque(context).takeUnretainedValue()
+                    let addrBox = ctx.box
+
+                    if errorCode == kDNSServiceErr_NoError,
+                       (flags & kDNSServiceFlagsAdd) != 0,
+                       let address {
                         var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
                         let len = socklen_t(address.pointee.sa_len)
                         if getnameinfo(address, len, &buffer, socklen_t(buffer.count), nil, 0, NI_NUMERICHOST) == 0 {
                             let ip = String(decoding: buffer.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }, as: UTF8.self)
-                            if !ip.hasPrefix("169.254.") && !ip.hasPrefix("fe80:") {
+                            let lower = ip.lowercased()
+                            if !lower.hasPrefix("169.254.") && !lower.hasPrefix("fe80:") {
                                 addrBox.add(ip)
                             }
                         }
-                    }
-                    if (flags & kDNSServiceFlagsMoreComing) == 0 {
+                    } else if errorCode != kDNSServiceErr_NoError && errorCode != kDNSServiceErr_NoSuchRecord {
                         addrBox.finish()
+                        return
+                    }
+
+                    if (flags & kDNSServiceFlagsMoreComing) == 0 {
+                        if addrBox.hasIPv4() {
+                            addrBox.finish()
+                        } else if addrBox.hasAnyAddress() {
+                            addrBox.scheduleGraceIfNeeded(on: ctx.queue, delay: ctx.graceDelay)
+                        }
                     }
                 },
                 context
@@ -381,26 +435,54 @@ public final class MDNSAcidScopeDiscoverer: AcidScopeDiscovering, @unchecked Sen
             buffer.writeBytes(queryData)
             try await channel.writeAndFlush(AddressedEnvelope(remoteAddress: multicastAddress, data: buffer)).get()
 
-            let firstWait = min(clampedTimeout * 0.5, 0.75)
+            let firstWait = min(clampedTimeout * 0.4, 0.5)
             try? await Task.sleep(nanoseconds: UInt64(firstWait * 1_000_000_000))
 
-            // Issue follow-up SRV/TXT queries for any PTR instance missing SRV records.
-            let unresolved = MDNSPacketCodec.unresolvedInstances(from: collector.snapshot())
-            for instance in unresolved {
-                for rtype in [MDNSRecord.RecordType.srv, MDNSRecord.RecordType.txt] {
-                    let data = MDNSPacketCodec.encodeQuery(
-                        serviceName: instance + ".",
-                        recordType: rtype.rawValue,
-                        unicastResponse: true
-                    )
-                    var buf = channel.allocator.buffer(capacity: data.count)
-                    buf.writeBytes(data)
-                    try? await channel.writeAndFlush(AddressedEnvelope(remoteAddress: multicastAddress, data: buf)).get()
+            var queriedSRV: Set<String> = []
+            var queriedAddr: Set<String> = []
+
+            func sendQueries(for messages: [MDNSMessage]) async {
+                let unresolved = MDNSPacketCodec.unresolvedInstances(from: messages)
+                for instance in unresolved where queriedSRV.insert(instance.lowercased()).inserted {
+                    for rtype in [MDNSRecord.RecordType.srv, MDNSRecord.RecordType.txt] {
+                        let data = MDNSPacketCodec.encodeQuery(
+                            serviceName: instance + ".",
+                            recordType: rtype.rawValue,
+                            unicastResponse: true
+                        )
+                        var buf = channel.allocator.buffer(capacity: data.count)
+                        buf.writeBytes(data)
+                        try? await channel.writeAndFlush(AddressedEnvelope(remoteAddress: multicastAddress, data: buf)).get()
+                    }
+                }
+
+                let missingHosts = MDNSPacketCodec.unresolvedHosts(from: messages)
+                for targetHost in missingHosts where queriedAddr.insert(targetHost.lowercased()).inserted {
+                    for rtype in [MDNSRecord.RecordType.a, MDNSRecord.RecordType.aaaa] {
+                        let data = MDNSPacketCodec.encodeQuery(
+                            serviceName: targetHost + ".",
+                            recordType: rtype.rawValue,
+                            unicastResponse: true
+                        )
+                        var buf = channel.allocator.buffer(capacity: data.count)
+                        buf.writeBytes(data)
+                        try? await channel.writeAndFlush(AddressedEnvelope(remoteAddress: multicastAddress, data: buf)).get()
+                    }
                 }
             }
 
+            // Round 1: follow up missing SRV/TXT and A/AAAA records.
+            await sendQueries(for: collector.snapshot())
+
             let remaining = max(0.05, clampedTimeout - firstWait)
-            try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+            let secondWait = remaining * 0.5
+            try? await Task.sleep(nanoseconds: UInt64(secondWait * 1_000_000_000))
+
+            // Round 2: issue A/AAAA (or SRV/TXT) follow-ups for newly discovered SRV targets.
+            await sendQueries(for: collector.snapshot())
+
+            let finalWait = max(0.05, remaining - secondWait)
+            try? await Task.sleep(nanoseconds: UInt64(finalWait * 1_000_000_000))
 
             let hosts = MDNSPacketCodec.extractHosts(from: collector.snapshot())
             try? await channel.close().get()

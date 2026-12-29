@@ -228,13 +228,13 @@ public enum MDNSPacketCodec: Sendable {
                         txtByInstance[lowerName] = txt
                     }
                 case MDNSRecord.RecordType.a.rawValue:
-                    if let ip = parseIPv4(record) {
+                    if let ip = parseIPv4(record), !isLinkLocal(ip) {
                         var list = ipv4ByHost[lowerName, default: []]
                         if !list.contains(ip) { list.append(ip) }
                         ipv4ByHost[lowerName] = list
                     }
                 case MDNSRecord.RecordType.aaaa.rawValue:
-                    if let ip = parseIPv6(record) {
+                    if let ip = parseIPv6(record), !isLinkLocal(ip) {
                         var list = ipv6ByHost[lowerName, default: []]
                         if !list.contains(ip) { list.append(ip) }
                         ipv6ByHost[lowerName] = list
@@ -255,14 +255,14 @@ public enum MDNSPacketCodec: Sendable {
             let v4 = ipv4ByHost[targetLower] ?? []
             let v6 = ipv6ByHost[targetLower] ?? []
             let addresses = v4 + v6
-            let preferredHost = v4.first ?? v6.first ?? srv.target
+            let preferredHost = v4.first ?? v6.first ?? unescapeDNSName(srv.target)
             let txt = txtByInstance[lowerInstance] ?? [:]
 
             let displayName: String
             if let range = instance.range(of: ".\(serviceType).local", options: [.caseInsensitive, .anchored, .backwards]) {
-                displayName = String(instance[..<range.lowerBound])
+                displayName = unescapeDNSName(String(instance[..<range.lowerBound]))
             } else {
-                displayName = instance
+                displayName = unescapeDNSName(instance)
             }
 
             let serverId = txt[AcidScopeBonjourConstants.TXTRecordKey.serverId]
@@ -310,19 +310,133 @@ public enum MDNSPacketCodec: Sendable {
         return instances.filter { !resolvedSRV.contains($0.lowercased()) }.sorted()
     }
 
+    /// Returns SRV target hostnames that do not yet have any non-link-local A or AAAA record.
+    public static func unresolvedHosts(
+        from messages: [MDNSMessage],
+        serviceType: String = AcidScopeBonjourConstants.serviceType
+    ) -> [String] {
+        let normalizedServiceSuffix = ".\(serviceType.lowercased()).local"
+        var targetByLower: [String: String] = [:]
+        var resolvedHosts: Set<String> = []
+        for message in messages {
+            for record in message.allRecords where record.ttl > 0 {
+                let lowerName = stripTrailingDot(record.name).lowercased()
+                switch record.type {
+                case MDNSRecord.RecordType.srv.rawValue:
+                    if lowerName.hasSuffix(normalizedServiceSuffix),
+                       let srv = parseSRV(record), srv.port > 0 {
+                        let target = stripTrailingDot(srv.target)
+                        if !target.isEmpty {
+                            targetByLower[target.lowercased()] = target
+                        }
+                    }
+                case MDNSRecord.RecordType.a.rawValue:
+                    if let ip = parseIPv4(record), !isLinkLocal(ip) {
+                        resolvedHosts.insert(lowerName)
+                    }
+                case MDNSRecord.RecordType.aaaa.rawValue:
+                    if let ip = parseIPv6(record), !isLinkLocal(ip) {
+                        resolvedHosts.insert(lowerName)
+                    }
+                default:
+                    break
+                }
+            }
+        }
+        return targetByLower
+            .filter { !resolvedHosts.contains($0.key) }
+            .map(\.value)
+            .sorted()
+    }
+
+    private static func isLinkLocal(_ ip: String) -> Bool {
+        let lower = ip.lowercased()
+        return lower.hasPrefix("169.254.") || lower.hasPrefix("fe80:")
+    }
+
     private static func stripTrailingDot(_ value: String) -> String {
-        value.hasSuffix(".") ? String(value.dropLast()) : value
+        guard value.hasSuffix(".") else { return value }
+        var backslashes = 0
+        var idx = value.index(before: value.endIndex)
+        while idx > value.startIndex {
+            idx = value.index(before: idx)
+            if value[idx] == "\\" {
+                backslashes += 1
+            } else {
+                break
+            }
+        }
+        return (backslashes % 2 == 0) ? String(value.dropLast()) : value
+    }
+
+    private static func escapeDNSLabel(_ label: String) -> String {
+        var escaped = ""
+        escaped.reserveCapacity(label.count)
+        for char in label {
+            if char == "\\" || char == "." {
+                escaped.append("\\")
+            }
+            escaped.append(char)
+        }
+        return escaped
+    }
+
+    private static func unescapeDNSName(_ name: String) -> String {
+        var result = ""
+        result.reserveCapacity(name.count)
+        var escaping = false
+        for char in name {
+            if escaping {
+                result.append(char)
+                escaping = false
+            } else if char == "\\" {
+                escaping = true
+            } else {
+                result.append(char)
+            }
+        }
+        if escaping {
+            result.append("\\")
+        }
+        return result
+    }
+
+    private static func splitDNSLabels(_ name: String) -> [String] {
+        let trimmed = stripTrailingDot(name)
+        guard !trimmed.isEmpty else { return [] }
+        var labels: [String] = []
+        var current = ""
+        var escaping = false
+        for char in trimmed {
+            if escaping {
+                current.append(char)
+                escaping = false
+            } else if char == "\\" {
+                escaping = true
+            } else if char == "." {
+                if !current.isEmpty {
+                    labels.append(current)
+                    current = ""
+                }
+            } else {
+                current.append(char)
+            }
+        }
+        if escaping {
+            current.append("\\")
+        }
+        if !current.isEmpty {
+            labels.append(current)
+        }
+        return labels
     }
 
     private static func appendDNSName(_ name: String, to data: inout Data) {
-        let trimmed = stripTrailingDot(name)
-        if !trimmed.isEmpty {
-            for label in trimmed.split(separator: ".") {
-                let utf8 = Array(label.utf8)
-                guard utf8.count <= 63 else { continue }
-                data.append(UInt8(utf8.count))
-                data.append(contentsOf: utf8)
-            }
+        for label in splitDNSLabels(name) {
+            let utf8 = Array(label.utf8)
+            guard utf8.count <= 63 else { continue }
+            data.append(UInt8(utf8.count))
+            data.append(contentsOf: utf8)
         }
         data.append(0)
     }
@@ -362,7 +476,7 @@ public enum MDNSPacketCodec: Sendable {
             guard offset + 1 + len <= bytes.count else { return nil }
             let slice = bytes[(offset + 1)..<(offset + 1 + len)]
             guard let label = String(bytes: slice, encoding: .utf8) else { return nil }
-            labels.append(label)
+            labels.append(escapeDNSLabel(label))
             offset += 1 + len
             if !jumped { endOffset = offset }
         }
