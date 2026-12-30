@@ -231,10 +231,12 @@ public final class NDIVideoSendSink: @unchecked Sendable {
             }
         }
 
-        inFlightEncodeGroup.enter()
-        sendQueue.async { [weak self] in
+        let encodeGroup = self.inFlightEncodeGroup
+        encodeGroup.enter()
+        sendQueue.async { [weak self, encodeGroup] in
             guard let self else {
                 lease.release()
+                encodeGroup.leave()
                 return
             }
             self.encodeAndSendOnQueue(lease: lease, config: config, hudState: hudState, scalingMode: scalingMode)
@@ -471,10 +473,14 @@ public final class NDIVideoSendSink: @unchecked Sendable {
 
         // Strongly capture `retained` so its backing memory remains valid even if buffers reallocate
         // during a GPU stall, and store it in `inFlightNDIBuffer` while owned by NDI async.
-        commandBuffer.addCompletedHandler { [weak self, retained] completed in
+        let encodeGroup = self.inFlightEncodeGroup
+        commandBuffer.addCompletedHandler { [weak self, retained, encodeGroup] completed in
             lease.release()
             let didComplete = (completed.status == .completed)
-            guard let self else { return }
+            guard let self else {
+                encodeGroup.leave()
+                return
+            }
             self.submitQueue.async {
                 defer {
                     self.isEncoding.store(false, ordering: .releasing)
