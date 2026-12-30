@@ -140,10 +140,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Swift 6.0.3
-        uses: swift-actions/setup-swift@v2
+      - name: Setup Swift 6.0
+        uses: SwiftyLab/setup-swift@v1
         with:
-          swift-version: "6.0.3"
+          swift-version: "6.0"
 
       - name: Determine version
         id: ver
@@ -192,7 +192,10 @@ jobs:
           if ($swiftCore) {
             $runtimeDir = Split-Path -Parent $swiftCore.Source
           } else {
-            $fallback = Get-ChildItem -Path "C:\Program Files\Swift\Runtimes\*\usr\bin\swiftCore.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+            $fallback = Get-ChildItem -Path @(
+              "C:\Program Files\Swift\Runtimes\*\usr\bin\swiftCore.dll",
+              "$env:LOCALAPPDATA\Programs\Swift\Runtimes\*\usr\bin\swiftCore.dll"
+            ) -ErrorAction SilentlyContinue | Select-Object -First 1
             if ($fallback) {
               $runtimeDir = $fallback.DirectoryName
             } else {
@@ -239,7 +242,7 @@ jobs:
       - name: Generate combined SHA256SUMS.txt
         run: |
           cd release-assets
-          cat *.sha256 | sort > SHA256SUMS.txt
+          cat *.sha256 | tr -d '\r' | sort > SHA256SUMS.txt
 
       - name: Publish release assets
         uses: softprops/action-gh-release@v2

@@ -31,13 +31,10 @@ public struct NIOWebSocketTransport: AcidScopeWebSocketTransport {
         }()
 
         let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
-        var capturedContinuation: AsyncThrowingStream<WebSocketEvent, Error>.Continuation!
-        let stream = AsyncThrowingStream<WebSocketEvent, Error> { continuation in
-            capturedContinuation = continuation
-        }
+        let (stream, continuation) = AsyncThrowingStream<WebSocketEvent, Error>.makeStream()
         let upgradePromise = group.next().makePromise(of: Void.self)
         let wsHandler = NIOWebSocketEventHandler(
-            streamContinuation: capturedContinuation,
+            streamContinuation: continuation,
             upgradePromise: upgradePromise
         )
 
@@ -70,13 +67,17 @@ public struct NIOWebSocketTransport: AcidScopeWebSocketTransport {
                 }
             }
 
+        let connectHost = (host.hasPrefix("[") && host.hasSuffix("]"))
+            ? String(host.dropFirst().dropLast())
+            : host
+
         let channel: Channel
         do {
-            channel = try await bootstrap.connect(host: host, port: port).get()
+            channel = try await bootstrap.connect(host: connectHost, port: port).get()
         } catch {
             let wsError = AcidScopeWebSocketError.connectionFailed(String(describing: error))
             upgradePromise.fail(wsError)
-            capturedContinuation.finish()
+            continuation.finish()
             try? await group.shutdownGracefully()
             throw wsError
         }
@@ -104,7 +105,7 @@ public struct NIOWebSocketTransport: AcidScopeWebSocketTransport {
         } catch {
             upgradePromise.fail(error)
             try? await channel.close().get()
-            capturedContinuation.finish()
+            continuation.finish()
             try? await group.shutdownGracefully()
             if let wsError = error as? AcidScopeWebSocketError {
                 throw wsError
@@ -115,9 +116,9 @@ public struct NIOWebSocketTransport: AcidScopeWebSocketTransport {
         let closeState = NIOCloseState(
             channel: channel,
             group: group,
-            continuation: capturedContinuation
+            continuation: continuation
         )
-        capturedContinuation.onTermination = { _ in
+        continuation.onTermination = { @Sendable _ in
             Task {
                 await closeState.close()
             }

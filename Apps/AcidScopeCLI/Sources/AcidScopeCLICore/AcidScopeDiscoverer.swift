@@ -246,11 +246,18 @@ public final class BonjourAcidScopeDiscoverer: AcidScopeDiscovering, @unchecked 
     private static func resolveAddresses(hostname: String, timeout: TimeInterval) async -> [String] {
         final class AddrBox: @unchecked Sendable {
             let lock = NSLock()
+            let queue: DispatchQueue
+            let graceDelay: TimeInterval
             var finished = false
             var graceScheduled = false
             var addresses: [String] = []
             var continuation: CheckedContinuation<[String], Never>?
             var serviceRef: DNSServiceRef?
+
+            init(queue: DispatchQueue, graceDelay: TimeInterval) {
+                self.queue = queue
+                self.graceDelay = graceDelay
+            }
 
             func add(_ ip: String) {
                 lock.lock()
@@ -307,28 +314,15 @@ public final class BonjourAcidScopeDiscoverer: AcidScopeDiscovering, @unchecked 
             }
         }
 
-        final class AddrContext: @unchecked Sendable {
-            let box: AddrBox
-            let queue: DispatchQueue
-            let graceDelay: TimeInterval
-
-            init(box: AddrBox, queue: DispatchQueue, graceDelay: TimeInterval) {
-                self.box = box
-                self.queue = queue
-                self.graceDelay = graceDelay
-            }
-        }
-
-        let box = AddrBox()
         let queue = DispatchQueue(label: "com.acidscope.cli.bonjour-addr")
-        let addrContext = AddrContext(box: box, queue: queue, graceDelay: min(timeout, 0.25))
+        let box = AddrBox(queue: queue, graceDelay: min(timeout, 0.25))
 
         return await withCheckedContinuation { continuation in
             box.lock.lock()
             box.continuation = continuation
             box.lock.unlock()
 
-            let context = Unmanaged.passUnretained(addrContext).toOpaque()
+            let context = Unmanaged.passUnretained(box).toOpaque()
             var ref: DNSServiceRef?
             let err = DNSServiceGetAddrInfo(
                 &ref,
@@ -338,8 +332,7 @@ public final class BonjourAcidScopeDiscoverer: AcidScopeDiscovering, @unchecked 
                 hostname,
                 { _, flags, _, errorCode, _, address, _, context in
                     guard let context else { return }
-                    let ctx = Unmanaged<AddrContext>.fromOpaque(context).takeUnretainedValue()
-                    let addrBox = ctx.box
+                    let addrBox = Unmanaged<AddrBox>.fromOpaque(context).takeUnretainedValue()
 
                     if errorCode == kDNSServiceErr_NoError,
                        (flags & kDNSServiceFlagsAdd) != 0,
@@ -362,7 +355,7 @@ public final class BonjourAcidScopeDiscoverer: AcidScopeDiscovering, @unchecked 
                         if addrBox.hasIPv4() {
                             addrBox.finish()
                         } else if addrBox.hasAnyAddress() {
-                            addrBox.scheduleGraceIfNeeded(on: ctx.queue, delay: ctx.graceDelay)
+                            addrBox.scheduleGraceIfNeeded(on: addrBox.queue, delay: addrBox.graceDelay)
                         }
                     }
                 },
