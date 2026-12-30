@@ -208,6 +208,7 @@ public final class AcidScopeAppController {
     public let webSocketHub: WebSocketHub
     public let bonjourAdvertiser = BonjourAdvertiser()
     public let tokenStore: any LocalAuthTokenStore
+    public let appGroupBridge: AppGroupBridge
     public private(set) var controlAPIServer: ControlAPIServer?
 
     private let userDefaults: UserDefaults
@@ -239,12 +240,14 @@ public final class AcidScopeAppController {
         didSet {
             guard !isRestoringSettings else { return }
             userDefaults.set(themeMode.rawValue, forKey: Self.themeModeDefaultsKey)
+            syncWidgetState()
         }
     }
     public var appearanceMode: UIAppearanceMode = .dark {
         didSet {
             guard !isRestoringSettings else { return }
             userDefaults.set(appearanceMode.rawValue, forKey: Self.appearanceModeDefaultsKey)
+            syncWidgetState()
         }
     }
     public var playback = PlaybackState()
@@ -386,6 +389,10 @@ public final class AcidScopeAppController {
     private var ndiHUDHideTask: Task<Void, Never>?
     private var resizeDebounceTask: Task<Void, Never>?
     private var controlServerTask: Task<Void, Never>?
+    private var widgetThumbnailCaptureTask: Task<Void, Never>?
+    private var widgetPeriodicThumbnailTask: Task<Void, Never>?
+    private var cachedWidgetFavorites: [WidgetFavoritePreset] = []
+    private var lastSyncedWidgetState: WidgetSharedState?
     private var lastVisualizerDrawableSize: CGSize = .zero
     private var lastVisualizerNativeDisplaySize: CGSize?
     private var hasBootstrapped = false
@@ -400,11 +407,28 @@ public final class AcidScopeAppController {
         authStorageURL: URL? = nil,
         tokenStore: (any LocalAuthTokenStore)? = nil,
         launchAtLoginProvider: any LaunchAtLoginProvider = SystemLaunchAtLoginProvider(),
-        softwareUpdaterProvider: any SoftwareUpdaterProvider = NoOpSoftwareUpdaterProvider()
+        softwareUpdaterProvider: any SoftwareUpdaterProvider = NoOpSoftwareUpdaterProvider(),
+        appGroupDirectory: URL? = nil,
+        widgetTimelineReloader: (any WidgetTimelineReloader)? = nil,
+        widgetReloadMinInterval: TimeInterval = 5.0
     ) {
         self.userDefaults = userDefaults
         self.autoStartControlServer = autoStartControlServer
-        self.tokenStore = tokenStore ?? FileLocalAuthTokenStore()
+        let isAppBundle = Bundle.main.bundlePath.hasSuffix(".app")
+        let resolvedTokenStore = tokenStore ?? FileLocalAuthTokenStore()
+        self.tokenStore = resolvedTokenStore
+        let resolvedAppGroupDirectory = appGroupDirectory
+            ?? (resolvedTokenStore as? FileLocalAuthTokenStore)?.appGroupDirectory
+            ?? (isAppBundle ? AcidScopeAppGroupConstants.defaultContainerURL() : nil)
+        let resolvedWidgetReloader: any WidgetTimelineReloader = widgetTimelineReloader
+            ?? (isAppBundle
+                ? SystemWidgetTimelineReloader()
+                : NoOpWidgetTimelineReloader())
+        self.appGroupBridge = AppGroupBridge(
+            containerURL: resolvedAppGroupDirectory,
+            reloader: resolvedWidgetReloader,
+            reloadMinInterval: widgetReloadMinInterval
+        )
         self.launchAtLoginProvider = launchAtLoginProvider
         self.launchAtLoginStatus = launchAtLoginProvider.status()
         self.softwareUpdaterProvider = softwareUpdaterProvider
@@ -638,6 +662,9 @@ public final class AcidScopeAppController {
         refreshLaunchAtLoginStatus()
         softwareUpdaterProvider.start()
         softwareUpdaterState = softwareUpdaterProvider.state
+        startWidgetCommandWatcher()
+        syncWidgetState(forceReload: true, scheduleThumbnail: true)
+        startWidgetPeriodicThumbnailLoop()
 
         NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
@@ -670,6 +697,11 @@ public final class AcidScopeAppController {
         ndiHUDHideTask?.cancel()
         resizeDebounceTask?.cancel()
         resizeDebounceTask = nil
+        widgetThumbnailCaptureTask?.cancel()
+        widgetThumbnailCaptureTask = nil
+        widgetPeriodicThumbnailTask?.cancel()
+        widgetPeriodicThumbnailTask = nil
+        appGroupBridge.stopWatchingCommands()
         controlServerTask?.cancel()
         controlServerTask = nil
         bonjourAdvertiser.stop()
@@ -679,6 +711,8 @@ public final class AcidScopeAppController {
         }
         isControlServerRunning = false
         controlServerBoundPort = nil
+        lastSyncedWidgetState = nil
+        appGroupBridge.markHostStopped(state: currentWidgetSharedState(isRunning: false))
         ndiVideoSink?.stop()
         releaseNDIActivityAssertion()
         audioEngine.stopNDIDiscovery()
@@ -699,6 +733,7 @@ public final class AcidScopeAppController {
             currentPreset = newCurrentPreset
         }
         syncNDIHUDBurnIn()
+        syncWidgetState(scheduleThumbnail: true)
     }
 
     private func syncPlaylistState() {
@@ -708,6 +743,7 @@ public final class AcidScopeAppController {
         playlistPlayableCounts = presetManager.playlistPlayableCounts()
         libraryRevision &+= 1
         syncNDIHUDBurnIn()
+        syncWidgetState()
         if updatedPlaylists != lastBroadcastPlaylists {
             lastBroadcastPlaylists = updatedPlaylists
             broadcastWebSocketEvent(.playlistsUpdated(updatedPlaylists))
@@ -737,6 +773,8 @@ public final class AcidScopeAppController {
             syncNDIHUDBurnIn()
         }
         libraryRevision &+= 1
+        refreshCachedWidgetFavorites()
+        syncWidgetState()
     }
 
     private func applyLibrarySnapshot(_ snapshot: PresetLibrarySnapshot, force: Bool = false) {
@@ -758,6 +796,8 @@ public final class AcidScopeAppController {
         currentPreset = snapshot.currentPreset
         libraryRevision &+= 1
         syncNDIHUDBurnIn()
+        refreshCachedWidgetFavorites()
+        syncWidgetState()
         if snapshot.playlists != lastBroadcastPlaylists {
             lastBroadcastPlaylists = snapshot.playlists
             broadcastWebSocketEvent(.playlistsUpdated(snapshot.playlists))
@@ -1016,6 +1056,7 @@ public final class AcidScopeAppController {
         updateDisplaySleepAssertion()
         persistAppSettings()
         syncNDIHUDBurnIn()
+        syncWidgetState()
         broadcastWebSocketEvent(.playbackUpdated(updated))
     }
 
@@ -1110,6 +1151,7 @@ public final class AcidScopeAppController {
             persistAppSettings()
             triggerHUDToast()
             syncNDIHUDBurnIn()
+            syncWidgetState()
             broadcastWebSocketEvent(.audioUpdated(currentAudioState()))
         } catch {
             activeAudioSource = audioEngine.activeSource
@@ -1128,6 +1170,7 @@ public final class AcidScopeAppController {
             lastError = nil
             persistAppSettings()
             triggerHUDToast()
+            syncWidgetState()
             broadcastWebSocketEvent(.audioUpdated(currentAudioState()))
         } catch {
             activeAudioSource = audioEngine.activeSource
@@ -1147,6 +1190,7 @@ public final class AcidScopeAppController {
             lastError = nil
             persistAppSettings()
             triggerHUDToast()
+            syncWidgetState()
             broadcastWebSocketEvent(.audioUpdated(currentAudioState()))
         } catch {
             activeAudioSource = audioEngine.activeSource
@@ -1171,6 +1215,7 @@ public final class AcidScopeAppController {
             lastError = nil
             persistAppSettings()
             triggerHUDToast()
+            syncWidgetState()
             broadcastWebSocketEvent(.audioUpdated(currentAudioState()))
         } catch {
             activeAudioSource = audioEngine.activeSource
@@ -1195,6 +1240,7 @@ public final class AcidScopeAppController {
         if muteChanged {
             triggerHUDToast()
         }
+        syncWidgetState()
         broadcastWebSocketEvent(.audioUpdated(currentAudioState()))
     }
 
@@ -1294,6 +1340,7 @@ public final class AcidScopeAppController {
             updateDisplaySleepAssertion()
             onToggleVisualizerWindow?(false)
         }
+        syncWidgetState(scheduleThumbnail: isVisualizerOpen || isNDIStreamingActive)
         broadcastWebSocketEvent(.videoUpdated(VideoState(local: localVideo, ndi: ndiVideo)))
     }
 
@@ -1349,16 +1396,24 @@ public final class AcidScopeAppController {
 
     public func setControlPreviewVisible(_ visible: Bool) {
         guard isControlPreviewVisible != visible else { return }
+        let wasIdle = isRenderIdle
         isControlPreviewVisible = visible
         updateRenderIdleState()
+        if wasIdle && !isRenderIdle {
+            scheduleWidgetThumbnailCapture(delayMilliseconds: 450)
+        }
     }
 
     public func setVisualizerVisible(_ visible: Bool) {
         guard isVisualizerVisible != visible else { return }
+        let wasIdle = isRenderIdle
         isVisualizerVisible = visible
         updateDisplaySyncState()
         renderCoordinator?.setTargetFPS(effectiveTargetFPS())
         updateRenderIdleState()
+        if wasIdle && !isRenderIdle {
+            scheduleWidgetThumbnailCapture(delayMilliseconds: 450)
+        }
     }
 
     public func setVisualizerScreenMaxFPS(_ maxFPS: Int?) {
@@ -1419,6 +1474,7 @@ public final class AcidScopeAppController {
         updateNDIActivityAssertion()
         syncNDIHUDBurnIn()
         persistAppSettings()
+        syncWidgetState(scheduleThumbnail: isVisualizerOpen || isNDIStreamingActive)
         broadcastWebSocketEvent(.videoUpdated(VideoState(local: localVideo, ndi: updated)))
     }
 
@@ -1594,6 +1650,7 @@ public final class AcidScopeAppController {
         updateDisplaySleepAssertion()
         persistAppSettings()
         onApplyVisualizerMode?(mode, targetDisplay)
+        syncWidgetState(scheduleThumbnail: isVisualizerOpen || isNDIStreamingActive)
         broadcastWebSocketEvent(.videoUpdated(VideoState(local: localVideo, ndi: ndiVideo)))
     }
 
@@ -1607,6 +1664,7 @@ public final class AcidScopeAppController {
             fps: localVideo.fps
         )
         persistAppSettings()
+        syncWidgetState()
         broadcastWebSocketEvent(.videoUpdated(VideoState(local: localVideo, ndi: ndiVideo)))
     }
 
@@ -1947,12 +2005,14 @@ public final class AcidScopeAppController {
                 bonjourAdvertiser.stop()
                 bonjourError = nil
             }
+            syncWidgetState()
             return actualPort
         } catch {
             isControlServerRunning = false
             controlServerBoundPort = nil
             controlServerError = error.localizedDescription
             bonjourAdvertiser.stop()
+            syncWidgetState()
             return nil
         }
     }
@@ -1971,6 +2031,7 @@ public final class AcidScopeAppController {
             await server.stop()
             self?.isControlServerRunning = false
             self?.controlServerBoundPort = nil
+            self?.syncWidgetState()
         }
     }
 
@@ -1982,6 +2043,7 @@ public final class AcidScopeAppController {
         await controlAPIServer?.stop()
         isControlServerRunning = false
         controlServerBoundPort = nil
+        syncWidgetState()
     }
 
     public func updateRemoteControlSettings(_ settings: RemoteControlSettings, restartIfNeeded: Bool = true) {
@@ -1995,6 +2057,7 @@ public final class AcidScopeAppController {
         )
         remoteControlSettings = normalized
         persistAppSettings()
+        syncWidgetState()
 
         Task {
             await authManager.updateServerIdentity(serverId: serverId, serverName: normalized.serverName)
@@ -2038,6 +2101,187 @@ public final class AcidScopeAppController {
             port: port,
             pin: active.pin
         )
+    }
+
+    // MARK: - WidgetKit App Group Bridge
+
+    public func currentWidgetSharedState(isRunning: Bool = true) -> WidgetSharedState {
+        WidgetSharedState(
+            schemaVersion: 1,
+            updatedAt: Date(),
+            isRunning: isRunning,
+            hostPID: ProcessInfo.processInfo.processIdentifier,
+            hostBundleIdentifier: Bundle.main.bundleIdentifier ?? AcidScopeAppGroupConstants.defaultHostBundleIdentifier,
+            serverName: remoteControlSettings.serverName,
+            apiEnabled: remoteControlSettings.enabled && isControlServerRunning,
+            apiPort: controlServerBoundPort ?? remoteControlSettings.port,
+            themeMode: themeMode.rawValue,
+            appearanceMode: appearanceMode.rawValue,
+            currentPresetId: currentPreset?.id,
+            currentPresetTitle: currentPreset?.title,
+            currentPresetAuthor: currentPreset?.author,
+            isCurrentPresetFavorite: currentPreset?.isFavorite ?? false,
+            activePlaylistName: activePlaylist?.name,
+            isPaused: playback.isPaused,
+            isPresetLocked: playback.isPresetLocked,
+            isShuffled: playback.isShuffled,
+            audioSourceName: activeAudioSource.displayName,
+            audioSourceType: activeAudioSource.type,
+            isAudioMuted: audioSettings.isMuted,
+            isAudioSilent: audioLevels.isSilent,
+            isLocalVisualizerEnabled: isVisualizerOpen || localVideo.enabled,
+            isNDIEnabled: ndiVideo.enabled,
+            ndiStreamName: ndiVideo.streamName,
+            ndiReceiverCount: ndiVideo.receiverCount,
+            ndiPauseWhenNoReceivers: ndiVideo.pauseWhenNoReceivers,
+            favoritePresets: cachedWidgetFavorites
+        )
+    }
+
+    public func startWidgetCommandWatcher() {
+        appGroupBridge.startWatchingCommands { [weak self] command in
+            Task { @MainActor [weak self] in
+                self?.handleWidgetCommand(command)
+            }
+        }
+    }
+
+    public func handleWidgetCommand(_ command: WidgetCommand) {
+        let transition = command.transition ?? .soft
+        switch command.action {
+        case .nextPreset:
+            nextPreset(transition: transition)
+        case .previousPreset:
+            previousPreset(transition: transition)
+        case .randomPreset:
+            randomPreset(transition: transition)
+        case .toggleLock:
+            toggleLock()
+        case .setLock:
+            guard let locked = command.boolValue else { return }
+            updatePlayback { p in
+                PlaybackState(
+                    isPaused: p.isPaused,
+                    isPresetLocked: locked,
+                    isShuffled: p.isShuffled,
+                    presetDurationSec: p.presetDurationSec,
+                    softCutDurationSec: p.softCutDurationSec,
+                    beatSensitivity: p.beatSensitivity,
+                    hardCutEnabled: p.hardCutEnabled,
+                    hardCutSensitivity: p.hardCutSensitivity,
+                    hardCutDurationSec: p.hardCutDurationSec,
+                    meshWidth: p.meshWidth,
+                    meshHeight: p.meshHeight
+                )
+            }
+            triggerHUDToast()
+        case .toggleNDI:
+            if ndiVideo.enabled {
+                stopVisualizer(ndi: true)
+            } else {
+                startVisualizer(ndi: true)
+            }
+        case .setNDI:
+            guard let enabled = command.boolValue else { return }
+            if enabled {
+                startVisualizer(ndi: true)
+            } else {
+                stopVisualizer(ndi: true)
+            }
+        case .toggleVisualizer:
+            if isVisualizerOpen || localVideo.enabled {
+                stopVisualizer(local: true)
+            } else {
+                startVisualizer(local: true)
+            }
+        case .setVisualizer:
+            guard let open = command.boolValue else { return }
+            if open {
+                startVisualizer(local: true)
+            } else {
+                stopVisualizer(local: true)
+            }
+        case .toggleMute:
+            toggleMute()
+        case .setMute:
+            guard let muted = command.boolValue else { return }
+            updateAudioSettings { current in
+                AudioSettings(
+                    gainDb: current.gainDb,
+                    agcEnabled: current.agcEnabled,
+                    isMuted: muted,
+                    bassSensitivity: current.bassSensitivity,
+                    midSensitivity: current.midSensitivity,
+                    trebleSensitivity: current.trebleSensitivity
+                )
+            }
+        case .selectPreset:
+            guard let presetId = command.presetId,
+                  let preset = presetManager.preset(matching: presetId),
+                  !preset.isQuarantined else { return }
+            selectPreset(id: preset.id, transition: transition)
+        }
+    }
+
+    private func refreshCachedWidgetFavorites() {
+        cachedWidgetFavorites = Array(
+            presets.lazy
+                .filter { $0.isFavorite && !$0.isQuarantined }
+                .prefix(4)
+                .map { WidgetFavoritePreset(id: $0.id, slug: $0.slug, title: $0.title, author: $0.author) }
+        )
+    }
+
+    private static func hasEquivalentWidgetContent(_ lhs: WidgetSharedState, _ rhs: WidgetSharedState) -> Bool {
+        var a = lhs
+        var b = rhs
+        a.stateRevision = 0
+        b.stateRevision = 0
+        a.updatedAt = .distantPast
+        b.updatedAt = .distantPast
+        a.hasThumbnail = false
+        b.hasThumbnail = false
+        a.thumbnailUpdatedAt = nil
+        b.thumbnailUpdatedAt = nil
+        return a == b
+    }
+
+    private func syncWidgetState(forceReload: Bool = false, scheduleThumbnail: Bool = false) {
+        let candidate = currentWidgetSharedState(isRunning: true)
+        if forceReload || lastSyncedWidgetState == nil || !Self.hasEquivalentWidgetContent(lastSyncedWidgetState!, candidate) {
+            appGroupBridge.publishState(candidate, forceReload: forceReload)
+            lastSyncedWidgetState = candidate
+        }
+        if scheduleThumbnail {
+            scheduleWidgetThumbnailCapture()
+        }
+    }
+
+    private func scheduleWidgetThumbnailCapture(delayMilliseconds: Int = 450, reloadTimeline: Bool = true) {
+        guard let encoder = snapshotEncoder, !isRenderIdle else { return }
+        widgetThumbnailCaptureTask?.cancel()
+        let bridge = appGroupBridge
+        widgetThumbnailCaptureTask = Task.detached(priority: .utility) {
+            if delayMilliseconds > 0 {
+                try? await Task.sleep(for: .milliseconds(delayMilliseconds))
+            }
+            guard !Task.isCancelled else { return }
+            guard let jpeg = encoder.encodeJPEG(width: 480, quality: 72), !Task.isCancelled else { return }
+            bridge.publishThumbnail(jpeg, reloadTimeline: reloadTimeline)
+        }
+    }
+
+    private func startWidgetPeriodicThumbnailLoop() {
+        widgetPeriodicThumbnailTask?.cancel()
+        guard snapshotEncoder != nil else { return }
+        widgetPeriodicThumbnailTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(30))
+                guard !Task.isCancelled, let self else { break }
+                guard !self.isRenderIdle, !self.playback.isPaused else { continue }
+                self.scheduleWidgetThumbnailCapture(delayMilliseconds: 0, reloadTimeline: false)
+            }
+        }
     }
 
     // MARK: - Launch at Login
@@ -2396,6 +2640,7 @@ public final class AcidScopeAppController {
                 guard let self else { return }
                 self.activeAudioSource = self.audioEngine.activeSource
                 self.syncNDIHUDBurnIn()
+                self.syncWidgetState()
                 self.broadcastWebSocketEvent(.audioUpdated(self.currentAudioState()))
             }
         }
@@ -2415,6 +2660,7 @@ public final class AcidScopeAppController {
                 self.audioPermissionStatus = self.audioEngine.permissionStatus
                 self.lastError = "Tapped app exited (\(appName)). Audio capture stopped."
                 self.triggerHUDToast()
+                self.syncWidgetState()
                 self.broadcastWebSocketEvent(.audioUpdated(self.currentAudioState()))
             }
         }
@@ -2438,6 +2684,7 @@ public final class AcidScopeAppController {
                 } else {
                     self.activeAudioSource = self.audioEngine.activeSource
                     self.lastError = "Audio input disconnected (\(deviceName)). Audio capture stopped."
+                    self.syncWidgetState()
                     self.broadcastWebSocketEvent(.audioUpdated(self.currentAudioState()))
                 }
                 self.triggerHUDToast()
@@ -2529,6 +2776,7 @@ public final class AcidScopeAppController {
                             pauseWhenNoReceivers: self.ndiVideo.pauseWhenNoReceivers,
                             receiverCount: effectiveRX
                         )
+                        self.syncWidgetState()
                         self.broadcastWebSocketEvent(.videoUpdated(VideoState(local: self.localVideo, ndi: self.ndiVideo)))
                     }
                 }
@@ -2557,6 +2805,7 @@ public final class AcidScopeAppController {
                     )
                     self.updateRenderIdleState()
                     self.updateNDIActivityAssertion()
+                    self.syncWidgetState(scheduleThumbnail: self.isNDIStreamingActive)
                     self.broadcastWebSocketEvent(.videoUpdated(VideoState(local: self.localVideo, ndi: self.ndiVideo)))
                 }
             }
