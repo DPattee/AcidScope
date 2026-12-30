@@ -373,13 +373,14 @@ public final class PresetManager: @unchecked Sendable {
     public func addUserFolder(_ url: URL) async throws -> PresetRescanResponse {
         let normalized = PresetScanner.normalizedFolderURL(url)
         try await accessProvider.addFolder(normalized)
-        let snapshot = stateBox.withLock { state -> PresetLibraryStoreData in
+        let (snapshot, generation) = stateBox.withLock { state -> (PresetLibraryStoreData, Int) in
             if !state.store.userFolders.contains(where: { PresetScanner.normalizedFolderPath($0) == normalized.path }) {
                 state.store.userFolders.append(normalized.path)
             }
-            return state.store
+            state.snapshotGeneration &+= 1
+            return (state.store, state.snapshotGeneration)
         }
-        storeWriter.save(snapshot)
+        storeWriter.save(snapshot, generation: generation)
         let result = rescan()
         notifyLibraryChanged()
         return result
@@ -388,11 +389,12 @@ public final class PresetManager: @unchecked Sendable {
     public func removeUserFolder(_ url: URL) async throws -> PresetRescanResponse {
         let normalized = PresetScanner.normalizedFolderURL(url)
         try await accessProvider.removeFolder(normalized)
-        let snapshot = stateBox.withLock { state -> PresetLibraryStoreData in
+        let (snapshot, generation) = stateBox.withLock { state -> (PresetLibraryStoreData, Int) in
             state.store.userFolders.removeAll { PresetScanner.normalizedFolderPath($0) == normalized.path }
-            return state.store
+            state.snapshotGeneration &+= 1
+            return (state.store, state.snapshotGeneration)
         }
-        storeWriter.save(snapshot)
+        storeWriter.save(snapshot, generation: generation)
         let result = rescan()
         notifyLibraryChanged()
         return result
@@ -506,7 +508,7 @@ public final class PresetManager: @unchecked Sendable {
                 guard clampedLimit > 0, clampedOffset < total else {
                     return PresetListResponse(items: [], totalCount: total, limit: clampedLimit, offset: clampedOffset)
                 }
-                let end = min(total, clampedOffset + clampedLimit)
+                let end = clampedOffset + min(max(0, total - clampedOffset), clampedLimit)
                 var page: [PresetInfo] = []
                 page.reserveCapacity(end - clampedOffset)
                 for idx in clampedOffset..<end {
@@ -733,13 +735,13 @@ public final class PresetManager: @unchecked Sendable {
     }
 
     private func mutateStore<Result>(_ body: (inout State) -> Result?) -> Result? {
-        let outcome = stateBox.withLock { state -> (Result, PresetLibraryStoreData)? in
+        let outcome = stateBox.withLock { state -> (Result, PresetLibraryStoreData, Int)? in
             guard let result = body(&state) else { return nil }
             state.snapshotGeneration &+= 1
-            return (result, state.store)
+            return (result, state.store, state.snapshotGeneration)
         }
-        guard let (result, storeSnapshot) = outcome else { return nil }
-        storeWriter.save(storeSnapshot)
+        guard let (result, storeSnapshot, generation) = outcome else { return nil }
+        storeWriter.save(storeSnapshot, generation: generation)
         return result
     }
 

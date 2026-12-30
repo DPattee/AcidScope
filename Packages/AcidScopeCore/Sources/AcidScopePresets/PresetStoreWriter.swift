@@ -5,10 +5,15 @@ import Synchronization
 /// Guarantees strictly ordered disk writes (never clobbering newer edits with older snapshots)
 /// and supports asynchronous coalesced writes for responsive UI mutations plus synchronous `flush()`.
 final class PresetStoreWriter: @unchecked Sendable {
+    private struct PendingState {
+        var latestGeneration: Int = -1
+        var pending: PresetLibraryStoreData?
+    }
+
     private let storeURL: URL
     private let asyncMode: Bool
     private let queue = DispatchQueue(label: "com.acidscope.presets.store", qos: .utility)
-    private let pendingBox = Mutex<PresetLibraryStoreData?>(nil)
+    private let pendingBox = Mutex<PendingState>(PendingState())
 
     init(storeURL: URL, asyncMode: Bool) {
         self.storeURL = storeURL
@@ -19,11 +24,13 @@ final class PresetStoreWriter: @unchecked Sendable {
         flush()
     }
 
-    func save(_ data: PresetLibraryStoreData) {
+    func save(_ data: PresetLibraryStoreData, generation: Int) {
         if asyncMode {
-            let shouldSchedule = pendingBox.withLock { pending -> Bool in
-                let wasNil = (pending == nil)
-                pending = data
+            let shouldSchedule = pendingBox.withLock { state -> Bool in
+                guard generation > state.latestGeneration else { return false }
+                let wasNil = (state.pending == nil)
+                state.latestGeneration = generation
+                state.pending = data
                 return wasNil
             }
             if shouldSchedule {
@@ -33,8 +40,15 @@ final class PresetStoreWriter: @unchecked Sendable {
             }
         } else {
             queue.sync {
-                pendingBox.withLock { $0 = nil }
-                PresetStore.save(data, to: storeURL)
+                let shouldWrite = pendingBox.withLock { state -> Bool in
+                    guard generation > state.latestGeneration else { return false }
+                    state.latestGeneration = generation
+                    state.pending = nil
+                    return true
+                }
+                if shouldWrite {
+                    PresetStore.save(data, to: storeURL)
+                }
             }
         }
     }
@@ -46,9 +60,9 @@ final class PresetStoreWriter: @unchecked Sendable {
     }
 
     private func drainPending() {
-        while let next = pendingBox.withLock({ pending -> PresetLibraryStoreData? in
-            let current = pending
-            pending = nil
+        while let next = pendingBox.withLock({ state -> PresetLibraryStoreData? in
+            let current = state.pending
+            state.pending = nil
             return current
         }) {
             PresetStore.save(next, to: storeURL)

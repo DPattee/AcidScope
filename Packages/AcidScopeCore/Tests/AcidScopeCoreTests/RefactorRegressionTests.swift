@@ -1,6 +1,6 @@
 import AcidScopeAudio
 import AcidScopeControl
-import AcidScopePresets
+@testable import AcidScopePresets
 import AcidScopeProtocol
 import AcidScopeRender
 import CoreAudio
@@ -367,5 +367,39 @@ struct RefactorRegressionTests {
         #expect(clampedNDI.width == 7680)
         #expect(clampedNDI.height == 4320)
         #expect(NDIVideoState(fps: .nan).clamped().fps == 60.0)
+    }
+
+    // MARK: - PresetStoreWriter Monotonic Generation & Overflow-Safe listPage
+
+    @Test func presetStoreWriterIgnoresStaleGenerationsAndListPageHandlesIntMax() {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("acidscope-writer-test-\(UUID().uuidString)")
+        let storeURL = tempDir.appendingPathComponent("preset-library.json")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let writer = PresetStoreWriter(storeURL: storeURL, asyncMode: true)
+        var newer = PresetLibraryStoreData()
+        newer.favoriteIds = ["new-fav"]
+        var stale = PresetLibraryStoreData()
+        stale.favoriteIds = ["old-fav"]
+
+        writer.save(newer, generation: 5)
+        writer.save(stale, generation: 3)
+        writer.flush()
+
+        let loaded = PresetStore.load(from: storeURL)
+        #expect(loaded.favoriteIds == ["new-fav"])
+
+        let presetsDir = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("ThirdParty/Presets", isDirectory: true)
+        let manager = PresetManager(bundledFolder: presetsDir, storeURL: storeURL, enableFileWatcher: false)
+        _ = manager.rescan()
+        let page = manager.listPage(limit: Int.max, offset: 1)
+        #expect(page.items.count == max(0, page.totalCount - 1))
     }
 }
