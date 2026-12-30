@@ -130,6 +130,7 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
     private var borderlessActive = false
     private var modalOverlaySuppressed = false
     private var pendingModeAfterExitFullScreen: (mode: LocalDisplayMode, displayId: String?)?
+    private var pendingCloseAfterExitFullScreen = false
     private var savedWindowFrame: NSRect?
     private var savedStyleMask: NSWindow.StyleMask?
     private var savedLevel: NSWindow.Level?
@@ -181,6 +182,7 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func open() {
+        pendingCloseAfterExitFullScreen = false
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
         installEventMonitors()
@@ -196,7 +198,13 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
         removeEventMonitors()
         controller.setVisualizerDisplaySyncActive(false)
         controller.setVisualizerVisible(false)
-        window?.orderOut(nil)
+        if let window, window.styleMask.contains(.fullScreen) {
+            pendingCloseAfterExitFullScreen = true
+            window.toggleFullScreen(nil)
+        } else {
+            pendingCloseAfterExitFullScreen = false
+            window?.orderOut(nil)
+        }
     }
 
     func apply(mode: LocalDisplayMode, displayId: String?) {
@@ -271,6 +279,7 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         pendingModeAfterExitFullScreen = nil
+        pendingCloseAfterExitFullScreen = false
         exitBorderlessFullscreenIfNeeded()
         showCursorIfNeeded()
         removeEventMonitors()
@@ -285,6 +294,12 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
+        if pendingCloseAfterExitFullScreen {
+            pendingCloseAfterExitFullScreen = false
+            showCursorIfNeeded()
+            window?.orderOut(nil)
+            return
+        }
         if let pending = pendingModeAfterExitFullScreen {
             pendingModeAfterExitFullScreen = nil
             apply(mode: pending.mode, displayId: pending.displayId)
@@ -299,6 +314,10 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
 
     func windowDidFailToExitFullScreen(_ window: NSWindow, error: any Error) {
         pendingModeAfterExitFullScreen = nil
+        if pendingCloseAfterExitFullScreen {
+            pendingCloseAfterExitFullScreen = false
+            window.orderOut(nil)
+        }
     }
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
@@ -365,6 +384,7 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
         borderlessActive = false
         window.level = savedLevel ?? .normal
         window.styleMask = savedStyleMask ?? [.titled, .closable, .miniaturizable, .resizable]
+        window.title = "AcidScope Visualizer"
         if let savedWindowFrame {
             window.setFrame(savedWindowFrame, display: true)
         }
@@ -376,10 +396,12 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
 
     private func scheduleCursorHide() {
         cursorHideTimer?.invalidate()
-        guard borderlessActive || (window?.styleMask.contains(.fullScreen) == true) else { return }
+        guard !modalOverlaySuppressed,
+              borderlessActive || (window?.styleMask.contains(.fullScreen) == true) else { return }
         cursorHideTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self,
+                      !self.modalOverlaySuppressed,
                       let window = self.window,
                       self.borderlessActive || window.styleMask.contains(.fullScreen),
                       NSMouseInRect(NSEvent.mouseLocation, window.frame, false) else {
