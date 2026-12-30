@@ -35,6 +35,7 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
         var ioProcID: AudioDeviceIOProcID?
         var sampleRate: Double = 48_000.0
         var isRunning: Bool = false
+        var sessionGeneration: UInt64 = 0
         var activeDisplayName: String = "System Audio"
         var activeIdentifier: String?
         var activeType: AudioSourceType = .systemTap
@@ -309,6 +310,15 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
         }
     }
 
+    private func stopIfMatching(generation: UInt64) -> Bool {
+        lifecycleLock.withLock { _ in
+            let matches = stateBox.withLock { $0.isRunning && $0.sessionGeneration == generation }
+            guard matches else { return false }
+            stopLocked()
+            return true
+        }
+    }
+
     private func stopLocked() {
         let snapshot = stateBox.withLock { state -> (AudioDeviceID, AudioDeviceIOProcID?, AudioObjectID, ListenerBlockBox?, DispatchSourceTimer?) in
             let aggID = state.aggregateDeviceID
@@ -324,6 +334,7 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
             state.sampleRateListener = nil
             state.watchdogTimer = nil
             state.isRunning = false
+            state.sessionGeneration &+= 1
             return (aggID, proc, tap, srListener, timer)
         }
 
@@ -462,6 +473,7 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
             state.ioProcID = createdProc
             state.sampleRate = sr
             state.isRunning = true
+            state.sessionGeneration &+= 1
             state.activeType = type
             state.activeIdentifier = identifier
             state.activeDisplayName = displayName
@@ -532,24 +544,19 @@ public final class ProcessTapSource: SystemAudioCaptureProvider, @unchecked Send
                 appsCallback?(scan.apps)
             }
 
-            let tapCheck = self.stateBox.withLock { state -> ([AudioObjectID], String)? in
+            let tapCheck = self.stateBox.withLock { state -> ([AudioObjectID], String, UInt64)? in
                 guard state.isRunning, state.activeType == .appTap, !state.targetObjectIDs.isEmpty else {
                     return nil
                 }
-                return (state.targetObjectIDs, state.activeDisplayName)
+                return (state.targetObjectIDs, state.activeDisplayName, state.sessionGeneration)
             }
-            if let (targetIDs, displayName) = tapCheck {
+            if let (targetIDs, displayName, generation) = tapCheck {
                 let liveIDs = Set(CoreAudioUtilities.allProcessObjectIDs())
                 let hasLiveTarget = targetIDs.contains { liveIDs.contains($0) }
                 if !hasLiveTarget {
                     // Dispatch off `listenerQueue` to prevent AB-BA deadlocks with HAL listener removal.
                     self.disconnectQueue.async { [weak self] in
-                        guard let self else { return }
-                        let stillSame = self.stateBox.withLock { state in
-                            state.isRunning && state.activeType == .appTap && state.targetObjectIDs == targetIDs
-                        }
-                        guard stillSame else { return }
-                        self.stopSync()
+                        guard let self, self.stopIfMatching(generation: generation) else { return }
                         let exitCallback = self.callbacksBox.withLock { $0.onTargetProcessExited }
                         exitCallback?(displayName)
                     }

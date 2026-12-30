@@ -5,6 +5,7 @@ import AcidScopeProtocol
 import AcidScopeRender
 import CoreAudio
 import Foundation
+import Synchronization
 import Testing
 
 struct RefactorRegressionTests {
@@ -401,5 +402,24 @@ struct RefactorRegressionTests {
         _ = manager.rescan()
         let page = manager.listPage(limit: Int.max, offset: 1)
         #expect(page.items.count == max(0, page.totalCount - 1))
+    }
+
+    // MARK: - AudioEngineManager Stopped State Callback Guard
+
+    @Test func audioEngineManagerIgnoresInputCallbacksWhenStopped() {
+        let manager = AudioEngineManager()
+        let sawRateChange = Mutex<Bool>(false)
+        let sawDisconnect = Mutex<Bool>(false)
+        manager.onSampleRateChanged = { _ in sawRateChange.withLock { $0 = true } }
+        manager.onActiveInputDeviceDisconnected = { _ in sawDisconnect.withLock { $0 = true } }
+
+        #expect(manager.activeSource == .stopped)
+        manager.inputSource.onSampleRateChanged?(96_000.0)
+        manager.inputSource.onActiveDeviceDisconnected?("TestMic")
+
+        #expect(manager.activeSource == .stopped)
+        #expect(manager.activeSource.sampleRate == nil)
+        #expect(!sawRateChange.withLock { $0 })
+        #expect(!sawDisconnect.withLock { $0 })
     }
 }

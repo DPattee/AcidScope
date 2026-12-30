@@ -30,6 +30,7 @@ public final class CoreAudioInputSource: @unchecked Sendable {
         var ioProcID: AudioDeviceIOProcID?
         var sampleRate: Double = 48_000.0
         var isRunning: Bool = false
+        var sessionGeneration: UInt64 = 0
         var sampleRateListener: ListenerBlockBox?
         var isAliveListener: ListenerBlockBox?
         var devicesListener: ListenerBlockBox?
@@ -224,20 +225,21 @@ public final class CoreAudioInputSource: @unchecked Sendable {
             let srStatus = AudioObjectAddPropertyListenerBlock(resolvedID, &srAddress, listenerQueue, srListener)
             let installedSRListener: ListenerBlockBox? = (srStatus == noErr) ? ListenerBlockBox(block: srListener) : nil
 
+            let nextGeneration = stateLock.withLock { $0.sessionGeneration &+ 1 }
+
             let aliveListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
                 guard let self else { return }
                 guard !CoreAudioUtilities.isDeviceAlive(resolvedID) else { return }
                 let disconnectedName = self.stateLock.withLock { state -> String? in
-                    guard state.deviceID == resolvedID, state.isRunning else { return nil }
+                    guard state.deviceID == resolvedID,
+                          state.isRunning,
+                          state.sessionGeneration == nextGeneration else { return nil }
                     return state.deviceName
                 }
                 if let disconnectedName {
                     // Dispatch off `listenerQueue` to prevent AB-BA deadlocks with HAL listener removal.
                     self.disconnectQueue.async { [weak self] in
-                        guard let self else { return }
-                        let stillSame = self.stateLock.withLock { $0.deviceID == resolvedID && $0.isRunning }
-                        guard stillSame else { return }
-                        self.stop()
+                        guard let self, self.stopIfMatching(generation: nextGeneration) else { return }
                         let cb = self.callbacksBox.withLock { $0.onActiveDeviceDisconnected }
                         cb?(disconnectedName)
                     }
@@ -259,6 +261,7 @@ public final class CoreAudioInputSource: @unchecked Sendable {
                 state.ioProcID = createdProc
                 state.sampleRate = sr
                 state.isRunning = true
+                state.sessionGeneration = nextGeneration
                 state.sampleRateListener = installedSRListener
                 state.isAliveListener = installedAliveListener
             }
@@ -268,6 +271,15 @@ public final class CoreAudioInputSource: @unchecked Sendable {
     public func stop() {
         lifecycleLock.withLock { _ in
             stopLocked()
+        }
+    }
+
+    private func stopIfMatching(generation: UInt64) -> Bool {
+        lifecycleLock.withLock { _ in
+            let matches = stateLock.withLock { $0.isRunning && $0.sessionGeneration == generation }
+            guard matches else { return false }
+            stopLocked()
+            return true
         }
     }
 
@@ -283,6 +295,7 @@ public final class CoreAudioInputSource: @unchecked Sendable {
             state.channelCount = 2
             state.ioProcID = nil
             state.isRunning = false
+            state.sessionGeneration &+= 1
             state.sampleRateListener = nil
             state.isAliveListener = nil
             return (id, proc, srListener, aliveListener)
@@ -324,17 +337,14 @@ public final class CoreAudioInputSource: @unchecked Sendable {
             let devicesCallback = self.callbacksBox.withLock { $0.onDevicesChanged }
             devicesCallback?(devices)
 
-            let activeCheck = self.stateLock.withLock { state -> (String, String)? in
+            let activeCheck = self.stateLock.withLock { state -> (String, String, UInt64)? in
                 guard state.isRunning, let uid = state.deviceUID else { return nil }
-                return (uid, state.deviceName)
+                return (uid, state.deviceName, state.sessionGeneration)
             }
-            if let (uid, deviceName) = activeCheck,
+            if let (uid, deviceName, generation) = activeCheck,
                !devices.contains(where: { $0.uid == uid }) {
                 self.disconnectQueue.async { [weak self] in
-                    guard let self else { return }
-                    let stillMissing = self.stateLock.withLock { $0.isRunning && $0.deviceUID == uid }
-                    guard stillMissing else { return }
-                    self.stop()
+                    guard let self, self.stopIfMatching(generation: generation) else { return }
                     let disconnectCallback = self.callbacksBox.withLock { $0.onActiveDeviceDisconnected }
                     disconnectCallback?(deviceName)
                 }

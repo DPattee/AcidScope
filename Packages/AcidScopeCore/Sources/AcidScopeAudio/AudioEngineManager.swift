@@ -22,6 +22,7 @@ public final class AudioEngineManager: @unchecked Sendable {
 
     private struct ActiveSession: Sendable {
         var token: UInt64 = 0
+        var isActive: Bool = false
         var source: ActiveAudioSource = .stopped
     }
 
@@ -86,8 +87,9 @@ public final class AudioEngineManager: @unchecked Sendable {
         provider.onTargetProcessExited = { [weak self] appName in
             guard let self else { return }
             let didStop = self.activeSessionBox.withLock { session -> Bool in
-                guard session.source.type == .appTap else { return false }
+                guard session.isActive, session.source.type == .appTap else { return false }
                 session.token &+= 1
+                session.isActive = false
                 session.source = .stopped
                 return true
             }
@@ -100,7 +102,7 @@ public final class AudioEngineManager: @unchecked Sendable {
         provider.onSampleRateChanged = { [weak self] newRate in
             guard let self else { return }
             let updated = self.activeSessionBox.withLock { session -> Bool in
-                guard session.source.type == .systemTap || session.source.type == .appTap else { return false }
+                guard session.isActive, session.source.type == .systemTap || session.source.type == .appTap else { return false }
                 session.source.sampleRate = newRate
                 return true
             }
@@ -113,7 +115,7 @@ public final class AudioEngineManager: @unchecked Sendable {
         self.inputSource.onSampleRateChanged = { [weak self] newRate in
             guard let self else { return }
             let updated = self.activeSessionBox.withLock { session -> Bool in
-                guard session.source.type == .inputDevice else { return false }
+                guard session.isActive, session.source.type == .inputDevice else { return false }
                 session.source.sampleRate = newRate
                 return true
             }
@@ -126,8 +128,9 @@ public final class AudioEngineManager: @unchecked Sendable {
         self.inputSource.onActiveDeviceDisconnected = { [weak self] deviceName in
             guard let self else { return }
             let didStop = self.activeSessionBox.withLock { session -> Bool in
-                guard session.source.type == .inputDevice else { return false }
+                guard session.isActive, session.source.type == .inputDevice else { return false }
                 session.token &+= 1
+                session.isActive = false
                 session.source = .stopped
                 return true
             }
@@ -140,7 +143,7 @@ public final class AudioEngineManager: @unchecked Sendable {
         self.ndiAudioSource.onConnectionStateChanged = { [weak self] state in
             guard let self else { return }
             let updated = self.activeSessionBox.withLock { session -> Bool in
-                guard session.source.type == .ndi else { return false }
+                guard session.isActive, session.source.type == .ndi else { return false }
                 session.source.ndiConnectionState = state
                 return true
             }
@@ -153,7 +156,7 @@ public final class AudioEngineManager: @unchecked Sendable {
         self.ndiAudioSource.onFormatChanged = { [weak self] newRate, newChannels in
             guard let self else { return }
             let updated = self.activeSessionBox.withLock { session -> Bool in
-                guard session.source.type == .ndi else { return false }
+                guard session.isActive, session.source.type == .ndi else { return false }
                 session.source.sampleRate = newRate
                 session.source.channels = newChannels
                 return true
@@ -248,6 +251,7 @@ public final class AudioEngineManager: @unchecked Sendable {
             // Publish provisional `.ndi` session BEFORE starting so immediate `.connecting`/`.connected`/format callbacks are never dropped or overwritten.
             let provisionalToken = activeSessionBox.withLock { session -> UInt64 in
                 session.token &+= 1
+                session.isActive = true
                 session.source = ActiveAudioSource(
                     type: .ndi,
                     identifier: name,
@@ -266,6 +270,7 @@ public final class AudioEngineManager: @unchecked Sendable {
                 activeSessionBox.withLock { session in
                     if session.token == provisionalToken {
                         session.token &+= 1
+                        session.isActive = false
                         session.source = .stopped
                     }
                 }
@@ -284,6 +289,7 @@ public final class AudioEngineManager: @unchecked Sendable {
 
             let provisionalToken = activeSessionBox.withLock { session -> UInt64 in
                 session.token &+= 1
+                session.isActive = true
                 session.source = ActiveAudioSource(
                     type: .systemTap,
                     identifier: nil,
@@ -301,6 +307,7 @@ public final class AudioEngineManager: @unchecked Sendable {
                 activeSessionBox.withLock { session in
                     if session.token == provisionalToken {
                         session.token &+= 1
+                        session.isActive = false
                         session.source = .stopped
                     }
                 }
@@ -329,6 +336,7 @@ public final class AudioEngineManager: @unchecked Sendable {
 
             let provisionalToken = activeSessionBox.withLock { session -> UInt64 in
                 session.token &+= 1
+                session.isActive = true
                 session.source = ActiveAudioSource(
                     type: .appTap,
                     identifier: bundleIdOrPid,
@@ -346,6 +354,7 @@ public final class AudioEngineManager: @unchecked Sendable {
                 activeSessionBox.withLock { session in
                     if session.token == provisionalToken {
                         session.token &+= 1
+                        session.isActive = false
                         session.source = .stopped
                     }
                 }
@@ -370,7 +379,7 @@ public final class AudioEngineManager: @unchecked Sendable {
                let currentUID = inputSource.activeDeviceUID,
                let uid, !uid.isEmpty,
                currentUID == uid,
-               activeSessionBox.withLock({ $0.source.type == .inputDevice }) {
+               activeSessionBox.withLock({ $0.isActive && $0.source.type == .inputDevice }) {
                 inputSource.setChannelOffset(clampedOffset)
                 return activeSessionBox.withLock { session in
                     session.source.channelOffset = clampedOffset
@@ -384,6 +393,7 @@ public final class AudioEngineManager: @unchecked Sendable {
 
             let provisionalToken = activeSessionBox.withLock { session -> UInt64 in
                 session.token &+= 1
+                session.isActive = true
                 session.source = ActiveAudioSource(
                     type: .inputDevice,
                     identifier: uid,
@@ -401,6 +411,7 @@ public final class AudioEngineManager: @unchecked Sendable {
                 activeSessionBox.withLock { session in
                     if session.token == provisionalToken {
                         session.token &+= 1
+                        session.isActive = false
                         session.source = .stopped
                     }
                 }
@@ -441,6 +452,7 @@ public final class AudioEngineManager: @unchecked Sendable {
     private func stopAllLocked() {
         activeSessionBox.withLock { session in
             session.token &+= 1
+            session.isActive = false
             session.source = .stopped
         }
         inputSource.stop()
