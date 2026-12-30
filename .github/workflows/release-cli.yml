@@ -80,7 +80,7 @@ jobs:
             arch: arm64
     runs-on: ${{ matrix.runner }}
     container:
-      image: swift:6.0-noble
+      image: swift:6.4-noble
     steps:
       - uses: actions/checkout@v4
 
