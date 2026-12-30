@@ -16,6 +16,7 @@ public final class NDIAudioReceiveSource: @unchecked Sendable {
         let thread: Thread
         let exitSemaphore: DispatchSemaphore
         let stopSignal: DispatchSemaphore
+        let startGate: DispatchSemaphore
     }
 
     private struct State: @unchecked Sendable {
@@ -81,6 +82,16 @@ public final class NDIAudioReceiveSource: @unchecked Sendable {
 
         let normalizedURL = (urlAddress?.isEmpty == true) ? nil : urlAddress
         var pendingStateCallbacks: [(@Sendable (NDIConnectionState) -> Void, NDIConnectionState)] = []
+        var pendingStartGate: DispatchSemaphore?
+
+        // Fire callbacks strictly outside `lifecycleLock` (including on errors) before releasing the
+        // receive thread via `startGate`, so `.connecting` can never arrive after `.connected`.
+        defer {
+            for (cb, state) in pendingStateCallbacks {
+                cb(state)
+            }
+            pendingStartGate?.signal()
+        }
 
         try lifecycleLock.withLock { _ in
             if let cb = stopLocked() {
@@ -96,11 +107,14 @@ public final class NDIAudioReceiveSource: @unchecked Sendable {
 
             let exitSem = DispatchSemaphore(value: 0)
             let stopSig = DispatchSemaphore(value: 0)
+            let startGate = DispatchSemaphore(value: 0)
 
             let thread = Thread { [weak self] in
                 // Always signal exitSem even if `self` deallocated before thread entry (prevents deinit deadlock).
                 defer { exitSem.signal() }
-                self?.receiveLoop(
+                startGate.wait()
+                guard let self, !self.stopRequestedAtomic.load(ordering: .acquiring) else { return }
+                self.receiveLoop(
                     sourceName: trimmed,
                     urlAddress: normalizedURL,
                     stopSignal: stopSig
@@ -109,7 +123,7 @@ public final class NDIAudioReceiveSource: @unchecked Sendable {
             thread.name = "com.acidscope.audio.ndi.recv"
             thread.qualityOfService = .userInteractive
 
-            let handle = RunHandle(thread: thread, exitSemaphore: exitSem, stopSignal: stopSig)
+            let handle = RunHandle(thread: thread, exitSemaphore: exitSem, stopSignal: stopSig, startGate: startGate)
             let connectingCb = stateBox.withLock { state -> (@Sendable (NDIConnectionState) -> Void)? in
                 state.isRunning = true
                 state.runHandle = handle
@@ -123,12 +137,8 @@ public final class NDIAudioReceiveSource: @unchecked Sendable {
                 pendingStateCallbacks.append((connectingCb, .connecting))
             }
 
+            pendingStartGate = startGate
             thread.start()
-        }
-
-        // Fire callbacks strictly outside `lifecycleLock` so observers can never re-entrantly deadlock.
-        for (cb, state) in pendingStateCallbacks {
-            cb(state)
         }
     }
 
@@ -148,6 +158,7 @@ public final class NDIAudioReceiveSource: @unchecked Sendable {
         }
         if let handle = activeHandle {
             stopRequestedAtomic.store(true, ordering: .releasing)
+            handle.startGate.signal()
             handle.stopSignal.signal()
             handle.exitSemaphore.wait()
             stopRequestedAtomic.store(false, ordering: .releasing)
