@@ -136,19 +136,12 @@ public final class RenderCoordinator: @unchecked Sendable {
     /// Starts the dedicated GL render thread and waits for context initialization.
     /// Uses fresh per-run semaphores so init failures or restarts never corrupt semaphore state.
     public func start() throws {
-        let alreadyRunning = lifecycleLock.withLock { state -> Bool in
-            if state.isRunning { return true }
-            state.isRunning = true
-            return false
-        }
-        if alreadyRunning { return }
-
         let initSem = DispatchSemaphore(value: 0)
         let exitSem = DispatchSemaphore(value: 0)
         let initErrorBox = InitErrorBox()
 
         let thread = Thread { [weak self] in
-            // Unconditionally signal both semaphores on exit so callers/deinit never deadlock.
+            // Unconditionally signal exit semaphore on exit so callers/deinit never deadlock.
             defer { exitSem.signal() }
             guard let self else {
                 initErrorBox.set("RenderCoordinator deallocated before start")
@@ -160,18 +153,28 @@ public final class RenderCoordinator: @unchecked Sendable {
         thread.name = "com.acidscope.render.gl"
         thread.qualityOfService = .userInteractive
 
-        lifecycleLock.withLock { state in
-            state.runHandle = RunHandle(thread: thread, exitSemaphore: exitSem)
+        let handle = RunHandle(thread: thread, exitSemaphore: exitSem)
+        let alreadyRunning = lifecycleLock.withLock { state -> Bool in
+            if state.isRunning { return true }
+            state.isRunning = true
+            state.runHandle = handle
+            return false
         }
+        if alreadyRunning { return }
+
         thread.start()
 
         initSem.wait()
         if let err = initErrorBox.get() {
-            // Wait for thread teardown before returning error so clean restart is safe.
-            exitSem.wait()
-            lifecycleLock.withLock { state in
+            // Atomically claim the handle so concurrent `stop()` and failing `start()` never double-wait on `exitSem`.
+            let claimedByStart = lifecycleLock.withLock { state -> Bool in
+                guard state.runHandle?.thread === thread else { return false }
                 state.runHandle = nil
                 state.isRunning = false
+                return true
+            }
+            if claimedByStart {
+                exitSem.wait()
             }
             throw ProjectMEngineError.initializationFailed(err)
         }
