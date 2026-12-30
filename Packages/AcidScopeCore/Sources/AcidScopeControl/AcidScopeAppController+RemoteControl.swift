@@ -104,12 +104,14 @@ extension AcidScopeAppController {
                 bonjourAdvertiser.stop()
                 bonjourError = nil
             }
+            syncWidgetState()
             return actualPort
         } catch {
             isControlServerRunning = false
             controlServerBoundPort = nil
             controlServerError = error.localizedDescription
             bonjourAdvertiser.stop()
+            syncWidgetState()
             return nil
         }
     }
@@ -128,6 +130,7 @@ extension AcidScopeAppController {
             await server.stop()
             self?.isControlServerRunning = false
             self?.controlServerBoundPort = nil
+            self?.syncWidgetState()
         }
     }
 
@@ -139,6 +142,7 @@ extension AcidScopeAppController {
         await controlAPIServer?.stop()
         isControlServerRunning = false
         controlServerBoundPort = nil
+        syncWidgetState()
     }
 
     public func updateRemoteControlSettings(_ settings: RemoteControlSettings, restartIfNeeded: Bool = true) {
@@ -152,6 +156,7 @@ extension AcidScopeAppController {
         )
         remoteControlSettings = normalized
         persistAppSettings()
+        syncWidgetState()
 
         let auth = authManager
         let sid = serverId

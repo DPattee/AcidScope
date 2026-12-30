@@ -5,12 +5,28 @@ import SwiftUI
 
 @MainActor
 final class AcidScopeAppDelegate: NSObject, NSApplicationDelegate {
-    let controller = AcidScopeAppController()
+    let controller: AcidScopeAppController
     private var visualizerController: VisualizerWindowController?
+    private var isUpdaterPresentingUI = false
+
+    override init() {
+        var onUpdaterUIChanged: (@MainActor (Bool) -> Void)?
+        let updaterProvider = SoftwareUpdaterFactory.makeDefault { presenting in
+            onUpdaterUIChanged?(presenting)
+        }
+        self.controller = AcidScopeAppController(softwareUpdaterProvider: updaterProvider)
+        super.init()
+        onUpdaterUIChanged = { [weak self] presenting in
+            self?.handleUpdaterUIPresentationChanged(presenting)
+        }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let viz = VisualizerWindowController(controller: controller)
         self.visualizerController = viz
+        if isUpdaterPresentingUI {
+            viz.setModalOverlaySuppressed(true)
+        }
 
         controller.onToggleVisualizerWindow = { [weak self] open in
             guard let self else { return }
@@ -25,6 +41,11 @@ final class AcidScopeAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         controller.bootstrap()
+    }
+
+    private func handleUpdaterUIPresentationChanged(_ presenting: Bool) {
+        isUpdaterPresentingUI = presenting
+        visualizerController?.setModalOverlaySuppressed(presenting)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -44,7 +65,16 @@ struct AcidScopeMacApp: App {
     var body: some Scene {
         Window("AcidScope Settings", id: "controls") {
             ControlWindowView(controller: appDelegate.controller)
+                .onOpenURL { url in
+                    guard url.scheme?.lowercased() == "acidscope" else { return }
+                    let host = url.host?.lowercased() ?? ""
+                    NSApplication.shared.activate(ignoringOtherApps: true)
+                    if host == "visualizer" {
+                        appDelegate.controller.setVisualizerOpen(true)
+                    }
+                }
         }
+        .handlesExternalEvents(matching: Set(["open", "visualizer"]))
         .defaultSize(width: 900, height: 620)
         .commands {
             CommandGroup(replacing: .appInfo) {
@@ -60,8 +90,14 @@ struct AcidScopeMacApp: App {
                     }
                     let paragraph = NSMutableParagraphStyle()
                     paragraph.alignment = .center
+                    let thirdPartyNotice: String
+                    if appDelegate.controller.isSoftwareUpdaterAvailable {
+                        thirdPartyNotice = "NDI® is a registered trademark of Vizrt NDI AB.\nIncludes libprojectM (LGPL-2.1), Sparkle (MIT), and MIT-licensed starter presets."
+                    } else {
+                        thirdPartyNotice = "NDI® is a registered trademark of Vizrt NDI AB.\nIncludes libprojectM (LGPL-2.1) and MIT-licensed starter presets."
+                    }
                     let credits = NSAttributedString(
-                        string: "NDI® is a registered trademark of Vizrt NDI AB.\nIncludes libprojectM (LGPL-2.1) and MIT-licensed starter presets.",
+                        string: thirdPartyNotice,
                         attributes: [
                             .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
                             .foregroundColor: NSColor.secondaryLabelColor,
@@ -75,6 +111,9 @@ struct AcidScopeMacApp: App {
                         ]
                     )
                 }
+            }
+            CommandGroup(after: .appInfo) {
+                CheckForUpdatesCommandView(controller: appDelegate.controller)
             }
         }
 
@@ -252,10 +291,31 @@ private struct MenuBarMenuView: View {
                 set: { controller.setNDIVideoEnabled($0) }
             )
         )
+        if controller.isSoftwareUpdaterAvailable {
+            Divider()
+            Button("Check for Updates…") {
+                controller.checkForUpdates()
+            }
+            .disabled(!controller.canCheckForUpdates)
+        }
         Divider()
         Button("Quit AcidScope") {
             NSApplication.shared.terminate(nil)
         }
         .keyboardShortcut("q")
+    }
+}
+
+@MainActor
+private struct CheckForUpdatesCommandView: View {
+    let controller: AcidScopeAppController
+
+    var body: some View {
+        if controller.isSoftwareUpdaterAvailable {
+            Button("Check for Updates…") {
+                controller.checkForUpdates()
+            }
+            .disabled(!controller.canCheckForUpdates)
+        }
     }
 }

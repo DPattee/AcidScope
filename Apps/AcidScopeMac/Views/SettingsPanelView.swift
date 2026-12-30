@@ -136,6 +136,106 @@ struct SettingsPanelView: View {
                 } label: {
                     Label("Startup", systemImage: "power")
                 }
+
+                if controller.isSoftwareUpdaterAvailable {
+                    GroupBox {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Automatically check for updates")
+                                        .font(.caption)
+                                        .foregroundStyle(palette.primaryText)
+                                    Text("Periodically check for new AcidScope releases in the background.")
+                                        .font(.caption2)
+                                        .foregroundStyle(palette.secondaryText)
+                                }
+
+                                Spacer()
+
+                                Toggle(
+                                    "Automatically check for updates",
+                                    isOn: Binding(
+                                        get: { controller.automaticallyChecksForUpdates },
+                                        set: { controller.setAutomaticallyChecksForUpdates($0) }
+                                    )
+                                )
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                                .disabled(!controller.softwareUpdaterState.isConfigured)
+                            }
+
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Automatically download updates")
+                                        .font(.caption)
+                                        .foregroundStyle(palette.primaryText)
+                                    Text("Download verified updates silently so they are ready to install.")
+                                        .font(.caption2)
+                                        .foregroundStyle(palette.secondaryText)
+                                }
+
+                                Spacer()
+
+                                Toggle(
+                                    "Automatically download updates",
+                                    isOn: Binding(
+                                        get: { controller.automaticallyDownloadsUpdates },
+                                        set: { controller.setAutomaticallyDownloadsUpdates($0) }
+                                    )
+                                )
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                                .disabled(!controller.softwareUpdaterState.isConfigured || !controller.automaticallyChecksForUpdates)
+                            }
+
+                            Divider()
+                                .overlay(palette.bezel.opacity(0.6))
+
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(currentVersionSummary)
+                                        .font(.caption)
+                                        .foregroundStyle(palette.primaryText)
+                                    if let lastCheckDate = controller.lastUpdateCheckDate {
+                                        TimelineView(.periodic(from: .now, by: 30)) { context in
+                                            Text(lastCheckedSummary(for: lastCheckDate, relativeTo: context.date))
+                                                .font(.caption2)
+                                                .foregroundStyle(palette.secondaryText)
+                                        }
+                                    } else {
+                                        Text("Last checked: Never")
+                                            .font(.caption2)
+                                            .foregroundStyle(palette.secondaryText)
+                                    }
+                                }
+
+                                Spacer()
+
+                                Button("Check for Updates…") {
+                                    controller.checkForUpdates()
+                                }
+                                .controlSize(.small)
+                                .disabled(!controller.canCheckForUpdates)
+                            }
+
+                            if let error = controller.softwareUpdaterError {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundStyle(palette.warning)
+                                    Text(error)
+                                        .font(.caption2)
+                                        .foregroundStyle(palette.danger)
+                                    Spacer()
+                                }
+                            }
+                        }
+                        .padding(6)
+                    } label: {
+                        Label("Software Updates", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                }
             }
             .padding(14)
         }
@@ -208,6 +308,28 @@ struct SettingsPanelView: View {
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+    }
+
+    private var currentVersionSummary: String {
+        let info = Bundle.main.infoDictionary
+        let shortVersion = info?["CFBundleShortVersionString"] as? String ?? "1.0"
+        let buildVersion = info?["CFBundleVersion"] as? String ?? "0"
+        return "Version \(shortVersion) (\(buildVersion))"
+    }
+
+    private static let lastCheckedFormatter: RelativeDateTimeFormatter = {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .full
+        formatter.dateTimeStyle = .named
+        return formatter
+    }()
+
+    private func lastCheckedSummary(for date: Date, relativeTo now: Date) -> String {
+        let elapsed = now.timeIntervalSince(date)
+        if elapsed < 60 && elapsed >= -5 {
+            return "Last checked: Just now"
+        }
+        return "Last checked: \(Self.lastCheckedFormatter.localizedString(for: date, relativeTo: now))"
     }
 
     private func appearanceIcon(for mode: UIAppearanceMode) -> String {

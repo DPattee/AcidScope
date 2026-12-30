@@ -74,6 +74,7 @@ extension AcidScopeAppController {
             persistAppSettings()
             triggerHUDToast()
             syncNDIHUDBurnIn()
+            syncWidgetState()
             broadcastWebSocketEvent(.audioUpdated(currentAudioState()))
         } catch {
             activeAudioSource = audioEngine.activeSource
@@ -92,6 +93,7 @@ extension AcidScopeAppController {
             lastError = nil
             persistAppSettings()
             triggerHUDToast()
+            syncWidgetState()
             broadcastWebSocketEvent(.audioUpdated(currentAudioState()))
         } catch {
             activeAudioSource = audioEngine.activeSource
@@ -111,6 +113,7 @@ extension AcidScopeAppController {
             lastError = nil
             persistAppSettings()
             triggerHUDToast()
+            syncWidgetState()
             broadcastWebSocketEvent(.audioUpdated(currentAudioState()))
         } catch {
             activeAudioSource = audioEngine.activeSource
@@ -135,6 +138,7 @@ extension AcidScopeAppController {
             lastError = nil
             persistAppSettings()
             triggerHUDToast()
+            syncWidgetState()
             broadcastWebSocketEvent(.audioUpdated(currentAudioState()))
         } catch {
             activeAudioSource = audioEngine.activeSource
@@ -159,6 +163,7 @@ extension AcidScopeAppController {
         if muteChanged {
             triggerHUDToast()
         }
+        syncWidgetState()
         broadcastWebSocketEvent(.audioUpdated(currentAudioState()))
     }
 
@@ -243,6 +248,7 @@ extension AcidScopeAppController {
             updateDisplaySleepAssertion()
             onToggleVisualizerWindow?(false)
         }
+        syncWidgetState(scheduleThumbnail: isVisualizerOpen || isNDIStreamingActive)
         broadcastWebSocketEvent(.videoUpdated(VideoState(local: localVideo, ndi: ndiVideo)))
     }
 
@@ -284,16 +290,24 @@ extension AcidScopeAppController {
 
     public func setControlPreviewVisible(_ visible: Bool) {
         guard isControlPreviewVisible != visible else { return }
+        let wasIdle = isRenderIdle
         isControlPreviewVisible = visible
         updateRenderIdleState()
+        if wasIdle && !isRenderIdle {
+            scheduleWidgetThumbnailCapture(delayMilliseconds: 450)
+        }
     }
 
     public func setVisualizerVisible(_ visible: Bool) {
         guard isVisualizerVisible != visible else { return }
+        let wasIdle = isRenderIdle
         isVisualizerVisible = visible
         updateDisplaySyncState()
         renderCoordinator?.setTargetFPS(effectiveTargetFPS())
         updateRenderIdleState()
+        if wasIdle && !isRenderIdle {
+            scheduleWidgetThumbnailCapture(delayMilliseconds: 450)
+        }
     }
 
     public func setVisualizerScreenMaxFPS(_ maxFPS: Int?) {
@@ -337,6 +351,7 @@ extension AcidScopeAppController {
         updateNDIActivityAssertion()
         syncNDIHUDBurnIn()
         persistAppSettings()
+        syncWidgetState(scheduleThumbnail: isVisualizerOpen || isNDIStreamingActive)
         broadcastWebSocketEvent(.videoUpdated(VideoState(local: localVideo, ndi: updated)))
     }
 
@@ -450,6 +465,7 @@ extension AcidScopeAppController {
         updateDisplaySleepAssertion()
         persistAppSettings()
         onApplyVisualizerMode?(mode, targetDisplay)
+        syncWidgetState(scheduleThumbnail: isVisualizerOpen || isNDIStreamingActive)
         broadcastWebSocketEvent(.videoUpdated(VideoState(local: localVideo, ndi: ndiVideo)))
     }
 
@@ -458,6 +474,7 @@ extension AcidScopeAppController {
         localVideo.enabled = isVisualizerOpen
         localVideo.mode = mode
         persistAppSettings()
+        syncWidgetState()
         broadcastWebSocketEvent(.videoUpdated(VideoState(local: localVideo, ndi: ndiVideo)))
     }
 

@@ -1,0 +1,304 @@
+{
+  "$schema": "https://schemas.elgato.com/streamdeck/plugins/manifest.json",
+  "Name": "AcidScope",
+  "UUID": "com.acidscope.streamdeck",
+  "Author": "AcidScope",
+  "Category": "AcidScope",
+  "CategoryIcon": "imgs/plugin/category",
+  "CodePath": "bin/plugin.js",
+  "Description": "Control AcidScope real-time MilkDrop audio visualizer presets, playback, audio mute, and NDI output over REST and WebSocket.",
+  "Icon": "imgs/plugin/icon",
+  "PropertyInspectorPath": "ui/inspector.html",
+  "SDKVersion": 2,
+  "Version": "1.0.0.0",
+  "Software": {
+    "MinimumVersion": "6.5"
+  },
+  "Nodejs": {
+    "Version": "20",
+    "Debug": "enabled"
+  },
+  "OS": [
+    {
+      "Platform": "mac",
+      "MinimumVersion": "12"
+    },
+    {
+      "Platform": "windows",
+      "MinimumVersion": "10"
+    }
+  ],
+  "Actions": [
+    {
+      "UUID": "com.acidscope.streamdeck.preset-next",
+      "Name": "Next Preset",
+      "Tooltip": "Advance to the next MilkDrop preset",
+      "Icon": "imgs/actions/preset-next/icon",
+      "Controllers": [
+        "Keypad"
+      ],
+      "States": [
+        {
+          "Image": "imgs/actions/preset-next/key",
+          "TitleAlignment": "bottom"
+        }
+      ]
+    },
+    {
+      "UUID": "com.acidscope.streamdeck.preset-prev",
+      "Name": "Previous Preset",
+      "Tooltip": "Return to the previous preset in history",
+      "Icon": "imgs/actions/preset-prev/icon",
+      "Controllers": [
+        "Keypad"
+      ],
+      "States": [
+        {
+          "Image": "imgs/actions/preset-prev/key",
+          "TitleAlignment": "bottom"
+        }
+      ]
+    },
+    {
+      "UUID": "com.acidscope.streamdeck.preset-random",
+      "Name": "Random Preset",
+      "Tooltip": "Jump to a random preset (optional Favorite, Tag, or Playlist filter)",
+      "Icon": "imgs/actions/preset-random/icon",
+      "Controllers": [
+        "Keypad"
+      ],
+      "States": [
+        {
+          "Image": "imgs/actions/preset-random/key",
+          "TitleAlignment": "bottom"
+        }
+      ]
+    },
+    {
+      "UUID": "com.acidscope.streamdeck.preset-select",
+      "Name": "Select Preset",
+      "Tooltip": "Load a specific AcidScope preset by ID or slug",
+      "Icon": "imgs/actions/preset-select/icon",
+      "Controllers": [
+        "Keypad"
+      ],
+      "DisableAutomaticStates": true,
+      "States": [
+        {
+          "Image": "imgs/actions/preset-select/off",
+          "TitleAlignment": "bottom"
+        },
+        {
+          "Image": "imgs/actions/preset-select/on",
+          "TitleAlignment": "bottom"
+        }
+      ]
+    },
+    {
+      "UUID": "com.acidscope.streamdeck.now-playing",
+      "Name": "Now Playing",
+      "Tooltip": "Displays the current preset title and optional live snapshot thumbnail",
+      "Icon": "imgs/actions/now-playing/icon",
+      "Controllers": [
+        "Keypad"
+      ],
+      "DisableAutomaticStates": true,
+      "States": [
+        {
+          "Image": "imgs/actions/now-playing/key",
+          "ShowTitle": false
+        }
+      ]
+    },
+    {
+      "UUID": "com.acidscope.streamdeck.playback-lock",
+      "Name": "Preset Lock",
+      "Tooltip": "Lock or unlock automatic preset cycling",
+      "Icon": "imgs/actions/playback-lock/icon",
+      "Controllers": [
+        "Keypad"
+      ],
+      "DisableAutomaticStates": true,
+      "States": [
+        {
+          "Name": "Unlocked",
+          "Image": "imgs/actions/playback-lock/off",
+          "Title": "UNLOCK",
+          "TitleAlignment": "bottom"
+        },
+        {
+          "Name": "Locked",
+          "Image": "imgs/actions/playback-lock/on",
+          "Title": "LOCKED",
+          "TitleAlignment": "bottom"
+        }
+      ]
+    },
+    {
+      "UUID": "com.acidscope.streamdeck.playback-pause",
+      "Name": "Play / Pause",
+      "Tooltip": "Pause or resume visualizer playback",
+      "Icon": "imgs/actions/playback-pause/icon",
+      "Controllers": [
+        "Keypad"
+      ],
+      "DisableAutomaticStates": true,
+      "States": [
+        {
+          "Name": "Playing",
+          "Image": "imgs/actions/playback-pause/off",
+          "Title": "PLAY",
+          "TitleAlignment": "bottom"
+        },
+        {
+          "Name": "Paused",
+          "Image": "imgs/actions/playback-pause/on",
+          "Title": "PAUSED",
+          "TitleAlignment": "bottom"
+        }
+      ]
+    },
+    {
+      "UUID": "com.acidscope.streamdeck.audio-mute",
+      "Name": "Audio Mute",
+      "Tooltip": "Mute or unmute visualizer audio reactivity",
+      "Icon": "imgs/actions/audio-mute/icon",
+      "Controllers": [
+        "Keypad"
+      ],
+      "DisableAutomaticStates": true,
+      "States": [
+        {
+          "Name": "Live",
+          "Image": "imgs/actions/audio-mute/off",
+          "Title": "AUDIO",
+          "TitleAlignment": "bottom"
+        },
+        {
+          "Name": "Muted",
+          "Image": "imgs/actions/audio-mute/on",
+          "Title": "MUTED",
+          "TitleAlignment": "bottom"
+        }
+      ]
+    },
+    {
+      "UUID": "com.acidscope.streamdeck.visualizer-power",
+      "Name": "Start / Stop Visualizer",
+      "Tooltip": "Start or stop AcidScope visualizer outputs",
+      "Icon": "imgs/actions/visualizer-power/icon",
+      "Controllers": [
+        "Keypad"
+      ],
+      "DisableAutomaticStates": true,
+      "States": [
+        {
+          "Name": "Stopped",
+          "Image": "imgs/actions/visualizer-power/off",
+          "Title": "START",
+          "TitleAlignment": "bottom"
+        },
+        {
+          "Name": "Running",
+          "Image": "imgs/actions/visualizer-power/on",
+          "Title": "STOP",
+          "TitleAlignment": "bottom"
+        }
+      ]
+    },
+    {
+      "UUID": "com.acidscope.streamdeck.output-local",
+      "Name": "Local Display Output",
+      "Tooltip": "Toggle the local AcidScope visualizer display window",
+      "Icon": "imgs/actions/output-local/icon",
+      "Controllers": [
+        "Keypad"
+      ],
+      "DisableAutomaticStates": true,
+      "States": [
+        {
+          "Name": "Off",
+          "Image": "imgs/actions/output-local/off",
+          "Title": "LOCAL",
+          "TitleAlignment": "bottom"
+        },
+        {
+          "Name": "On",
+          "Image": "imgs/actions/output-local/on",
+          "Title": "LOCAL ON",
+          "TitleAlignment": "bottom"
+        }
+      ]
+    },
+    {
+      "UUID": "com.acidscope.streamdeck.output-ndi",
+      "Name": "NDI Output",
+      "Tooltip": "Toggle NDI video output and show live receiver count",
+      "Icon": "imgs/actions/output-ndi/icon",
+      "Controllers": [
+        "Keypad"
+      ],
+      "DisableAutomaticStates": true,
+      "States": [
+        {
+          "Name": "Off",
+          "Image": "imgs/actions/output-ndi/off",
+          "ShowTitle": false
+        },
+        {
+          "Name": "Live",
+          "Image": "imgs/actions/output-ndi/on",
+          "ShowTitle": false
+        }
+      ]
+    },
+    {
+      "UUID": "com.acidscope.streamdeck.dial-beat-sensitivity",
+      "Name": "Beat Sensitivity",
+      "Tooltip": "Adjust beat sensitivity (0.2x–3.0x) with a Stream Deck+ dial or keypad stepper",
+      "Icon": "imgs/actions/dial-beat-sensitivity/icon",
+      "Controllers": [
+        "Encoder",
+        "Keypad"
+      ],
+      "Encoder": {
+        "layout": "$B1",
+        "TriggerDescription": {
+          "Rotate": "Adjust beat sensitivity",
+          "Push": "Reset to 1.0x",
+          "Touch": "Toggle preset lock"
+        }
+      },
+      "States": [
+        {
+          "Image": "imgs/actions/dial-beat-sensitivity/key",
+          "ShowTitle": false
+        }
+      ]
+    },
+    {
+      "UUID": "com.acidscope.streamdeck.dial-preset-duration",
+      "Name": "Preset Duration",
+      "Tooltip": "Adjust preset cycle duration (5s–120s) with a Stream Deck+ dial or keypad stepper",
+      "Icon": "imgs/actions/dial-preset-duration/icon",
+      "Controllers": [
+        "Encoder",
+        "Keypad"
+      ],
+      "Encoder": {
+        "layout": "$B1",
+        "TriggerDescription": {
+          "Rotate": "Adjust duration (5s–120s)",
+          "Push": "Toggle preset lock",
+          "Touch": "Reset to 30s"
+        }
+      },
+      "States": [
+        {
+          "Image": "imgs/actions/dial-preset-duration/key",
+          "ShowTitle": false
+        }
+      ]
+    }
+  ]
+}

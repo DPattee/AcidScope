@@ -128,6 +128,7 @@ private final class VisualizerWindow: NSWindow {
 final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
     private let controller: AcidScopeAppController
     private var borderlessActive = false
+    private var modalOverlaySuppressed = false
     private var pendingModeAfterExitFullScreen: (mode: LocalDisplayMode, displayId: String?)?
     private var savedWindowFrame: NSRect?
     private var savedStyleMask: NSWindow.StyleMask?
@@ -325,6 +326,19 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
 
     // MARK: - Borderless Fullscreen
 
+    func setModalOverlaySuppressed(_ suppressed: Bool) {
+        guard modalOverlaySuppressed != suppressed else { return }
+        modalOverlaySuppressed = suppressed
+        guard borderlessActive, let window else { return }
+        if suppressed {
+            window.level = .normal
+            showCursorIfNeeded()
+        } else {
+            window.level = .screenSaver
+            scheduleCursorHide()
+        }
+    }
+
     private func enterBorderlessFullscreen(on screen: NSScreen?) {
         guard let window, let target = screen ?? window.screen ?? NSScreen.main else { return }
         if !borderlessActive {
@@ -334,12 +348,16 @@ final class VisualizerWindowController: NSWindowController, NSWindowDelegate {
         }
         borderlessActive = true
         window.styleMask = [.borderless]
-        window.level = .screenSaver
+        window.level = modalOverlaySuppressed ? .normal : .screenSaver
         window.setFrame(target.frame, display: true)
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(window.contentView)
         syncCurrentViewport(immediate: true)
-        scheduleCursorHide()
+        if modalOverlaySuppressed {
+            showCursorIfNeeded()
+        } else {
+            scheduleCursorHide()
+        }
     }
 
     private func exitBorderlessFullscreenIfNeeded() {

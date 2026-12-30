@@ -30,12 +30,14 @@ public final class AcidScopeAppController {
     public let webSocketHub: WebSocketHub
     public let bonjourAdvertiser = BonjourAdvertiser()
     public let tokenStore: any LocalAuthTokenStore
+    public let appGroupBridge: AppGroupBridge
     public private(set) var controlAPIServer: ControlAPIServer?
 
     let settingsStore: AppSettingsStore
     let eventBroadcaster: WebSocketEventBroadcaster
     let autoStartControlServer: Bool
     let launchAtLoginProvider: any LaunchAtLoginProvider
+    let softwareUpdaterProvider: any SoftwareUpdaterProvider
 
     var screenParametersObserver: NSObjectProtocol?
     var didBecomeActiveObserver: NSObjectProtocol?
@@ -49,6 +51,10 @@ public final class AcidScopeAppController {
     var ndiHUDHideTask: Task<Void, Never>?
     var resizeDebounceTask: Task<Void, Never>?
     var controlServerTask: Task<Void, Never>?
+    var widgetThumbnailCaptureTask: Task<Void, Never>?
+    var widgetPeriodicThumbnailTask: Task<Void, Never>?
+    var cachedWidgetFavorites: [WidgetFavoritePreset] = []
+    var lastSyncedWidgetState: WidgetSharedState?
     var lastVisualizerDrawableSize: CGSize = .zero
     var lastVisualizerNativeDisplaySize: CGSize?
     var hasBootstrapped = false
@@ -61,6 +67,7 @@ public final class AcidScopeAppController {
         didSet {
             guard !isRestoringSettings else { return }
             settingsStore.saveThemeMode(themeMode)
+            syncWidgetState()
         }
     }
 
@@ -68,6 +75,7 @@ public final class AcidScopeAppController {
         didSet {
             guard !isRestoringSettings else { return }
             settingsStore.saveAppearanceMode(appearanceMode)
+            syncWidgetState()
         }
     }
 
@@ -195,6 +203,27 @@ public final class AcidScopeAppController {
         launchAtLoginStatus.isEnabled
     }
 
+    // Software Updates (Sparkle 2 on Profile A direct-distribution builds)
+    public internal(set) var softwareUpdaterState: SoftwareUpdaterState
+    public var isSoftwareUpdaterAvailable: Bool {
+        softwareUpdaterState.isAvailable
+    }
+    public var canCheckForUpdates: Bool {
+        softwareUpdaterState.canCheckForUpdates
+    }
+    public var automaticallyChecksForUpdates: Bool {
+        softwareUpdaterState.automaticallyChecksForUpdates
+    }
+    public var automaticallyDownloadsUpdates: Bool {
+        softwareUpdaterState.automaticallyDownloadsUpdates
+    }
+    public var lastUpdateCheckDate: Date? {
+        softwareUpdaterState.lastUpdateCheckDate
+    }
+    public var softwareUpdaterError: String? {
+        softwareUpdaterState.statusError
+    }
+
     public var apiDisplayHost: String {
         remoteControlSettings.localhostOnly ? "127.0.0.1" : cachedPrimaryLANIPv4
     }
@@ -215,14 +244,34 @@ public final class AcidScopeAppController {
         autoStartControlServer: Bool = true,
         authStorageURL: URL? = nil,
         tokenStore: (any LocalAuthTokenStore)? = nil,
-        launchAtLoginProvider: any LaunchAtLoginProvider = SystemLaunchAtLoginProvider()
+        launchAtLoginProvider: any LaunchAtLoginProvider = SystemLaunchAtLoginProvider(),
+        softwareUpdaterProvider: any SoftwareUpdaterProvider = NoOpSoftwareUpdaterProvider(),
+        appGroupDirectory: URL? = nil,
+        widgetTimelineReloader: (any WidgetTimelineReloader)? = nil,
+        widgetReloadMinInterval: TimeInterval = 5.0
     ) {
         let settingsStore = AppSettingsStore(userDefaults: userDefaults)
         self.settingsStore = settingsStore
         self.autoStartControlServer = autoStartControlServer
-        self.tokenStore = tokenStore ?? FileLocalAuthTokenStore()
+        let isAppBundle = Bundle.main.bundlePath.hasSuffix(".app")
+        let resolvedTokenStore = tokenStore ?? FileLocalAuthTokenStore()
+        self.tokenStore = resolvedTokenStore
+        let resolvedAppGroupDirectory = appGroupDirectory
+            ?? (resolvedTokenStore as? FileLocalAuthTokenStore)?.appGroupDirectory
+            ?? (isAppBundle ? AcidScopeAppGroupConstants.defaultContainerURL() : nil)
+        let resolvedWidgetReloader: any WidgetTimelineReloader = widgetTimelineReloader
+            ?? (isAppBundle
+                ? SystemWidgetTimelineReloader()
+                : NoOpWidgetTimelineReloader())
+        self.appGroupBridge = AppGroupBridge(
+            containerURL: resolvedAppGroupDirectory,
+            reloader: resolvedWidgetReloader,
+            reloadMinInterval: widgetReloadMinInterval
+        )
         self.launchAtLoginProvider = launchAtLoginProvider
         self.launchAtLoginStatus = launchAtLoginProvider.status()
+        self.softwareUpdaterProvider = softwareUpdaterProvider
+        self.softwareUpdaterState = softwareUpdaterProvider.state
         self.isRestoringSettings = true
 
         let resolvedServerId = settingsStore.loadOrCreateServerId()
@@ -332,6 +381,9 @@ public final class AcidScopeAppController {
             webSocketHub: hub,
             handlers: self.makeControlAPIHandlers()
         )
+        self.softwareUpdaterProvider.onStateChanged = { [weak self] updated in
+            self?.softwareUpdaterState = updated
+        }
         wireCallbacks()
     }
 
@@ -395,6 +447,11 @@ public final class AcidScopeAppController {
         }
 
         refreshLaunchAtLoginStatus()
+        softwareUpdaterProvider.start()
+        softwareUpdaterState = softwareUpdaterProvider.state
+        startWidgetCommandWatcher()
+        syncWidgetState(forceReload: true, scheduleThumbnail: true)
+        startWidgetPeriodicThumbnailLoop()
 
         screenParametersObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
@@ -427,10 +484,16 @@ public final class AcidScopeAppController {
             NotificationCenter.default.removeObserver(observer)
             didBecomeActiveObserver = nil
         }
+        softwareUpdaterProvider.onStateChanged = nil
         hudHideTask?.cancel()
         ndiHUDHideTask?.cancel()
         resizeDebounceTask?.cancel()
         resizeDebounceTask = nil
+        widgetThumbnailCaptureTask?.cancel()
+        widgetThumbnailCaptureTask = nil
+        widgetPeriodicThumbnailTask?.cancel()
+        widgetPeriodicThumbnailTask = nil
+        appGroupBridge.stopWatchingCommands()
         controlServerTask?.cancel()
         controlServerTask = nil
         bonjourAdvertiser.stop()
@@ -441,6 +504,8 @@ public final class AcidScopeAppController {
         }
         isControlServerRunning = false
         controlServerBoundPort = nil
+        lastSyncedWidgetState = nil
+        appGroupBridge.markHostStopped(state: currentWidgetSharedState(isRunning: false))
         ndiVideoSink?.stop()
         displaySleepManager.releaseAll()
         audioEngine.stopNDIDiscovery()
@@ -561,6 +626,7 @@ public final class AcidScopeAppController {
                 guard let self else { return }
                 self.activeAudioSource = self.audioEngine.activeSource
                 self.syncNDIHUDBurnIn()
+                self.syncWidgetState()
                 self.broadcastWebSocketEvent(.audioUpdated(self.currentAudioState()))
             }
         }
@@ -580,6 +646,7 @@ public final class AcidScopeAppController {
                 self.audioPermissionStatus = self.audioEngine.permissionStatus
                 self.lastError = "Tapped app exited (\(appName)). Audio capture stopped."
                 self.triggerHUDToast()
+                self.syncWidgetState()
                 self.broadcastWebSocketEvent(.audioUpdated(self.currentAudioState()))
             }
         }
@@ -603,6 +670,7 @@ public final class AcidScopeAppController {
                 } else {
                     self.activeAudioSource = self.audioEngine.activeSource
                     self.lastError = "Audio input disconnected (\(deviceName)). Audio capture stopped."
+                    self.syncWidgetState()
                     self.broadcastWebSocketEvent(.audioUpdated(self.currentAudioState()))
                 }
                 self.triggerHUDToast()
@@ -681,6 +749,7 @@ public final class AcidScopeAppController {
                     let effectiveRX = self.ndiVideo.enabled ? rxCount : 0
                     if self.ndiVideo.receiverCount != effectiveRX {
                         self.ndiVideo.receiverCount = effectiveRX
+                        self.syncWidgetState()
                         self.broadcastWebSocketEvent(.videoUpdated(VideoState(local: self.localVideo, ndi: self.ndiVideo)))
                     }
                 }
@@ -697,6 +766,7 @@ public final class AcidScopeAppController {
                     )
                     self.updateRenderIdleState()
                     self.updateNDIActivityAssertion()
+                    self.syncWidgetState(scheduleThumbnail: self.isNDIStreamingActive)
                     self.broadcastWebSocketEvent(.videoUpdated(VideoState(local: self.localVideo, ndi: self.ndiVideo)))
                 }
             }

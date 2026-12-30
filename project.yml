@@ -19,6 +19,9 @@ packages:
     path: Packages/AcidScopeProtocol
   AcidScopeCore:
     path: Packages/AcidScopeCore
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    from: 2.6.0
 
 targets:
   AcidScopeMac:
@@ -45,6 +48,14 @@ targets:
         NSBonjourServices:
           - _acidscope._tcp
           - _ndi._tcp
+        CFBundleURLTypes:
+          - CFBundleURLName: com.acidscope.mac.url
+            CFBundleURLSchemes:
+              - acidscope
+        SUFeedURL: "https://github.com/DPattee/AcidScope/releases/latest/download/appcast.xml"
+        SUPublicEDKey: "UcqVXsmzoDVNA3BfTuBMwF3ktdVwnaWoH7gJNGJgjcw="
+        SUEnableAutomaticChecks: true
+        SUScheduledCheckInterval: 86400
     entitlements:
       path: Apps/AcidScopeMac/Resources/AcidScopeMac.entitlements
       properties:
@@ -72,6 +83,8 @@ targets:
         product: AcidScopePresets
       - package: AcidScopeCore
         product: AcidScopeControl
+      - package: Sparkle
+        product: Sparkle
       - target: AcidScopeMacWidget
         embed: true
     postBuildScripts:
@@ -100,10 +113,19 @@ targets:
           mkdir -p "$LICENSES_DIR"
           PM_LICENSE="${SRCROOT}/ThirdParty/projectM/LICENSE.txt"
           NDI_NOTICE="${SRCROOT}/ThirdParty/NDI/NOTICE.txt"
+          SPARKLE_LICENSE="${SRCROOT}/ThirdParty/Sparkle/LICENSE.txt"
           [ -f "$PM_LICENSE" ] || { echo "error: Missing $PM_LICENSE" >&2; exit 1; }
           [ -f "$NDI_NOTICE" ] || { echo "error: Missing $NDI_NOTICE" >&2; exit 1; }
           cp -f "$PM_LICENSE" "$LICENSES_DIR/libprojectM-LGPL-2.1.txt"
           cp -f "$NDI_NOTICE" "$LICENSES_DIR/NDI-NOTICE.txt"
+          if [ -d "${TARGET_BUILD_DIR}/${FRAMEWORKS_FOLDER_PATH}/Sparkle.framework" ]; then
+            [ -f "$SPARKLE_LICENSE" ] || { echo "error: Missing $SPARKLE_LICENSE" >&2; exit 1; }
+            cp -f "$SPARKLE_LICENSE" "$LICENSES_DIR/Sparkle-LICENSE.txt"
+          fi
+        basedOnDependencyAnalysis: false
+      - name: Bundle CLI and Completions
+        script: |
+          "${SRCROOT}/Scripts/bundle-cli.sh"
         basedOnDependencyAnalysis: false
       - name: Stamp Build Version
         script: |
@@ -125,6 +147,8 @@ targets:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         TeamIdentifierPrefix: "$(TeamIdentifierPrefix)"
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     entitlements:
@@ -159,8 +183,27 @@ targets:
     info:
       path: Apps/AcidScopeiOS/Resources/Info.plist
       properties:
+        CFBundleDisplayName: AcidScope
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        "UISupportedInterfaceOrientations~ipad":
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+          NSAllowsArbitraryLoads: true
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Editor
+            CFBundleURLName: com.acidscope.ios.pair
+            CFBundleURLSchemes:
+              - acidscope
         NSLocalNetworkUsageDescription: "AcidScope Remote discovers and connects to AcidScope on your Mac over the local network."
         NSBonjourServices:
           - _acidscope._tcp
@@ -179,6 +222,22 @@ targets:
         script: |
           "${SRCROOT}/Scripts/stamp-build-version.sh"
         basedOnDependencyAnalysis: false
+
+  AcidScopeiOSTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Tests/AcidScopeiOSTests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.acidscope.ios.tests
+        CODE_SIGN_STYLE: Automatic
+        GENERATE_INFOPLIST_FILE: YES
+    dependencies:
+      - target: AcidScopeiOS
+      - package: AcidScopeProtocol
+        product: AcidScopeProtocol
 
 schemes:
   AcidScopeMac:
@@ -223,3 +282,6 @@ schemes:
           settingsTarget: AcidScopeiOS
       targets:
         AcidScopeiOS: all
+    test:
+      targets:
+        - AcidScopeiOSTests

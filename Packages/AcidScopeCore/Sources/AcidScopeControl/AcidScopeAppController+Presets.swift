@@ -16,6 +16,7 @@ extension AcidScopeAppController {
             currentPreset = newCurrentPreset
         }
         syncNDIHUDBurnIn()
+        syncWidgetState(scheduleThumbnail: true)
     }
 
     func syncPlaylistState() {
@@ -25,6 +26,7 @@ extension AcidScopeAppController {
         playlistPlayableCounts = presetManager.playlistPlayableCounts()
         libraryRevision &+= 1
         syncNDIHUDBurnIn()
+        syncWidgetState()
         if updatedPlaylists != lastBroadcastPlaylists {
             lastBroadcastPlaylists = updatedPlaylists
             broadcastWebSocketEvent(.playlistsUpdated(updatedPlaylists))
@@ -54,6 +56,8 @@ extension AcidScopeAppController {
             syncNDIHUDBurnIn()
         }
         libraryRevision &+= 1
+        refreshCachedWidgetFavorites()
+        syncWidgetState()
     }
 
     func applyLibrarySnapshot(_ snapshot: PresetLibrarySnapshot, force: Bool = false) {
@@ -75,6 +79,8 @@ extension AcidScopeAppController {
         currentPreset = snapshot.currentPreset
         libraryRevision &+= 1
         syncNDIHUDBurnIn()
+        refreshCachedWidgetFavorites()
+        syncWidgetState()
         if snapshot.playlists != lastBroadcastPlaylists {
             lastBroadcastPlaylists = snapshot.playlists
             broadcastWebSocketEvent(.playlistsUpdated(snapshot.playlists))
@@ -348,6 +354,7 @@ extension AcidScopeAppController {
         updateDisplaySleepAssertion()
         persistAppSettings()
         syncNDIHUDBurnIn()
+        syncWidgetState()
         broadcastWebSocketEvent(.playbackUpdated(updated))
     }
 

@@ -788,7 +788,7 @@ AcidScope uses a **trunk-based workflow with short-lived branches off `main`** (
   - `dns-sd -B _acidscope._tcp` discovers the running Mac app immediately.
   - `curl` against `/api/v1/snapshot.jpg` returns a valid JPEG matching the current visual frame.
 
-### Phase 5: Cross-Platform Command-Line Interface (`acidscope` CLI)
+### Phase 5: Cross-Platform Command-Line Interface (`acidscope` CLI) *(Implemented)*
 - **Goal:** Full-featured terminal remote control for **macOS, Linux, and Windows** supporting local scripting, SSH, Stream Deck, and LAN administration.
 - **Vertical Slices (Recommended Branches):**
   - **Slice 5A — `feat/cli-protocol-core`:**

@@ -3,7 +3,7 @@ import Foundation
 import FoundationNetworking
 #endif
 
-public enum AcidScopeClientError: Error, Equatable, Sendable {
+public enum AcidScopeClientError: Error, Equatable, LocalizedError, Sendable {
     case unauthorized(APIErrorResponse?)
     case notFound(APIErrorResponse?)
     case rateLimited(APIErrorResponse?)
@@ -11,6 +11,28 @@ public enum AcidScopeClientError: Error, Equatable, Sendable {
     case invalidResponse
     case invalidURL(String)
     case decodingFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .unauthorized(let response):
+            return response?.message ?? response?.error ?? "Unauthorized: missing or invalid Bearer token."
+        case .notFound(let response):
+            return response?.message ?? response?.error ?? "Requested resource was not found."
+        case .rateLimited(let response):
+            return response?.message ?? response?.error ?? "Too many requests. Please try again."
+        case .httpError(let statusCode, let response):
+            if let message = response?.message ?? response?.error, !message.isEmpty {
+                return "HTTP \(statusCode): \(message)"
+            }
+            return "Request failed with HTTP status \(statusCode)."
+        case .invalidResponse:
+            return "Received an invalid non-HTTP response from server."
+        case .invalidURL(let raw):
+            return "Invalid URL: \(raw)"
+        case .decodingFailed(let detail):
+            return "Failed to decode server response: \(detail)"
+        }
+    }
 }
 
 /// Type-safe REST & WebSocket client covering the complete `/api/v1` contract.
@@ -145,7 +167,7 @@ public struct AcidScopeAPIClient: Sendable {
             ],
             requiresAuth: true
         )
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await performDataRequest(request)
         guard let http = response as? HTTPURLResponse else {
             throw AcidScopeClientError.invalidResponse
         }
@@ -155,8 +177,7 @@ public struct AcidScopeAPIClient: Sendable {
 
     // MARK: - WebSocket
 
-    #if canImport(Darwin)
-    public func makeWebSocketTask() throws -> URLSessionWebSocketTask {
+    public func webSocketURL() throws -> URL {
         guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
             throw AcidScopeClientError.invalidURL(baseURL.absoluteString)
         }
@@ -167,6 +188,12 @@ public struct AcidScopeAPIClient: Sendable {
         guard let wsURL = components.url else {
             throw AcidScopeClientError.invalidURL(baseURL.absoluteString)
         }
+        return wsURL
+    }
+
+    #if canImport(Darwin)
+    public func makeWebSocketTask() throws -> URLSessionWebSocketTask {
+        let wsURL = try webSocketURL()
         var request = URLRequest(url: wsURL)
         if let bearerToken, !bearerToken.isEmpty {
             request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
@@ -239,7 +266,7 @@ public struct AcidScopeAPIClient: Sendable {
             queryItems: queryItems,
             requiresAuth: requiresAuth
         )
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await performDataRequest(request)
         guard let http = response as? HTTPURLResponse else {
             throw AcidScopeClientError.invalidResponse
         }
@@ -266,7 +293,7 @@ public struct AcidScopeAPIClient: Sendable {
             bodyData: bodyData,
             requiresAuth: requiresAuth
         )
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await performDataRequest(request)
         guard let http = response as? HTTPURLResponse else {
             throw AcidScopeClientError.invalidResponse
         }
@@ -277,4 +304,57 @@ public struct AcidScopeAPIClient: Sendable {
             throw AcidScopeClientError.decodingFailed(String(describing: error))
         }
     }
+
+    private func performDataRequest(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        #if canImport(Darwin)
+        return try await session.data(for: request)
+        #else
+        let taskBox = DataTaskBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let task = session.dataTask(with: request) { data, response, error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                        return
+                    }
+                    guard let response else {
+                        continuation.resume(throwing: AcidScopeClientError.invalidResponse)
+                        return
+                    }
+                    continuation.resume(returning: (data ?? Data(), response))
+                }
+                taskBox.set(task)
+                task.resume()
+            }
+        } onCancel: {
+            taskBox.cancel()
+        }
+        #endif
+    }
 }
+
+#if !canImport(Darwin)
+private final class DataTaskBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: URLSessionDataTask?
+    private var cancelled = false
+
+    func set(_ newTask: URLSessionDataTask) {
+        lock.lock()
+        task = newTask
+        let shouldCancel = cancelled
+        lock.unlock()
+        if shouldCancel {
+            newTask.cancel()
+        }
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let current = task
+        lock.unlock()
+        current?.cancel()
+    }
+}
+#endif
