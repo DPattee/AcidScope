@@ -65,6 +65,8 @@ extension AcidScopeAppController {
     @discardableResult
     public func startControlServerAsync(overridePort: UInt16? = nil) async -> UInt16? {
         guard let server = controlAPIServer else { return nil }
+        controlServerStartGeneration &+= 1
+        let startGen = controlServerStartGeneration
         controlServerError = nil
         refreshPrimaryLANIPv4()
 
@@ -75,13 +77,17 @@ extension AcidScopeAppController {
 
         do {
             let localToken = try await tokenStore.loadOrCreateLocalToken(port: targetPort)
+            guard !Task.isCancelled, controlServerStartGeneration == startGen else { return nil }
             await authManager.setLocalToken(localToken)
         } catch {
             Self.logger.error("Failed to persist local auth token: \(error.localizedDescription, privacy: .public)")
         }
 
+        guard !Task.isCancelled, controlServerStartGeneration == startGen else { return nil }
+
         do {
             let actualPort = try await server.start(host: host, port: targetPort)
+            guard !Task.isCancelled, controlServerStartGeneration == startGen else { return nil }
             if actualPort != targetPort {
                 _ = try? await tokenStore.loadOrCreateLocalToken(port: actualPort)
             }
@@ -107,6 +113,9 @@ extension AcidScopeAppController {
             syncWidgetState()
             return actualPort
         } catch {
+            if error is CancellationError || Task.isCancelled || controlServerStartGeneration != startGen {
+                return nil
+            }
             isControlServerRunning = false
             controlServerBoundPort = nil
             controlServerError = error.localizedDescription
@@ -117,6 +126,7 @@ extension AcidScopeAppController {
     }
 
     public func stopControlServer() {
+        controlServerStartGeneration &+= 1
         controlServerTask?.cancel()
         controlServerTask = nil
         bonjourAdvertiser.stop()
@@ -135,6 +145,7 @@ extension AcidScopeAppController {
     }
 
     public func stopControlServerAsync() async {
+        controlServerStartGeneration &+= 1
         controlServerTask?.cancel()
         controlServerTask = nil
         bonjourAdvertiser.stop()

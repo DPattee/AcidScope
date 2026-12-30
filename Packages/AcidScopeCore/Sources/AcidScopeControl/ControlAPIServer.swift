@@ -182,21 +182,32 @@ public actor ControlAPIServer {
                 gate.complete(.failure(error))
             }
         }
+        // Store task immediately before awaiting bind so concurrent stop()/start() cancels and joins it.
+        self.serverTask = task
 
         do {
-            let actualPort = try await withCheckedThrowingContinuation { continuation in
-                gate.set(continuation)
+            let actualPort = try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    gate.set(continuation)
+                }
+            } onCancel: {
+                gate.complete(.failure(CancellationError()))
+                task.cancel()
             }
             guard lifecycleGeneration == myGeneration else {
                 task.cancel()
                 await task.value
                 throw CancellationError()
             }
-            self.serverTask = task
             self.runningPort = actualPort
             self.runningHost = host
             return actualPort
         } catch {
+            if lifecycleGeneration == myGeneration {
+                self.serverTask = nil
+                self.runningPort = nil
+                self.runningHost = nil
+            }
             task.cancel()
             await task.value
             throw error

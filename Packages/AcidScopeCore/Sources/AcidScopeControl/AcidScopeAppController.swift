@@ -51,6 +51,7 @@ public final class AcidScopeAppController {
     var ndiHUDHideTask: Task<Void, Never>?
     var resizeDebounceTask: Task<Void, Never>?
     var controlServerTask: Task<Void, Never>?
+    var controlServerStartGeneration: UInt64 = 0
     var widgetThumbnailCaptureTask: Task<Void, Never>?
     var widgetPeriodicThumbnailTask: Task<Void, Never>?
     var cachedWidgetFavorites: [WidgetFavoritePreset] = []
@@ -494,6 +495,7 @@ public final class AcidScopeAppController {
         widgetPeriodicThumbnailTask?.cancel()
         widgetPeriodicThumbnailTask = nil
         appGroupBridge.stopWatchingCommands()
+        controlServerStartGeneration &+= 1
         controlServerTask?.cancel()
         controlServerTask = nil
         bonjourAdvertiser.stop()

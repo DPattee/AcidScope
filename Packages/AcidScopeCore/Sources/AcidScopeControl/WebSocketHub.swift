@@ -16,6 +16,8 @@ public actor WebSocketHub {
         let clientId: String?
         var channels: Set<WebSocketChannel>
         let continuation: AsyncStream<String>.Continuation
+        var hasDeliveredInitialSnapshot: Bool = false
+        var pendingMessages: [String] = []
     }
 
     private var subscribers: [UUID: Subscriber] = [:]
@@ -89,11 +91,20 @@ public actor WebSocketHub {
     }
 
     public func deliverInitialSnapshot(_ snapshot: AppStateSnapshot, to connectionId: UUID) {
-        guard let subscriber = subscribers[connectionId],
+        guard var subscriber = subscribers[connectionId],
+              !subscriber.hasDeliveredInitialSnapshot,
               let text = encodeEvent(.stateSnapshot(snapshot)) else {
             return
         }
         subscriber.continuation.yield(text)
+        subscriber.hasDeliveredInitialSnapshot = true
+        if !subscriber.pendingMessages.isEmpty {
+            for message in subscriber.pendingMessages {
+                subscriber.continuation.yield(message)
+            }
+            subscriber.pendingMessages.removeAll()
+        }
+        subscribers[connectionId] = subscriber
     }
 
     public func unregister(connectionId: UUID) {
@@ -127,11 +138,11 @@ public actor WebSocketHub {
             syncAtomicCounts()
 
         case .ping(let ts):
-            guard let subscriber = subscribers[connectionId],
+            guard subscribers[connectionId] != nil,
                   let encoded = encodeEvent(.pong(ts)) else {
                 return
             }
-            subscriber.continuation.yield(encoded)
+            yieldOrBuffer(encoded, to: connectionId)
         }
     }
 
@@ -142,7 +153,7 @@ public actor WebSocketHub {
         }
         guard let encoded = encodeEvent(event) else { return }
         for id in targetIDs {
-            subscribers[id]?.continuation.yield(encoded)
+            yieldOrBuffer(encoded, to: id)
         }
     }
 
@@ -157,7 +168,7 @@ public actor WebSocketHub {
         lastAudioLevelsSentAt = now
         guard let encoded = encodeEvent(.audioLevels(levels)) else { return }
         for id in targetIDs {
-            subscribers[id]?.continuation.yield(encoded)
+            yieldOrBuffer(encoded, to: id)
         }
     }
 
@@ -172,7 +183,7 @@ public actor WebSocketHub {
         lastMetricsSentAt = now
         guard let encoded = encodeEvent(.metricsUpdated(metrics)) else { return }
         for id in targetIDs {
-            subscribers[id]?.continuation.yield(encoded)
+            yieldOrBuffer(encoded, to: id)
         }
     }
 
@@ -199,12 +210,25 @@ public actor WebSocketHub {
             subscriber.continuation.finish()
         }
         subscribers.removeAll()
-        subscribersByChannel[.state]?.removeAll()
-        subscribersByChannel[.audioLevels]?.removeAll()
-        subscribersByChannel[.metrics]?.removeAll()
+        for channel in subscribersByChannel.keys {
+            subscribersByChannel[channel]?.removeAll()
+        }
         syncAtomicCounts()
         if hadSubscribers {
             onConnectionCountChanged?(0)
+        }
+    }
+
+    private func yieldOrBuffer(_ encoded: String, to id: UUID) {
+        guard var subscriber = subscribers[id] else { return }
+        if subscriber.hasDeliveredInitialSnapshot {
+            subscriber.continuation.yield(encoded)
+        } else {
+            if subscriber.pendingMessages.count >= 64 {
+                subscriber.pendingMessages.removeFirst()
+            }
+            subscriber.pendingMessages.append(encoded)
+            subscribers[id] = subscriber
         }
     }
 

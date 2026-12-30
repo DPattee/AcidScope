@@ -262,4 +262,83 @@ struct RefactorRegressionTests {
         }
         #expect(wrappedBackToSameSlot)
     }
+
+    // MARK: - WebSocketHub Snapshot Ordering & ControlAPIServer Rapid Restart
+
+    @Test func webSocketHubDeliversInitialSnapshotBeforeBufferedBroadcasts() async {
+        let hub = WebSocketHub()
+        let handle = await hub.registerPending(clientId: "c1")
+
+        let updatedPlayback = PlaybackState(isPaused: true, presetDurationSec: 45.0)
+        await hub.broadcast(.playbackUpdated(updatedPlayback))
+
+        let snapshot = AppStateSnapshot(
+            serverId: "srv-1",
+            serverName: "Test",
+            playback: PlaybackState(isPaused: false, presetDurationSec: 30.0),
+            audio: AudioState(activeSource: .stopped)
+        )
+        await hub.deliverInitialSnapshot(snapshot, to: handle.id)
+
+        var iterator = handle.stream.makeAsyncIterator()
+        let firstRaw = await iterator.next()
+        let secondRaw = await iterator.next()
+        let decoder = AcidScopeJSONCodec.makeDecoder()
+
+        guard let firstData = firstRaw?.data(using: .utf8),
+              let secondData = secondRaw?.data(using: .utf8) else {
+            Issue.record("Expected both snapshot and buffered broadcast frames")
+            return
+        }
+        let firstEvent = try? decoder.decode(WebSocketEvent.self, from: firstData)
+        let secondEvent = try? decoder.decode(WebSocketEvent.self, from: secondData)
+
+        guard case .stateSnapshot = firstEvent else {
+            Issue.record("First event must be state.snapshot, got \(String(describing: firstEvent))")
+            return
+        }
+        guard case .playbackUpdated(let pb) = secondEvent else {
+            Issue.record("Second event must be playback.updated, got \(String(describing: secondEvent))")
+            return
+        }
+        #expect(pb.isPaused == true)
+        #expect(pb.presetDurationSec == 45.0)
+    }
+
+    @Test func controlAPIServerRapidRestartDoesNotRaceOrFail() async throws {
+        let hub = WebSocketHub()
+        let stubSnapshot = AppStateSnapshot(
+            serverId: "srv-restart",
+            serverName: "Restart Test",
+            audio: AudioState(activeSource: .stopped)
+        )
+        let handlers = ControlAPIHandlers(
+            getHealth: { HealthResponse(serverId: "srv-restart", serverName: "Restart Test", version: "1.0") },
+            getState: { stubSnapshot },
+            startVisualizer: { _ in stubSnapshot },
+            stopVisualizer: { _ in stubSnapshot },
+            listPresets: { _, _, _, _, limit, offset in PresetListResponse(items: [], totalCount: 0, limit: limit, offset: offset) },
+            selectPreset: { _ in stubSnapshot },
+            nextPreset: { _ in stubSnapshot },
+            previousPreset: { _ in stubSnapshot },
+            randomPreset: { _ in stubSnapshot },
+            listPlaylists: { [] },
+            setActivePlaylist: { _ in stubSnapshot },
+            listTags: { [] },
+            patchPlayback: { _ in PlaybackState() },
+            setAudioMuted: { _ in AudioState(activeSource: .stopped) },
+            fetchSnapshotJPEG: { _ in nil }
+        )
+        let server = ControlAPIServer(webSocketHub: hub, handlers: handlers)
+
+        async let r1 = try? server.start(host: "127.0.0.1", port: 0)
+        async let r2 = try? server.start(host: "127.0.0.1", port: 0)
+        async let r3 = try? server.start(host: "127.0.0.1", port: 0)
+        _ = await (r1, r2, r3)
+
+        let boundPort = await server.boundPort
+        #expect(boundPort != nil && boundPort! > 0)
+        await server.stop()
+        #expect(await server.boundPort == nil)
+    }
 }
