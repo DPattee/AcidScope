@@ -123,6 +123,10 @@ targets:
             cp -f "$SPARKLE_LICENSE" "$LICENSES_DIR/Sparkle-LICENSE.txt"
           fi
         basedOnDependencyAnalysis: false
+      - name: Bundle CLI and Completions
+        script: |
+          "${SRCROOT}/Scripts/bundle-cli.sh"
+        basedOnDependencyAnalysis: false
       - name: Stamp Build Version
         script: |
           "${SRCROOT}/Scripts/stamp-build-version.sh"

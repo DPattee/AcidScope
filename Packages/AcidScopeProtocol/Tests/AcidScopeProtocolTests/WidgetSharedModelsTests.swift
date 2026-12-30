@@ -151,11 +151,13 @@ struct WidgetSharedModelsTests {
         // Draining again returns empty
         #expect(storage.drainCommands(maxAge: 30, now: baseTime).isEmpty)
 
+        #if !os(Windows)
         // Permissions check on state & auth files
         let stateAttrs = try FileManager.default.attributesOfItem(atPath: storage.stateURL.path)
         #expect((stateAttrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
         let authAttrs = try FileManager.default.attributesOfItem(atPath: storage.authURL.path)
         #expect((authAttrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+        #endif
     }
 
     @Test func writeFileAtomicallyConcurrentWritesLeaveNoTempFilesAndPreserve0600() async throws {
@@ -177,8 +179,10 @@ struct WidgetSharedModelsTests {
             try await group.waitForAll()
         }
 
+        #if !os(Windows)
         let attrs = try FileManager.default.attributesOfItem(atPath: targetURL.path)
         #expect((attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+        #endif
 
         let entries = try FileManager.default.contentsOfDirectory(atPath: tempDir.path)
         #expect(entries == ["widget-state.json"])

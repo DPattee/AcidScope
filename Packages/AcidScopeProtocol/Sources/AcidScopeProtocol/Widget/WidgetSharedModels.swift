@@ -3,6 +3,8 @@ import Foundation
 import Darwin
 #elseif canImport(Glibc)
 import Glibc
+#elseif canImport(Musl)
+import Musl
 #endif
 #if os(macOS)
 import Security
@@ -488,11 +490,16 @@ public struct WidgetAppGroupStorage: Sendable {
 
     private func ensureDirectory(_ url: URL, permissions: Int) throws {
         let fm = FileManager.default
+        #if os(Windows)
+        try fm.createDirectory(at: url, withIntermediateDirectories: true)
+        #else
         try fm.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: permissions])
         try? fm.setAttributes([.posixPermissions: permissions], ofItemAtPath: url.path)
+        #endif
     }
 
     public static func writeFileAtomically(data: Data, to url: URL, permissions: Int) throws {
+        #if canImport(Darwin) || canImport(Glibc) || canImport(Musl)
         let fm = FileManager.default
         let dir = url.deletingLastPathComponent()
         let tempURL = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
@@ -503,7 +510,6 @@ public struct WidgetAppGroupStorage: Sendable {
             }
         }
         try data.write(to: tempURL, options: [])
-        #if canImport(Darwin) || canImport(Glibc)
         try fm.setAttributes([.posixPermissions: permissions], ofItemAtPath: tempURL.path)
         let renameStatus: Int32 = tempURL.withUnsafeFileSystemRepresentation { srcPath in
             url.withUnsafeFileSystemRepresentation { dstPath in
@@ -524,12 +530,7 @@ public struct WidgetAppGroupStorage: Sendable {
         moved = true
         try fm.setAttributes([.posixPermissions: permissions], ofItemAtPath: url.path)
         #else
-        if fm.fileExists(atPath: url.path) {
-            _ = try fm.replaceItemAt(url, withItemAt: tempURL)
-        } else {
-            try fm.moveItem(at: tempURL, to: url)
-        }
-        moved = true
+        try data.write(to: url, options: [.atomic])
         #endif
     }
 }

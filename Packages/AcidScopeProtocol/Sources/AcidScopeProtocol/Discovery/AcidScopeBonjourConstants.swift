@@ -45,9 +45,18 @@ public struct AcidScopePairingURL: Equatable, Sendable {
     }
 
     public var baseURL: URL? {
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedHost.isEmpty, port > 0 else { return nil }
+        var normalizedHost = trimmedHost
+        if normalizedHost.hasPrefix("["), normalizedHost.hasSuffix("]") {
+            normalizedHost = String(normalizedHost.dropFirst().dropLast())
+        }
+        if normalizedHost.contains(":") {
+            return URL(string: "http://[\(normalizedHost)]:\(port)")
+        }
         var components = URLComponents()
         components.scheme = "http"
-        components.host = host
+        components.host = normalizedHost
         components.port = Int(port)
         return components.url
     }
@@ -96,5 +105,54 @@ public struct AcidScopePairingURL: Equatable, Sendable {
     public static func parse(_ string: String) -> AcidScopePairingURL? {
         guard let url = URL(string: string) else { return nil }
         return parse(url)
+    }
+}
+
+/// Discovered AcidScope host metadata returned by Bonjour (`NWBrowser`) or mDNS queries.
+public struct DiscoveredAcidScopeHost: Codable, Equatable, Hashable, Sendable {
+    public let name: String
+    public let host: String
+    public let port: UInt16
+    public let serverId: String?
+    public let apiVersion: Int?
+    public let webSocketPath: String
+    public let authScheme: String?
+    public let addresses: [String]
+
+    public init(
+        name: String,
+        host: String,
+        port: UInt16 = AcidScopeBonjourConstants.defaultPort,
+        serverId: String? = nil,
+        apiVersion: Int? = AcidScopeBonjourConstants.apiVersion,
+        webSocketPath: String = AcidScopeBonjourConstants.webSocketPath,
+        authScheme: String? = AcidScopeBonjourConstants.authScheme,
+        addresses: [String] = []
+    ) {
+        self.name = name
+        self.host = host
+        self.port = port
+        self.serverId = serverId
+        self.apiVersion = apiVersion
+        self.webSocketPath = webSocketPath
+        self.authScheme = authScheme
+        self.addresses = addresses
+    }
+
+    public var baseURL: URL? {
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedHost.isEmpty, port > 0 else { return nil }
+        var normalizedHost = trimmedHost
+        if normalizedHost.hasPrefix("["), normalizedHost.hasSuffix("]") {
+            normalizedHost = String(normalizedHost.dropFirst().dropLast())
+        }
+        if normalizedHost.contains(":") {
+            return URL(string: "http://[\(normalizedHost)]:\(port)")
+        }
+        var components = URLComponents()
+        components.scheme = "http"
+        components.host = normalizedHost
+        components.port = Int(port)
+        return components.url
     }
 }

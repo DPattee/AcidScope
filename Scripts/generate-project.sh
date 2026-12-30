@@ -23,5 +23,6 @@ if [ -n "${SWIFTPM_CACHE_PATH:-}" ]; then
 fi
 swift package --package-path "$REPO_ROOT/Packages/AcidScopeProtocol" ${SWIFT_CACHE_ARGS[@]+"${SWIFT_CACHE_ARGS[@]}"} resolve
 swift package --package-path "$REPO_ROOT/Packages/AcidScopeCore" ${SWIFT_CACHE_ARGS[@]+"${SWIFT_CACHE_ARGS[@]}"} resolve
+swift package --package-path "$REPO_ROOT/Apps/AcidScopeCLI" ${SWIFT_CACHE_ARGS[@]+"${SWIFT_CACHE_ARGS[@]}"} resolve
 
 echo "==> Done! Generated $REPO_ROOT/AcidScope.xcodeproj"
