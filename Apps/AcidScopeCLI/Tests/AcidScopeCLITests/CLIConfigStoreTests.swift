@@ -7,7 +7,11 @@ struct CLIConfigStoreTests {
         let home = URL(fileURLWithPath: "/home/alex", isDirectory: true)
 
         let macDefault = CLIConfigPaths.resolve(platform: .macOS, environment: [:], homeDirectory: home)
-        #expect(macDefault.configDirectory.path == "/home/alex/.config/acidscope")
+        let expectedMacDefault = home
+            .appendingPathComponent(".config", isDirectory: true)
+            .appendingPathComponent("acidscope", isDirectory: true)
+            .standardizedFileURL
+        #expect(macDefault.configDirectory.standardizedFileURL == expectedMacDefault)
         #expect(macDefault.configFile.lastPathComponent == "config.json")
         #expect(macDefault.localTokenFile.lastPathComponent == "local.token")
 
@@ -16,7 +20,10 @@ struct CLIConfigStoreTests {
             environment: ["XDG_CONFIG_HOME": "/tmp/custom-xdg"],
             homeDirectory: home
         )
-        #expect(linuxXDG.configDirectory.path == "/tmp/custom-xdg/acidscope")
+        let expectedLinuxXDG = URL(fileURLWithPath: "/tmp/custom-xdg", isDirectory: true)
+            .appendingPathComponent("acidscope", isDirectory: true)
+            .standardizedFileURL
+        #expect(linuxXDG.configDirectory.standardizedFileURL == expectedLinuxXDG)
 
         let winAppData = CLIConfigPaths.resolve(
             platform: .windows,
@@ -28,7 +35,12 @@ struct CLIConfigStoreTests {
         #expect(winAppData.localTokenFile.lastPathComponent == "local.token")
 
         let winFallback = CLIConfigPaths.resolve(platform: .windows, environment: [:], homeDirectory: home)
-        #expect(winFallback.configDirectory.path == "/home/alex/AppData/Roaming/AcidScope")
+        let expectedWinFallback = home
+            .appendingPathComponent("AppData", isDirectory: true)
+            .appendingPathComponent("Roaming", isDirectory: true)
+            .appendingPathComponent("AcidScope", isDirectory: true)
+            .standardizedFileURL
+        #expect(winFallback.configDirectory.standardizedFileURL == expectedWinFallback)
     }
 
     @Test func normalizesHostURLsAndDetectsLoopback() throws {

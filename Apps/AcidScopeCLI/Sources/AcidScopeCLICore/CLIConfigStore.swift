@@ -164,7 +164,9 @@ public struct CLIConfigStore: Sendable {
     public func saveConfig(_ config: CLIConfigFile) throws {
         let fm = FileManager.default
         let dir = paths.configDirectory
+        #if !os(Windows)
         let tempURL = dir.appendingPathComponent(".config.\(UUID().uuidString).tmp")
+        #endif
         do {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
             #if !os(Windows)
@@ -173,8 +175,8 @@ public struct CLIConfigStore: Sendable {
             let encoder = AcidScopeJSONCodec.makeEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(config)
-            try data.write(to: tempURL, options: [])
             #if !os(Windows)
+            try data.write(to: tempURL, options: [])
             try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tempURL.path)
             if rename(tempURL.path, paths.configFile.path) != 0 {
                 let code = errno
@@ -183,17 +185,17 @@ public struct CLIConfigStore: Sendable {
             }
             try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: paths.configFile.path)
             #else
-            if fm.fileExists(atPath: paths.configFile.path) {
-                _ = try fm.replaceItemAt(paths.configFile, withItemAt: tempURL)
-            } else {
-                try fm.moveItem(at: tempURL, to: paths.configFile)
-            }
+            try data.write(to: paths.configFile, options: [.atomic])
             #endif
         } catch let configError as CLIConfigError {
+            #if !os(Windows)
             try? fm.removeItem(at: tempURL)
+            #endif
             throw configError
         } catch {
+            #if !os(Windows)
             try? fm.removeItem(at: tempURL)
+            #endif
             throw CLIConfigError.ioFailed("Could not write \(paths.configFile.path): \(error.localizedDescription)")
         }
     }

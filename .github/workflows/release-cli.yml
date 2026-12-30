@@ -140,10 +140,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Swift 6.0
+      - name: Setup Swift 6.4
         uses: SwiftyLab/setup-swift@v1
         with:
-          swift-version: "6.0"
+          swift-version: "6.4"
 
       - name: Determine version
         id: ver
@@ -194,7 +194,8 @@ jobs:
           } else {
             $fallback = Get-ChildItem -Path @(
               "C:\Program Files\Swift\Runtimes\*\usr\bin\swiftCore.dll",
-              "$env:LOCALAPPDATA\Programs\Swift\Runtimes\*\usr\bin\swiftCore.dll"
+              "$env:LOCALAPPDATA\Programs\Swift\Runtimes\*\usr\bin\swiftCore.dll",
+              "$env:RUNNER_TOOL_CACHE\swift*\*\*\Runtimes\*\usr\bin\swiftCore.dll"
             ) -ErrorAction SilentlyContinue | Select-Object -First 1
             if ($fallback) {
               $runtimeDir = $fallback.DirectoryName
