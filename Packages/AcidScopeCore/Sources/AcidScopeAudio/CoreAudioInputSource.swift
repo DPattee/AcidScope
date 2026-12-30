@@ -35,11 +35,15 @@ public final class CoreAudioInputSource: @unchecked Sendable {
         var devicesListener: ListenerBlockBox?
     }
 
+    private final class AtomicIntBox: Sendable {
+        let value = Atomic<Int>(0)
+    }
+
     private let ringBuffer: LockFreeAudioRingBuffer
     private let stateLock = Mutex<CaptureState>(CaptureState())
     private let lifecycleLock = Mutex<Void>(())
     private let callbacksBox = Mutex<Callbacks>(Callbacks())
-    private let channelOffsetAtomic = Atomic<Int>(0)
+    private let channelOffsetBox = AtomicIntBox()
     private let listenerQueue = DispatchQueue(label: "com.acidscope.audio.input.listener")
     private let disconnectQueue = DispatchQueue(label: "com.acidscope.audio.input.disconnect", qos: .userInitiated)
 
@@ -90,7 +94,7 @@ public final class CoreAudioInputSource: @unchecked Sendable {
 
     /// Updates the stereo channel pair offset live on the real-time IOProc without restarting HAL.
     public func setChannelOffset(_ offset: Int) {
-        channelOffsetAtomic.store(max(0, offset), ordering: .releasing)
+        channelOffsetBox.value.store(max(0, offset), ordering: .releasing)
     }
 
     // MARK: - Device Enumeration
@@ -176,17 +180,18 @@ public final class CoreAudioInputSource: @unchecked Sendable {
                 }
             }
 
-            channelOffsetAtomic.store(max(0, channelOffset), ordering: .releasing)
+            channelOffsetBox.value.store(max(0, channelOffset), ordering: .releasing)
             let ring = self.ringBuffer
+            let offsetBox = self.channelOffsetBox
 
             var ioProcID: AudioDeviceIOProcID?
-            let createStatus = AudioDeviceCreateIOProcIDWithBlock(&ioProcID, resolvedID, nil) { [weak self] _, inInputData, _, _, _ in
+            let createStatus = AudioDeviceCreateIOProcIDWithBlock(&ioProcID, resolvedID, nil) { _, inInputData, _, _, _ in
                 let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inInputData))
                 guard let firstValid = abl.first(where: { $0.mData != nil && $0.mNumberChannels > 0 && $0.mDataByteSize > 0 }) else {
                     return
                 }
                 let frameCount = Int(firstValid.mDataByteSize) / (MemoryLayout<Float>.size * Int(firstValid.mNumberChannels))
-                let offset = self?.channelOffsetAtomic.load(ordering: .acquiring) ?? 0
+                let offset = offsetBox.value.load(ordering: .acquiring)
                 ring.writeAudioBufferList(inInputData, frameCount: frameCount, channelOffset: offset)
             }
             guard createStatus == noErr, let createdProc = ioProcID else {
