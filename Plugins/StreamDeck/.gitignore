@@ -1,0 +1,6 @@
+node_modules/
+dist/
+coverage/
+*.streamDeckPlugin
+com.acidscope.streamdeck.sdPlugin/bin/
+com.acidscope.streamdeck.sdPlugin/logs/
