@@ -13,18 +13,21 @@ public struct PlaybackState: Codable, Equatable, Sendable {
     public var meshWidth: Int
     public var meshHeight: Int
 
-    /// Returns a copy with all numeric fields clamped to safe engine limits.
+    /// Returns a copy with all numeric fields clamped to safe engine limits (replacing non-finite values with defaults).
     public func clamped() -> PlaybackState {
-        PlaybackState(
+        func clampFinite(_ value: Double, _ low: Double, _ high: Double, default fallback: Double) -> Double {
+            value.isFinite ? min(max(value, low), high) : fallback
+        }
+        return PlaybackState(
             isPaused: isPaused,
             isPresetLocked: isPresetLocked,
             isShuffled: isShuffled,
-            presetDurationSec: min(max(presetDurationSec, 5.0), 600.0),
-            softCutDurationSec: min(max(softCutDurationSec, 0.0), 30.0),
-            beatSensitivity: min(max(beatSensitivity, 0.0), 5.0),
+            presetDurationSec: clampFinite(presetDurationSec, 1.0, 3600.0, default: 30.0),
+            softCutDurationSec: clampFinite(softCutDurationSec, 0.0, 30.0, default: 3.0),
+            beatSensitivity: clampFinite(beatSensitivity, 0.0, 5.0, default: 1.0),
             hardCutEnabled: hardCutEnabled,
-            hardCutSensitivity: min(max(hardCutSensitivity, 0.5), 5.0),
-            hardCutDurationSec: min(max(hardCutDurationSec, 5.0), 120.0),
+            hardCutSensitivity: clampFinite(hardCutSensitivity, 0.5, 5.0, default: 2.0),
+            hardCutDurationSec: clampFinite(hardCutDurationSec, 5.0, 120.0, default: 60.0),
             meshWidth: min(max(meshWidth, 16), 256),
             meshHeight: min(max(meshHeight, 12), 192)
         )

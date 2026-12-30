@@ -341,4 +341,31 @@ struct RefactorRegressionTests {
         await server.stop()
         #expect(await server.boundPort == nil)
     }
+
+    // MARK: - Unified DTO Clamping & NaN Guards
+
+    @Test func protocolDTOClampedHandlesNaNAndUnifiedBounds() {
+        let clampedAudio = AudioSettings(
+            gainDb: .nan,
+            bassSensitivity: .infinity,
+            midSensitivity: -.infinity,
+            trebleSensitivity: .nan
+        ).clamped()
+        #expect(clampedAudio.gainDb == 0.0)
+        #expect(clampedAudio.bassSensitivity == 1.0)
+        #expect(clampedAudio.midSensitivity == 1.0)
+        #expect(clampedAudio.trebleSensitivity == 1.0)
+
+        #expect(PlaybackState(presetDurationSec: 2.0).clamped().presetDurationSec == 2.0)
+        #expect(PlaybackState(presetDurationSec: 1200.0).clamped().presetDurationSec == 1200.0)
+        #expect(PlaybackState(presetDurationSec: .nan, softCutDurationSec: .nan, beatSensitivity: .nan).clamped().presetDurationSec == 30.0)
+        #expect(PlaybackState(presetDurationSec: 0.25).clamped().presetDurationSec == 1.0)
+        #expect(PlaybackState(presetDurationSec: 9999.0).clamped().presetDurationSec == 3600.0)
+
+        let clampedNDI = NDIVideoState(width: 9999, height: 9999, fps: 10.0).clamped()
+        #expect(clampedNDI.fps == 10.0)
+        #expect(clampedNDI.width == 7680)
+        #expect(clampedNDI.height == 4320)
+        #expect(NDIVideoState(fps: .nan).clamped().fps == 60.0)
+    }
 }

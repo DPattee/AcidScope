@@ -59,15 +59,18 @@ public struct AudioSettings: Codable, Equatable, Sendable {
     public var midSensitivity: Double
     public var trebleSensitivity: Double
 
-    /// Returns a copy with gain and band sensitivities clamped to valid DSP ranges.
+    /// Returns a copy with gain and band sensitivities clamped to valid DSP ranges (replacing non-finite values with defaults).
     public func clamped() -> AudioSettings {
-        AudioSettings(
-            gainDb: min(max(gainDb, -24.0), 24.0),
+        func clampFinite(_ value: Double, _ low: Double, _ high: Double, default fallback: Double) -> Double {
+            value.isFinite ? min(max(value, low), high) : fallback
+        }
+        return AudioSettings(
+            gainDb: clampFinite(gainDb, -24.0, 24.0, default: 0.0),
             agcEnabled: agcEnabled,
             isMuted: isMuted,
-            bassSensitivity: min(max(bassSensitivity, 0.0), 3.0),
-            midSensitivity: min(max(midSensitivity, 0.0), 3.0),
-            trebleSensitivity: min(max(trebleSensitivity, 0.0), 3.0)
+            bassSensitivity: clampFinite(bassSensitivity, 0.0, 3.0, default: 1.0),
+            midSensitivity: clampFinite(midSensitivity, 0.0, 3.0, default: 1.0),
+            trebleSensitivity: clampFinite(trebleSensitivity, 0.0, 3.0, default: 1.0)
         )
     }
 

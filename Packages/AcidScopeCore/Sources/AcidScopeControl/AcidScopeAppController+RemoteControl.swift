@@ -438,9 +438,10 @@ extension AcidScopeAppController {
                         if let v = request.isPaused { p.isPaused = v }
                         if let v = request.isPresetLocked { p.isPresetLocked = v }
                         if let v = request.isShuffled { p.isShuffled = v }
-                        if let v = request.presetDurationSec { p.presetDurationSec = max(1.0, min(v, 3600.0)) }
-                        if let v = request.softCutDurationSec { p.softCutDurationSec = max(0.0, min(v, 30.0)) }
-                        if let v = request.beatSensitivity { p.beatSensitivity = max(0.0, min(v, 5.0)) }
+                        if let v = request.presetDurationSec { p.presetDurationSec = v }
+                        if let v = request.softCutDurationSec { p.softCutDurationSec = v }
+                        if let v = request.beatSensitivity { p.beatSensitivity = v }
+                        p = p.clamped()
                     }
                     return self.playback
                 }

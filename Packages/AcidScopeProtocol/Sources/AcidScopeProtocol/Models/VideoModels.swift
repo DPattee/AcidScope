@@ -88,17 +88,18 @@ public struct NDIVideoState: Codable, Equatable, Sendable {
     public var pauseWhenNoReceivers: Bool
     public var receiverCount: Int
 
-    /// Returns a copy with even-aligned dimensions (>= 16), safe FPS, and non-empty stream name.
+    /// Returns a copy with even-aligned dimensions (16..7680 × 16..4320), safe FPS (1..120), and non-empty stream name.
     public func clamped() -> NDIVideoState {
         let trimmedName = streamName.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedGroups = groups?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeFPS = fps.isFinite ? min(max(fps, 1.0), 120.0) : 60.0
         return NDIVideoState(
             enabled: enabled,
             streamName: trimmedName.isEmpty ? "AcidScope" : trimmedName,
             groups: (trimmedGroups?.isEmpty ?? true) ? nil : trimmedGroups,
-            width: max(16, width & ~1),
-            height: max(16, height & ~1),
-            fps: min(max(fps, 15.0), 120.0),
+            width: min(7680, max(16, width & ~1)),
+            height: min(4320, max(16, height & ~1)),
+            fps: safeFPS,
             pixelFormat: pixelFormat,
             includeAudio: includeAudio,
             hudBurnIn: hudBurnIn,
