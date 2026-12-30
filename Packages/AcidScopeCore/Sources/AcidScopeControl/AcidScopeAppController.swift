@@ -214,6 +214,7 @@ public final class AcidScopeAppController {
     private let userDefaults: UserDefaults
     private let autoStartControlServer: Bool
     private let launchAtLoginProvider: any LaunchAtLoginProvider
+    private let softwareUpdaterProvider: any SoftwareUpdaterProvider
     private var didBecomeActiveObserver: NSObjectProtocol?
     private var isRestoringSettings = false
     private var savedAudioSource: (type: AudioSourceType, identifier: String?, displayName: String?, channelOffset: Int)?
@@ -353,6 +354,27 @@ public final class AcidScopeAppController {
         launchAtLoginStatus.isEnabled
     }
 
+    // Software Updates (Sparkle 2 on Profile A direct-distribution builds)
+    public private(set) var softwareUpdaterState: SoftwareUpdaterState
+    public var isSoftwareUpdaterAvailable: Bool {
+        softwareUpdaterState.isAvailable
+    }
+    public var canCheckForUpdates: Bool {
+        softwareUpdaterState.canCheckForUpdates
+    }
+    public var automaticallyChecksForUpdates: Bool {
+        softwareUpdaterState.automaticallyChecksForUpdates
+    }
+    public var automaticallyDownloadsUpdates: Bool {
+        softwareUpdaterState.automaticallyDownloadsUpdates
+    }
+    public var lastUpdateCheckDate: Date? {
+        softwareUpdaterState.lastUpdateCheckDate
+    }
+    public var softwareUpdaterError: String? {
+        softwareUpdaterState.statusError
+    }
+
     public var apiDisplayHost: String {
         remoteControlSettings.localhostOnly ? "127.0.0.1" : LocalNetworkAddressResolver.primaryLANIPv4()
     }
@@ -385,6 +407,7 @@ public final class AcidScopeAppController {
         authStorageURL: URL? = nil,
         tokenStore: (any LocalAuthTokenStore)? = nil,
         launchAtLoginProvider: any LaunchAtLoginProvider = SystemLaunchAtLoginProvider(),
+        softwareUpdaterProvider: any SoftwareUpdaterProvider = NoOpSoftwareUpdaterProvider(),
         appGroupDirectory: URL? = nil,
         widgetTimelineReloader: (any WidgetTimelineReloader)? = nil,
         widgetReloadMinInterval: TimeInterval = 5.0
@@ -408,6 +431,8 @@ public final class AcidScopeAppController {
         )
         self.launchAtLoginProvider = launchAtLoginProvider
         self.launchAtLoginStatus = launchAtLoginProvider.status()
+        self.softwareUpdaterProvider = softwareUpdaterProvider
+        self.softwareUpdaterState = softwareUpdaterProvider.state
         self.isRestoringSettings = true
 
         let resolvedServerId: String
@@ -545,6 +570,9 @@ public final class AcidScopeAppController {
             webSocketHub: self.webSocketHub,
             handlers: self.makeControlAPIHandlers()
         )
+        self.softwareUpdaterProvider.onStateChanged = { [weak self] updated in
+            self?.softwareUpdaterState = updated
+        }
         wireCallbacks()
     }
 
@@ -632,6 +660,8 @@ public final class AcidScopeAppController {
         }
 
         refreshLaunchAtLoginStatus()
+        softwareUpdaterProvider.start()
+        softwareUpdaterState = softwareUpdaterProvider.state
         startWidgetCommandWatcher()
         syncWidgetState(forceReload: true, scheduleThumbnail: true)
         startWidgetPeriodicThumbnailLoop()
@@ -662,6 +692,7 @@ public final class AcidScopeAppController {
             NotificationCenter.default.removeObserver(observer)
             didBecomeActiveObserver = nil
         }
+        softwareUpdaterProvider.onStateChanged = nil
         hudHideTask?.cancel()
         ndiHUDHideTask?.cancel()
         resizeDebounceTask?.cancel()
@@ -2286,6 +2317,26 @@ public final class AcidScopeAppController {
 
     public func openLoginItemsSettings() {
         launchAtLoginProvider.openSystemSettings()
+    }
+
+    // MARK: - Software Updates
+
+    public func checkForUpdates() {
+        guard softwareUpdaterState.isAvailable, softwareUpdaterState.canCheckForUpdates else { return }
+        softwareUpdaterProvider.checkForUpdates()
+    }
+
+    public func setAutomaticallyChecksForUpdates(_ enabled: Bool) {
+        guard softwareUpdaterState.isAvailable, softwareUpdaterState.isConfigured else { return }
+        softwareUpdaterProvider.setAutomaticallyChecksForUpdates(enabled)
+        softwareUpdaterState = softwareUpdaterProvider.state
+    }
+
+    public func setAutomaticallyDownloadsUpdates(_ enabled: Bool) {
+        guard softwareUpdaterState.isAvailable, softwareUpdaterState.isConfigured else { return }
+        if enabled && !softwareUpdaterState.automaticallyChecksForUpdates { return }
+        softwareUpdaterProvider.setAutomaticallyDownloadsUpdates(enabled)
+        softwareUpdaterState = softwareUpdaterProvider.state
     }
 
     private func broadcastWebSocketEvent(_ event: WebSocketEvent) {
