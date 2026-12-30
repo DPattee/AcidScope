@@ -221,4 +221,45 @@ struct RefactorRegressionTests {
         await hub.unregister(connectionId: handle.id)
         #expect(!hub.hasAnySubscribers)
     }
+
+    // MARK: - IOSurfacePool Monotonic frameSequence
+
+    @Test func ioSurfacePoolFrameSequenceAdvancesAcrossMod4SlotWraparound() throws {
+        guard let pool = IOSurfacePool() else {
+            Issue.record("No Metal device available")
+            return
+        }
+        let engine = try ProjectMOffscreenEngine(width: 64, height: 64)
+        try engine.render(intoSlot: 0)
+        pool.updateSurfaces(from: engine, initialPublishedSlot: 0)
+
+        guard let initialLease = pool.acquireLatestTexture() else {
+            Issue.record("Expected initial texture lease")
+            return
+        }
+        let initialSeq = initialLease.frameSequence
+        let initialSlot = initialLease.slot
+        initialLease.release()
+
+        var lastSeq = initialSeq
+        var wrappedBackToSameSlot = false
+        for _ in 0..<8 {
+            guard let slot = pool.claimWritableSlot(timeoutSeconds: 0.1) else {
+                Issue.record("Expected writable slot")
+                return
+            }
+            pool.publish(slot: slot)
+            guard let lease = pool.acquireLatestTexture() else {
+                Issue.record("Expected lease after publish")
+                return
+            }
+            #expect(lease.frameSequence > lastSeq)
+            if lease.slot == initialSlot && lease.frameSequence > initialSeq {
+                wrappedBackToSameSlot = true
+            }
+            lastSeq = lease.frameSequence
+            lease.release()
+        }
+        #expect(wrappedBackToSameSlot)
+    }
 }

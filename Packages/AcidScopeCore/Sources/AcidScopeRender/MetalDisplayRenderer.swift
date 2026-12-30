@@ -32,6 +32,7 @@ public final class MetalDisplayRenderer: NSObject, MTKViewDelegate, @unchecked S
     private struct PresentedKey: Equatable, Sendable {
         let generation: UInt64
         let slot: Int
+        let frameSequence: UInt64
         let drawableWidth: Int
         let drawableHeight: Int
         let scalingMode: AspectScalingMode
@@ -103,6 +104,7 @@ public final class MetalDisplayRenderer: NSObject, MTKViewDelegate, @unchecked S
         let key = PresentedKey(
             generation: peekLease?.generation ?? 0,
             slot: peekLease?.slot ?? -1,
+            frameSequence: peekLease?.frameSequence ?? 0,
             drawableWidth: drawableW,
             drawableHeight: drawableH,
             scalingMode: currentMode

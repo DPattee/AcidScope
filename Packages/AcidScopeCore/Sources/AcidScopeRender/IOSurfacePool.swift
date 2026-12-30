@@ -14,6 +14,7 @@ public final class IOSurfacePool: @unchecked Sendable {
         public let height: Int
         public let generation: UInt64
         public let slot: Int
+        public let frameSequence: UInt64
     }
 
     /// Ref-counted lease keeping a pool slot protected from OpenGL overwrite until Metal finishes reading it.
@@ -23,6 +24,7 @@ public final class IOSurfacePool: @unchecked Sendable {
         public let height: Int
         public let generation: UInt64
         public let slot: Int
+        public let frameSequence: UInt64
 
         private weak var pool: IOSurfacePool?
         private let released = Atomic<Bool>(false)
@@ -33,7 +35,8 @@ public final class IOSurfacePool: @unchecked Sendable {
             width: Int,
             height: Int,
             generation: UInt64,
-            slot: Int
+            slot: Int,
+            frameSequence: UInt64
         ) {
             self.pool = pool
             self.texture = texture
@@ -41,6 +44,7 @@ public final class IOSurfacePool: @unchecked Sendable {
             self.height = height
             self.generation = generation
             self.slot = slot
+            self.frameSequence = frameSequence
         }
 
         public func release() {
@@ -69,6 +73,7 @@ public final class IOSurfacePool: @unchecked Sendable {
     private var latestSlot: Int = -1
     private var writingSlot: Int = -1
     private var lastWrittenSlot: Int = -1
+    private var frameSequence: UInt64 = 0
 
     public init?(device: MTLDevice? = MTLCreateSystemDefaultDevice()) {
         guard let device else { return nil }
@@ -128,6 +133,9 @@ public final class IOSurfacePool: @unchecked Sendable {
         let validInitial = (0..<built.count).contains(initialPublishedSlot) ? initialPublishedSlot : -1
         latestSlot = validInitial
         lastWrittenSlot = validInitial
+        if validInitial >= 0 {
+            frameSequence &+= 1
+        }
         writingSlot = -1
         condition.broadcast()
         condition.unlock()
@@ -176,6 +184,7 @@ public final class IOSurfacePool: @unchecked Sendable {
         }
         latestSlot = slot
         lastWrittenSlot = slot
+        frameSequence &+= 1
         if writingSlot == slot {
             writingSlot = -1
         }
@@ -196,7 +205,8 @@ public final class IOSurfacePool: @unchecked Sendable {
             width: width,
             height: height,
             generation: generation,
-            slot: latestSlot
+            slot: latestSlot,
+            frameSequence: frameSequence
         )
     }
 
@@ -210,7 +220,8 @@ public final class IOSurfacePool: @unchecked Sendable {
             width: width,
             height: height,
             generation: generation,
-            slot: latestSlot
+            slot: latestSlot,
+            frameSequence: frameSequence
         )
     }
 
