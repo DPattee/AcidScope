@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AcidScope Settings</title>
+  <link rel="stylesheet" href="inspector.css" />
+</head>
+<body>
+  <main class="container">
+    <section class="card" id="connection-card">
+      <div class="card-header">
+        <span class="card-title">AcidScope Connection</span>
+        <span class="status-pill status-disconnected" id="status-pill">Disconnected</span>
+      </div>
+
+      <div class="meta-row" id="server-meta">
+        <span id="server-name-label">Not connected</span>
+        <span class="badge" id="auth-source-badge">No Auth</span>
+      </div>
+
+      <label class="field">
+        <span class="field-label">Host URL</span>
+        <input id="host-input" type="text" placeholder="http://127.0.0.1:8765" autocomplete="off" spellcheck="false" />
+      </label>
+
+      <label class="field">
+        <span class="field-label">Client Name</span>
+        <input id="client-name-input" type="text" placeholder="Elgato Stream Deck" autocomplete="off" />
+      </label>
+
+      <div class="btn-row">
+        <button id="save-connect-btn" class="btn btn-primary" type="button">Save &amp; Connect</button>
+        <button id="test-btn" class="btn" type="button">Test</button>
+      </div>
+
+      <div class="divider"></div>
+
+      <div class="pair-section">
+        <div class="sub-header">Remote LAN Pairing (6-Digit PIN)</div>
+        <div class="pair-row">
+          <input id="pin-input" type="text" inputmode="numeric" maxlength="6" placeholder="123456" autocomplete="off" spellcheck="false" />
+          <button id="pair-btn" class="btn btn-accent" type="button">Pair</button>
+          <button id="unpair-btn" class="btn btn-danger" type="button" hidden>Unpair</button>
+        </div>
+        <p class="hint">
+          On the same Mac, AcidScope auto-reads <code>~/.config/acidscope/local.token</code>.
+          For remote hosts, generate a PIN in AcidScope → Network → Pair New Device.
+        </p>
+      </div>
+
+      <div class="notice" id="notice-box" hidden></div>
+    </section>
+
+    <section class="card" id="action-card" hidden>
+      <div class="card-header">
+        <span class="card-title" id="action-title">Action Settings</span>
+        <button id="refresh-library-btn" class="btn btn-sm" type="button" hidden>Refresh List</button>
+      </div>
+      <div id="action-fields"></div>
+    </section>
+  </main>
+
+  <script src="inspector.js"></script>
+</body>
+</html>
