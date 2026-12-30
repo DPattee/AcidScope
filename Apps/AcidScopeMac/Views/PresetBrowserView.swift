@@ -58,8 +58,14 @@ struct PresetBrowserView: View {
     @State private var scrollResetToken: Int = 0
     @State private var lastFilterRequest: FilterRequest?
     @State private var sidebarPlaylistFrames: [String: CGRect] = [:]
+    private enum SidebarCursor: Equatable {
+        case openHand
+        case closedHand
+    }
+
     @State private var draggingSidebarPlaylistId: String?
-    @State private var isHoveringSidebarDragHandle: Bool = false
+    @State private var hoveredSidebarDragHandleId: String?
+    @State private var activeSidebarCursor: SidebarCursor?
     @State private var sidebarDragStartY: CGFloat = 0
     @State private var sidebarDragPointerY: CGFloat = 0
     @State private var sidebarDropIndex: Int?
@@ -171,6 +177,7 @@ struct PresetBrowserView: View {
             scrollResetToken &+= 1
         }
         .onDisappear {
+            hoveredSidebarDragHandleId = nil
             cancelSidebarDrag()
         }
         .onChange(of: controller.availableTags) { _, newTags in
@@ -592,19 +599,17 @@ struct PresetBrowserView: View {
                     .frame(width: 12, height: 18)
                     .contentShape(Rectangle())
                     .onHover { hovering in
-                        guard draggingSidebarPlaylistId == nil else { return }
-                        if hovering && !isHoveringSidebarDragHandle {
-                            isHoveringSidebarDragHandle = true
-                            NSCursor.openHand.push()
-                        } else if !hovering && isHoveringSidebarDragHandle {
-                            isHoveringSidebarDragHandle = false
-                            NSCursor.pop()
+                        if hovering {
+                            hoveredSidebarDragHandleId = playlist.id
+                        } else if hoveredSidebarDragHandleId == playlist.id {
+                            hoveredSidebarDragHandleId = nil
                         }
+                        updateSidebarCursor()
                     }
                     .onDisappear {
-                        if isHoveringSidebarDragHandle {
-                            isHoveringSidebarDragHandle = false
-                            NSCursor.pop()
+                        if hoveredSidebarDragHandleId == playlist.id {
+                            hoveredSidebarDragHandleId = nil
+                            updateSidebarCursor()
                         }
                     }
             }
@@ -756,7 +761,7 @@ struct PresetBrowserView: View {
         if draggingSidebarPlaylistId != playlist.id {
             draggingSidebarPlaylistId = playlist.id
             sidebarDragStartY = value.startLocation.y
-            NSCursor.closedHand.set()
+            updateSidebarCursor()
         }
         sidebarDragPointerY = value.location.y
         sidebarDropIndex = computeSidebarDropIndex(pointerY: sidebarDragPointerY, playlists: playlists)
@@ -778,7 +783,24 @@ struct PresetBrowserView: View {
     private func cancelSidebarDrag() {
         draggingSidebarPlaylistId = nil
         sidebarDropIndex = nil
-        NSCursor.arrow.set()
+        updateSidebarCursor()
+    }
+
+    private func updateSidebarCursor() {
+        let desired: SidebarCursor? = draggingSidebarPlaylistId != nil
+            ? .closedHand
+            : (hoveredSidebarDragHandleId != nil ? .openHand : nil)
+        guard desired != activeSidebarCursor else { return }
+        if activeSidebarCursor != nil {
+            NSCursor.pop()
+        }
+        if let desired {
+            switch desired {
+            case .openHand: NSCursor.openHand.push()
+            case .closedHand: NSCursor.closedHand.push()
+            }
+        }
+        activeSidebarCursor = desired
     }
 
     // MARK: - Right Preset Pane
