@@ -45,6 +45,10 @@ targets:
         NSBonjourServices:
           - _acidscope._tcp
           - _ndi._tcp
+        CFBundleURLTypes:
+          - CFBundleURLName: com.acidscope.mac.url
+            CFBundleURLSchemes:
+              - acidscope
     entitlements:
       path: Apps/AcidScopeMac/Resources/AcidScopeMac.entitlements
       properties:
@@ -125,6 +129,8 @@ targets:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         TeamIdentifierPrefix: "$(TeamIdentifierPrefix)"
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     entitlements:

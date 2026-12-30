@@ -6,18 +6,10 @@ import Security
 /// in the shared App Group container (`widget-auth.json`) when available and mirroring
 /// the raw token to `~/.config/acidscope/local.token` with `0600` file permissions.
 public actor FileLocalAuthTokenStore: LocalAuthTokenStore {
-    private struct WidgetAuthPayload: Codable, Sendable {
-        let token: String
-        let port: UInt16
-        let updatedAt: Date
-    }
-
     public nonisolated let localTokenURL: URL
     public nonisolated let appGroupDirectory: URL?
 
     private var cachedToken: String?
-    private let encoder = AcidScopeJSONCodec.makeEncoder()
-    private let decoder = AcidScopeJSONCodec.makeDecoder()
 
     public init(
         localTokenURL: URL? = nil,
@@ -40,8 +32,10 @@ public actor FileLocalAuthTokenStore: LocalAuthTokenStore {
 
         if let appGroupDirectory {
             self.appGroupDirectory = appGroupDirectory
+        } else if Bundle.main.bundlePath.hasSuffix(".app") {
+            self.appGroupDirectory = AcidScopeAppGroupConstants.defaultContainerURL()
         } else {
-            self.appGroupDirectory = Self.defaultAppGroupDirectory()
+            self.appGroupDirectory = nil
         }
     }
 
@@ -88,9 +82,8 @@ public actor FileLocalAuthTokenStore: LocalAuthTokenStore {
                 return trimmed
             }
         }
-        if let widgetAuthURL = appGroupDirectory?.appendingPathComponent("widget-auth.json"),
-           let data = try? Data(contentsOf: widgetAuthURL),
-           let payload = try? decoder.decode(WidgetAuthPayload.self, from: data),
+        if let appGroupDirectory,
+           let payload = WidgetAppGroupStorage(containerURL: appGroupDirectory).readAuth(),
            !payload.token.isEmpty {
             return payload.token
         }
@@ -107,91 +100,19 @@ public actor FileLocalAuthTokenStore: LocalAuthTokenStore {
         try Self.writeFileAtomically(data: rawData, to: localTokenURL, permissions: 0o600)
 
         if let appGroupDirectory {
-            try? fm.createDirectory(at: appGroupDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            let widgetAuthURL = appGroupDirectory.appendingPathComponent("widget-auth.json")
-            let payload = WidgetAuthPayload(token: token, port: port, updatedAt: Date())
-            if let encoded = try? encoder.encode(payload) {
-                try? Self.writeFileAtomically(data: encoded, to: widgetAuthURL, permissions: 0o600)
-            }
+            let payload = WidgetAuthConfig(token: token, port: port, updatedAt: Date())
+            try? WidgetAppGroupStorage(containerURL: appGroupDirectory).writeAuth(payload)
         }
     }
 
     static func writeFileAtomically(data: Data, to url: URL, permissions: Int) throws {
-        let fm = FileManager.default
-        let dir = url.deletingLastPathComponent()
-        let tempURL = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
-        try data.write(to: tempURL, options: [])
-        try fm.setAttributes([.posixPermissions: permissions], ofItemAtPath: tempURL.path)
-        if fm.fileExists(atPath: url.path) {
-            _ = try fm.replaceItemAt(url, withItemAt: tempURL)
-        } else {
-            try fm.moveItem(at: tempURL, to: url)
-        }
-        try fm.setAttributes([.posixPermissions: permissions], ofItemAtPath: url.path)
+        try WidgetAppGroupStorage.writeFileAtomically(data: data, to: url, permissions: permissions)
     }
 
     static func appGroupCandidates(entitlementGroups: [String], teamIdentifierPrefix: String?) -> [String] {
-        var result: [String] = []
-        var seen: Set<String> = []
-
-        func appendCandidate(_ raw: String) {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, !trimmed.contains("$(") else { return }
-            if seen.insert(trimmed).inserted {
-                result.append(trimmed)
-            }
-        }
-
-        for group in entitlementGroups {
-            appendCandidate(group)
-        }
-
-        if let prefix = teamIdentifierPrefix?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !prefix.isEmpty,
-           !prefix.contains("$(") {
-            let normalizedPrefix = prefix.hasSuffix(".") ? prefix : "\(prefix)."
-            appendCandidate("\(normalizedPrefix)com.acidscope.shared")
-        }
-
-        appendCandidate("group.com.acidscope.shared")
-        return result
-    }
-
-    private static func currentAppGroupEntitlements() -> [String] {
-        var selfCode: SecCode?
-        guard SecCodeCopySelf([], &selfCode) == errSecSuccess, let selfCode else {
-            return []
-        }
-        var staticCode: SecStaticCode?
-        guard SecCodeCopyStaticCode(selfCode, [], &staticCode) == errSecSuccess, let staticCode else {
-            return []
-        }
-        var infoCF: CFDictionary?
-        let status = SecCodeCopySigningInformation(
-            staticCode,
-            SecCSFlags(rawValue: kSecCSSigningInformation),
-            &infoCF
+        AcidScopeAppGroupConstants.appGroupCandidates(
+            entitlementGroups: entitlementGroups,
+            teamIdentifierPrefix: teamIdentifierPrefix
         )
-        guard status == errSecSuccess,
-              let info = infoCF as? [String: Any],
-              let entitlements = info[kSecCodeInfoEntitlementsDict as String] as? [String: Any],
-              let groups = entitlements["com.apple.security.application-groups"] as? [String] else {
-            return []
-        }
-        return groups
-    }
-
-    private static func defaultAppGroupDirectory() -> URL? {
-        let entitlementsPrefix = Bundle.main.object(forInfoDictionaryKey: "TeamIdentifierPrefix") as? String
-        let candidates = appGroupCandidates(
-            entitlementGroups: currentAppGroupEntitlements(),
-            teamIdentifierPrefix: entitlementsPrefix
-        )
-        for groupID in candidates {
-            if let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupID) {
-                return url
-            }
-        }
-        return nil
     }
 }

@@ -92,7 +92,8 @@ let package = Package(
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("Security"),
                 .linkedFramework("CryptoKit"),
-                .linkedFramework("ServiceManagement")
+                .linkedFramework("ServiceManagement"),
+                .linkedFramework("WidgetKit")
             ]
         ),
         .testTarget(
